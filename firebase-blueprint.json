@@ -130,6 +130,11 @@
         "isActive": {
           "type": "boolean"
         },
+        "sessionId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]*$"
+        },
         "clientCreatedAt": {
           "type": "number"
         },
@@ -247,6 +252,14 @@
           "type": "string",
           "maxLength": 200
         },
+        "assignedUserIds": {
+          "type": "array",
+          "description": "List of user/account IDs allowed to access this session."
+        },
+        "assignedUserNames": {
+          "type": "array",
+          "description": "Display names of users assigned to this session."
+        },
         "clientCreatedAt": {
           "type": "number"
         },
@@ -324,6 +337,10 @@
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "storeName": {
+          "type": "string",
+          "maxLength": 140
         },
         "barcode": {
           "type": "string",

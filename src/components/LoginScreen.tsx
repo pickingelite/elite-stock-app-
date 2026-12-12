@@ -1,4 +1,4 @@
-import { FormEvent, useState } from 'react';
+import { FormEvent, useMemo, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -10,11 +10,12 @@ import {
   Mail,
   Moon,
   ShieldCheck,
+  Store,
   Sun,
   User,
 } from 'lucide-react';
 import { StocktakingStrings } from '../data/stocktakingStrings';
-import { AppUser, Locale, ThemeMode } from '../types/stocktaking';
+import { AppUser, Locale, StocktakeSession, ThemeMode } from '../types/stocktaking';
 import {
   ensureAnonymousFirebaseAuth,
   sendResetPassword,
@@ -23,6 +24,10 @@ import {
   signOutFirebase,
 } from '../utils/firebase';
 import { resolveAndSyncEmailUser } from '../utils/cloudSync';
+import {
+  findMatchingTeamAccount,
+  isUserAssignedToSession,
+} from '../utils/sessionAccess';
 import { BrandLogo } from './BrandLogo';
 
 interface LoginScreenProps {
@@ -30,9 +35,10 @@ interface LoginScreenProps {
   theme: ThemeMode;
   strings: StocktakingStrings;
   teamAccounts: AppUser[];
+  sessions: StocktakeSession[];
   onToggleLocale: () => void;
   onToggleTheme: () => void;
-  onLoginSuccess: (user: AppUser) => void;
+  onLoginSuccess: (user: AppUser, preferredSessionId?: string) => void;
 }
 
 export function LoginScreen({
@@ -40,6 +46,7 @@ export function LoginScreen({
   theme,
   strings,
   teamAccounts,
+  sessions,
   onToggleLocale,
   onToggleTheme,
   onLoginSuccess,
@@ -65,39 +72,60 @@ export function LoginScreen({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
 
+  const liveAccountMatch = useMemo(
+    () => findMatchingTeamAccount(teamAccounts, username, pin),
+    [teamAccounts, username, pin]
+  );
+
+  const previewAssignedSessions = useMemo(() => {
+    if (liveAccountMatch.reason !== 'ok' || !liveAccountMatch.matched) return [];
+    const matched = liveAccountMatch.matched;
+    if (matched.role === 'owner') {
+      return sessions.filter((s) => s.status === 'active');
+    }
+    return sessions.filter(
+      (s) => s.status === 'active' && isUserAssignedToSession(matched, s)
+    );
+  }, [liveAccountMatch, sessions]);
+
   const handleTeamLogin = async (e: FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
     setInfoMsg(null);
-    const cleanPin = pin.trim();
-    const cleanName = username.trim().toLowerCase();
-    if (!cleanPin) return;
+    if (!pin.trim()) return;
 
-    const matched = teamAccounts.find((acc) => {
-      if (acc.pin.trim() !== cleanPin) return false;
-      if (!cleanName) return true;
-      return acc.name.trim().toLowerCase() === cleanName;
-    });
-
-    if (!matched) {
-      setErrorMsg(ln.invalidPinError);
-      return;
-    }
-    if (!matched.isActive) {
+    const lookup = findMatchingTeamAccount(teamAccounts, username, pin);
+    if (lookup.reason === 'inactive') {
       setErrorMsg(ln.inactiveAccountError);
       return;
     }
+    if (lookup.reason !== 'ok' || !lookup.matched) {
+      setErrorMsg(ln.invalidPinError);
+      return;
+    }
+
+    const matched = lookup.matched;
+    const assigned =
+      matched.role === 'owner'
+        ? sessions.filter((s) => s.status === 'active')
+        : sessions.filter(
+            (s) => s.status === 'active' && isUserAssignedToSession(matched, s)
+          );
+    const preferredSessionId = assigned[0]?.id;
 
     setIsBusy(true);
     try {
       const uid = await ensureAnonymousFirebaseAuth();
-      onLoginSuccess({
-        ...matched,
-        authUid: uid,
-      });
+      onLoginSuccess(
+        {
+          ...matched,
+          authUid: uid,
+        },
+        preferredSessionId
+      );
     } catch {
       // Allow local offline entry even if anonymous Firebase call fails offline
-      onLoginSuccess(matched);
+      onLoginSuccess(matched, preferredSessionId);
     } finally {
       setIsBusy(false);
     }
@@ -356,6 +384,29 @@ export function LoginScreen({
                 </div>
               </div>
 
+              {previewAssignedSessions.length > 0 && (
+                <div className="rounded-xl border border-emerald-300 dark:border-emerald-800/80 bg-emerald-50/80 dark:bg-emerald-950/40 px-3.5 py-2.5 space-y-1.5">
+                  <div className="flex items-center gap-1.5 text-xs font-extrabold text-emerald-800 dark:text-emerald-300">
+                    <Store className="w-4 h-4 text-[#F75D08] shrink-0" aria-hidden="true" />
+                    <span>
+                      {previewAssignedSessions.length === 1
+                        ? ln.assignedSessionBadgeLabel
+                        : ln.assignedSessionsBadgeLabel}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {previewAssignedSessions.map((sess) => (
+                      <span
+                        key={sess.id}
+                        className="inline-flex items-center px-2.5 py-1 rounded-lg bg-white dark:bg-neutral-900 border border-emerald-200 dark:border-emerald-800 text-xs font-extrabold text-neutral-900 dark:text-white"
+                      >
+                        {sess.clientName}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               <button
                 type="submit"
                 disabled={isBusy || !pin.trim()}
@@ -363,26 +414,6 @@ export function LoginScreen({
               >
                 {isBusy ? ln.signingIn : ln.teamSignInBtn}
               </button>
-
-              {teamAccounts.length > 0 && (
-                <div className="pt-2 border-t border-neutral-100 dark:border-neutral-800">
-                  <div className="flex flex-wrap gap-1.5">
-                    {teamAccounts
-                      .filter((a) => a.isActive)
-                      .slice(0, 6)
-                      .map((acc) => (
-                        <button
-                          key={acc.id}
-                          type="button"
-                          onClick={() => setUsername(acc.name)}
-                          className="px-2.5 py-1 text-xs font-semibold rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-950 hover:border-[#F75D08] cursor-pointer"
-                        >
-                          {acc.name}
-                        </button>
-                      ))}
-                  </div>
-                </div>
-              )}
             </form>
           ) : (
             <div className="space-y-4">

@@ -1,11 +1,11 @@
-import { PRELOADED_CATALOG } from '../data/preloadedCatalog';
+import { LEGACY_DUMMY_BARCODES, PRELOADED_CATALOG } from '../data/preloadedCatalog';
 import { CatalogItem } from '../types/stocktaking';
 import { expandBarcodeCandidates } from './gs1';
 
 const DB_NAME = 'elite_stock_catalog_v1';
 const DB_VERSION = 1;
 const STORE_NAME = 'catalog_items';
-const SEEDED_FLAG_KEY = 'elite_stock_catalog_seeded_v1';
+const SEEDED_FLAG_KEY = 'elite_stock_catalog_seeded_v2';
 
 let dbPromise: Promise<IDBDatabase> | null = null;
 
@@ -31,10 +31,17 @@ export async function ensurePreloadedCatalogSeeded(): Promise<void> {
   try {
     const already = localStorage.getItem(SEEDED_FLAG_KEY);
     if (already === '1') return;
-    const count = await getCatalogCount();
-    if (count === 0) {
-      await upsertCatalogItems(PRELOADED_CATALOG);
+
+    // Remove any legacy dummy test barcodes (00001-00004) from prior builds
+    await deleteCatalogItemsByBarcodes(LEGACY_DUMMY_BARCODES);
+
+    const existing = await getAllCatalogItems();
+    const existingSet = new Set(existing.map((i) => i.barcode.trim()));
+    const missingReal = PRELOADED_CATALOG.filter((item) => !existingSet.has(item.barcode.trim()));
+    if (missingReal.length > 0) {
+      await upsertCatalogItems(missingReal);
     }
+
     localStorage.setItem(SEEDED_FLAG_KEY, '1');
   } catch {
     // Ignore IndexedDB unavailability
@@ -161,10 +168,63 @@ export async function bulkUpdateCatalogShelf(barcodes: string[], shelf: string):
 }
 
 export async function deleteCatalogItemByBarcode(barcode: string): Promise<void> {
+  const clean = barcode.trim();
+  if (!clean) return;
   const db = await openCatalogDb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, 'readwrite');
-    tx.objectStore(STORE_NAME).delete(barcode.trim());
+    tx.objectStore(STORE_NAME).delete(clean);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export async function deleteCatalogItemsByBarcodes(barcodes: string[]): Promise<void> {
+  const cleaned = barcodes.map((b) => b.trim()).filter(Boolean);
+  if (cleaned.length === 0) return;
+  const db = await openCatalogDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, 'readwrite');
+    const store = tx.objectStore(STORE_NAME);
+    for (const code of cleaned) {
+      store.delete(code);
+    }
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export async function syncCatalogFromCloudSnapshot(params: {
+  cloudItems: CatalogItem[];
+  pendingUpserts: CatalogItem[];
+  pendingDeletes: Set<string>;
+}): Promise<void> {
+  const { cloudItems, pendingUpserts, pendingDeletes } = params;
+  const merged = new Map<string, CatalogItem>();
+
+  for (const item of cloudItems) {
+    const code = item.barcode.trim();
+    if (!code || pendingDeletes.has(code)) continue;
+    merged.set(code, item);
+  }
+  for (const item of pendingUpserts) {
+    const code = item.barcode.trim();
+    if (!code || pendingDeletes.has(code)) continue;
+    merged.set(code, item);
+  }
+
+  const db = await openCatalogDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, 'readwrite');
+    const store = tx.objectStore(STORE_NAME);
+    store.clear();
+    for (const item of merged.values()) {
+      store.put({
+        ...item,
+        barcode: item.barcode.trim(),
+        shelf: item.shelf?.trim() || '',
+      });
+    }
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });

@@ -12,6 +12,7 @@ export interface AppUser {
   pin: string;
   isActive: boolean;
   createdAt: number;
+  sessionId?: string;
   email?: string;
   authUid?: string;
   isBootstrappedOwner?: boolean;
@@ -60,12 +61,15 @@ export interface StocktakeSession {
   ownerId: string;
   createdByName: string;
   systemFileName?: string;
+  assignedUserIds?: string[];
+  assignedUserNames?: string[];
   updatedAt?: number;
 }
 
 export interface CountedItem {
   id: string;
   sessionId: string;
+  storeName?: string;
   barcode: string;
   name: string;
   category: string;
@@ -92,6 +96,8 @@ export type ComparisonStatus = 'matched' | 'shortage' | 'surplus' | 'unlisted';
 
 export interface ComparisonRow {
   key: string;
+  sessionId?: string;
+  storeName?: string;
   barcode: string;
   name: string;
   category: string;
@@ -116,6 +122,7 @@ export interface OutboxMutation {
     | 'delete-session'
     | 'upsert-system-stock'
     | 'upsert-catalog'
+    | 'delete-catalog'
     | 'upsert-team-account'
     | 'delete-team-account'
     | 'upsert-category'

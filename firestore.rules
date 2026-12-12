@@ -104,13 +104,14 @@ service cloud.firestore {
           'id', 'name', 'role', 'pin', 'isActive', 'clientCreatedAt', 'clientUpdatedAt', 'updatedByUid', 'createdAt', 'updatedAt'
         ]) &&
         data.keys().hasOnly([
-          'id', 'name', 'role', 'pin', 'isActive', 'clientCreatedAt', 'clientUpdatedAt', 'updatedByUid', 'createdAt', 'updatedAt'
+          'id', 'name', 'role', 'pin', 'isActive', 'sessionId', 'clientCreatedAt', 'clientUpdatedAt', 'updatedByUid', 'createdAt', 'updatedAt'
         ]) &&
         data.id is string && data.id == accountId && isValidId(data.id) &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
         data.role in ['owner', 'counter'] &&
         data.pin is string && data.pin.size() >= 1 && data.pin.size() <= 64 &&
         data.isActive is bool &&
+        (!('sessionId' in data) || (data.sessionId is string && data.sessionId.size() <= 128 && (data.sessionId.size() == 0 || isValidId(data.sessionId)))) &&
         data.clientCreatedAt is number &&
         data.clientUpdatedAt is number &&
         data.updatedByUid is string && isValidId(data.updatedByUid) &&
@@ -142,7 +143,7 @@ service cloud.firestore {
         data.keys().hasOnly([
           'id', 'clientName', 'requireExpiryDate', 'unknownItemMode', 'defaultCategory',
           'status', 'finishedAtMs', 'expiresAtMs', 'ownerId', 'createdByName',
-          'systemFileName', 'clientCreatedAt', 'clientUpdatedAt', 'createdAt', 'updatedAt'
+          'systemFileName', 'assignedUserIds', 'assignedUserNames', 'clientCreatedAt', 'clientUpdatedAt', 'createdAt', 'updatedAt'
         ]) &&
         data.id is string && data.id == sessionId && isValidId(data.id) &&
         data.clientName is string && data.clientName.size() >= 1 && data.clientName.size() <= 140 &&
@@ -155,6 +156,8 @@ service cloud.firestore {
         data.ownerId is string && isValidId(data.ownerId) &&
         data.createdByName is string && data.createdByName.size() >= 1 && data.createdByName.size() <= 100 &&
         (!('systemFileName' in data) || (data.systemFileName is string && data.systemFileName.size() <= 200)) &&
+        (!('assignedUserIds' in data) || (data.assignedUserIds is list && data.assignedUserIds.size() <= 100 && (data.assignedUserIds.size() == 0 || data.assignedUserIds[0] is string))) &&
+        (!('assignedUserNames' in data) || (data.assignedUserNames is list && data.assignedUserNames.size() <= 100 && (data.assignedUserNames.size() == 0 || data.assignedUserNames[0] is string))) &&
         data.clientCreatedAt is number &&
         data.clientUpdatedAt is number &&
         data.createdAt is timestamp &&
@@ -178,12 +181,13 @@ service cloud.firestore {
           'clientUpdatedAt', 'createdAt', 'updatedAt'
         ]) &&
         data.keys().hasOnly([
-          'id', 'sessionId', 'barcode', 'name', 'category', 'shelf', 'expiryDate', 'batchNumber',
+          'id', 'sessionId', 'storeName', 'barcode', 'name', 'category', 'shelf', 'expiryDate', 'batchNumber',
           'quantity', 'countedById', 'countedByName', 'deviceUid', 'userBreakdown',
           'clientUpdatedAt', 'createdAt', 'updatedAt'
         ]) &&
         data.id is string && data.id.size() >= 1 && data.id.size() <= 180 &&
         data.sessionId is string && data.sessionId == sessionId && isValidId(data.sessionId) &&
+        (!('storeName' in data) || (data.storeName is string && data.storeName.size() <= 140)) &&
         data.barcode is string && data.barcode.size() >= 1 && data.barcode.size() <= 128 &&
         data.name is string && data.name.size() <= 200 &&
         data.category is string && data.category.size() >= 1 && data.category.size() <= 80 &&
@@ -357,7 +361,7 @@ service cloud.firestore {
         (isOwner() || existing().ownerId == request.auth.uid) &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'clientName', 'requireExpiryDate', 'unknownItemMode', 'defaultCategory',
-          'status', 'finishedAtMs', 'expiresAtMs', 'systemFileName', 'clientUpdatedAt', 'updatedAt'
+          'status', 'finishedAtMs', 'expiresAtMs', 'systemFileName', 'assignedUserIds', 'assignedUserNames', 'clientUpdatedAt', 'updatedAt'
         ]);
 
       allow delete: if isValidId(sessionId) && (
@@ -445,7 +449,7 @@ service cloud.firestore {
               get(/databases/$(database)/documents/sessions/$(sessionId)).data.status == 'active' &&
               incoming().deviceUid == request.auth.uid &&
               incoming().diff(existing()).affectedKeys().hasOnly([
-                'name', 'category', 'shelf', 'expiryDate', 'batchNumber', 'quantity', 'countedById', 'countedByName',
+                'storeName', 'name', 'category', 'shelf', 'expiryDate', 'batchNumber', 'quantity', 'countedById', 'countedByName',
                 'deviceUid', 'userBreakdown', 'clientUpdatedAt', 'updatedAt'
               ]) &&
               (existing().deviceUid == request.auth.uid || incoming().quantity >= existing().quantity)
@@ -471,10 +475,7 @@ service cloud.firestore {
         incoming().updatedByUid == request.auth.uid &&
         incoming().updatedAt == request.time;
 
-      allow delete: if isValidId(itemId) && (
-        isOwner() ||
-        (isSignedIn() && existing().updatedByUid == request.auth.uid)
-      );
+      allow delete: if isValidId(itemId) && (isOwner() || isSignedIn());
     }
   }
 }

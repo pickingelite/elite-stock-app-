@@ -12,6 +12,7 @@ import {
   PackageCheck,
   Plus,
   Search,
+  Store,
   Tag,
   Trash2,
   Upload,
@@ -30,7 +31,8 @@ import {
   SystemStockItem,
 } from '../types/stocktaking';
 import { playDuplicateBeep, playScanBeep, unlockAudio } from '../utils/audio';
-import { getCatalogItemByBarcode } from '../utils/catalogDb';
+import { getAllCatalogItems, getCatalogItemByBarcode } from '../utils/catalogDb';
+import { searchCatalogInMemory } from '../utils/catalogSearch';
 import {
   downloadSampleSystemStockExcel,
   exportQuickCountExcel,
@@ -38,6 +40,7 @@ import {
 } from '../utils/excelData';
 import { expandBarcodeCandidates, parseGs1Barcode } from '../utils/gs1';
 import { BarcodeScannerModal } from './BarcodeScannerModal';
+import { SessionComparisonDataset } from './ComparisonTab';
 import { DuplicateAlertModal } from './DuplicateAlertModal';
 
 interface QuickCountTabProps {
@@ -46,13 +49,17 @@ interface QuickCountTabProps {
   currentUser: AppUser;
   teamAccounts: AppUser[];
   activeSession: StocktakeSession | null;
+  allSessions?: StocktakeSession[];
+  sessionDatasets?: Record<string, SessionComparisonDataset>;
+  assignedSessions?: StocktakeSession[];
+  onSelectAssignedSession?: (sessionId: string) => void;
   categories: ProductCategory[];
   countedItems: CountedItem[];
   systemStock: SystemStockItem[];
   systemFileName: string;
   onUploadSystemStock: (items: SystemStockItem[], fileName: string) => void;
   onUpsertCountedItem: (item: CountedItem, learnedCatalog?: CatalogItem) => void;
-  onDeleteCountedItem: (itemId: string) => void;
+  onDeleteCountedItem: (itemId: string, sessionId?: string) => void;
   onNotify: (message: string, variant?: 'success' | 'error' | 'info') => void;
 }
 
@@ -91,6 +98,10 @@ export function QuickCountTab({
   currentUser,
   teamAccounts,
   activeSession,
+  allSessions = [],
+  sessionDatasets = {},
+  assignedSessions = [],
+  onSelectAssignedSession,
   categories,
   countedItems,
   systemStock,
@@ -131,6 +142,9 @@ export function QuickCountTab({
     learnedCatalog?: CatalogItem;
   } | null>(null);
 
+  const [recordSessionFilter, setRecordSessionFilter] = useState<string>(
+    () => activeSession?.id || 'ALL'
+  );
   const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
   const [scopeFilter, setScopeFilter] = useState<
     { type: 'all' } | { type: 'mine' } | { type: 'user'; userName: string }
@@ -141,6 +155,9 @@ export function QuickCountTab({
     setEntryCategory(activeSession?.defaultCategory || 'other');
     setLookup({ mode: 'idle' });
     setBarcodeInput('');
+    if (activeSession?.id) {
+      setRecordSessionFilter(activeSession.id);
+    }
   }, [activeSession?.id, activeSession?.defaultCategory]);
 
   // Index pre-stocktake Excel items by barcode (preserving all locations!)
@@ -256,6 +273,77 @@ export function QuickCountTab({
         setCameraOpen(false);
       }
       return;
+    }
+
+    // Name-based search fallback when user types a product name instead of digits
+    const trimmedRaw = rawCode.trim();
+    if (trimmedRaw.length >= 2 && !/^\d+$/.test(trimmedRaw)) {
+      const qLower = trimmedRaw.toLowerCase();
+      const sysByName = systemStock.filter((s) =>
+        s.name.toLowerCase().includes(qLower)
+      );
+      if (sysByName.length === 1) {
+        const hit = sysByName[0];
+        playScanBeep();
+        setEntryName(hit.name);
+        setEntryShelf(hit.shelf);
+        setEntryCategory(hit.category || activeSession.defaultCategory || 'other');
+        setLookup({
+          mode: 'single',
+          barcode: hit.barcode,
+          name: hit.name,
+          shelf: hit.shelf,
+          category: hit.category || activeSession.defaultCategory || 'other',
+          systemQty: hit.systemQty,
+          fromPreStock: true,
+          expiryDate: '',
+          batchNumber: '',
+        });
+        return;
+      }
+      if (sysByName.length > 1) {
+        const firstBarcode = sysByName[0].barcode;
+        const sameBarcodeHits = sysByName.filter((s) => s.barcode === firstBarcode);
+        if (sameBarcodeHits.length > 1) {
+          playScanBeep();
+          setEntryName(sameBarcodeHits[0].name);
+          setEntryShelf('');
+          setLookup({
+            mode: 'multi',
+            barcode: firstBarcode,
+            matches: sameBarcodeHits,
+            selected: null,
+            category: sameBarcodeHits[0].category || activeSession.defaultCategory || 'other',
+            expiryDate: '',
+            batchNumber: '',
+          });
+          return;
+        }
+      }
+
+      const allCat = await getAllCatalogItems();
+      const catHits = searchCatalogInMemory(allCat, trimmedRaw, 1);
+      if (catHits.length > 0) {
+        const hit = catHits[0];
+        const hitName =
+          locale === 'ar' ? hit.nameAr || hit.nameEn : hit.nameEn || hit.nameAr;
+        playScanBeep();
+        setEntryName(hitName);
+        setEntryShelf(hit.shelf || '');
+        setEntryCategory(hit.category || activeSession.defaultCategory || 'other');
+        setLookup({
+          mode: 'single',
+          barcode: hit.barcode,
+          name: hitName,
+          shelf: hit.shelf || '',
+          category: hit.category || activeSession.defaultCategory || 'other',
+          systemQty: null,
+          fromPreStock: false,
+          expiryDate: '',
+          batchNumber: '',
+        });
+        return;
+      }
     }
 
     // Unknown item
@@ -432,6 +520,7 @@ export function QuickCountTab({
     const savedItem: CountedItem = {
       id: `item_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
       sessionId: activeSession.id,
+      storeName: activeSession.clientName,
       barcode,
       name: finalName,
       category: entryCategory || activeSession.defaultCategory || 'other',
@@ -468,6 +557,7 @@ export function QuickCountTab({
     const prevUserQty = existing.userBreakdown?.[currentUser.name] || 0;
     const updated: CountedItem = {
       ...existing,
+      storeName: activeSession?.clientName || existing.storeName || '',
       name: pendingName || existing.name,
       shelf: pendingShelf || existing.shelf || '',
       quantity: nextQty,
@@ -556,9 +646,103 @@ export function QuickCountTab({
     });
   };
 
+  const filterableSessions = useMemo(() => {
+    if (isOwner) {
+      if (allSessions.length > 0) return allSessions;
+      return activeSession ? [activeSession] : [];
+    }
+    if (assignedSessions.length > 0) return assignedSessions;
+    return activeSession ? [activeSession] : [];
+  }, [isOwner, allSessions, assignedSessions, activeSession]);
+
+  const effectiveRecordSessionFilter = useMemo(() => {
+    if (recordSessionFilter === 'ALL') return 'ALL';
+    if (filterableSessions.some((s) => s.id === recordSessionFilter)) {
+      return recordSessionFilter;
+    }
+    return activeSession?.id || 'ALL';
+  }, [recordSessionFilter, filterableSessions, activeSession?.id]);
+
+  const storeNameBySession = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const s of filterableSessions) {
+      map[s.id] = s.clientName;
+    }
+    return map;
+  }, [filterableSessions]);
+
+  const systemStockBySession = useMemo(() => {
+    const map: Record<string, SystemStockItem[]> = {};
+    for (const s of filterableSessions) {
+      if (activeSession && s.id === activeSession.id) {
+        map[s.id] = systemStock;
+      } else {
+        map[s.id] = sessionDatasets[s.id]?.systemStock ?? [];
+      }
+    }
+    return map;
+  }, [filterableSessions, activeSession, systemStock, sessionDatasets]);
+
+  const sessionCountBadges = useMemo(() => {
+    const myNameLower = currentUser.name.trim().toLowerCase();
+    const counts: Record<string, number> = {};
+    let total = 0;
+    for (const s of filterableSessions) {
+      const raw =
+        activeSession && s.id === activeSession.id
+          ? countedItems
+          : sessionDatasets[s.id]?.countedItems ?? [];
+      const countForRole = isOwner
+        ? raw.length
+        : raw.filter(
+            (item) =>
+              item.countedById === currentUser.id ||
+              item.countedByName.trim().toLowerCase() === myNameLower ||
+              Object.entries(item.userBreakdown || {}).some(
+                ([u, q]) => u.trim().toLowerCase() === myNameLower && q > 0
+              )
+          ).length;
+      counts[s.id] = countForRole;
+      total += countForRole;
+    }
+    return { bySession: counts, total };
+  }, [
+    filterableSessions,
+    activeSession,
+    countedItems,
+    sessionDatasets,
+    isOwner,
+    currentUser.id,
+    currentUser.name,
+  ]);
+
+  const sessionFilteredPool = useMemo(() => {
+    if (effectiveRecordSessionFilter === 'ALL') {
+      const combined: CountedItem[] = [];
+      for (const s of filterableSessions) {
+        const list =
+          activeSession && s.id === activeSession.id
+            ? countedItems
+            : sessionDatasets[s.id]?.countedItems ?? [];
+        combined.push(...list);
+      }
+      return combined.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    }
+    if (activeSession && effectiveRecordSessionFilter === activeSession.id) {
+      return countedItems;
+    }
+    return sessionDatasets[effectiveRecordSessionFilter]?.countedItems ?? [];
+  }, [
+    effectiveRecordSessionFilter,
+    filterableSessions,
+    activeSession,
+    countedItems,
+    sessionDatasets,
+  ]);
+
   const myCountedPool = useMemo(() => {
     const myName = currentUser.name.trim().toLowerCase();
-    return countedItems.filter(
+    return sessionFilteredPool.filter(
       (item) =>
         item.countedById === currentUser.id ||
         item.countedByName.trim().toLowerCase() === myName ||
@@ -566,23 +750,41 @@ export function QuickCountTab({
           ([u, q]) => u.trim().toLowerCase() === myName && q > 0
         )
     );
-  }, [countedItems, currentUser.id, currentUser.name]);
+  }, [sessionFilteredPool, currentUser.id, currentUser.name]);
 
-  // Quick-filter user buttons for Owner: includes all named teamAccounts + any user found in countedItems
+  // Quick-filter user buttons for Owner: strictly scoped to users assigned to OR active in the selected session(s)
   const userQuickFilters = useMemo(() => {
     if (!isOwner) return [] as Array<{ name: string; count: number }>;
     const myLower = currentUser.name.trim().toLowerCase();
     const namesMap = new Map<string, string>();
-
+    const accountNameById = new Map<string, string>();
     for (const acc of teamAccounts) {
-      const clean = acc.name.trim();
-      const lower = clean.toLowerCase();
-      if (clean && lower !== myLower && !namesMap.has(lower)) {
-        namesMap.set(lower, clean);
+      if (acc.name.trim()) accountNameById.set(acc.id, acc.name.trim());
+    }
+
+    const targetSessions =
+      effectiveRecordSessionFilter === 'ALL'
+        ? filterableSessions
+        : filterableSessions.filter((s) => s.id === effectiveRecordSessionFilter);
+
+    for (const sess of targetSessions) {
+      for (const rawName of sess.assignedUserNames || []) {
+        const clean = rawName.trim();
+        const lower = clean.toLowerCase();
+        if (clean && lower !== myLower && !namesMap.has(lower)) {
+          namesMap.set(lower, clean);
+        }
+      }
+      for (const uid of sess.assignedUserIds || []) {
+        const clean = accountNameById.get(uid) || '';
+        const lower = clean.toLowerCase();
+        if (clean && lower !== myLower && !namesMap.has(lower)) {
+          namesMap.set(lower, clean);
+        }
       }
     }
 
-    for (const item of countedItems) {
+    for (const item of sessionFilteredPool) {
       const primary = item.countedByName.trim();
       if (primary && primary.toLowerCase() !== myLower && !namesMap.has(primary.toLowerCase())) {
         namesMap.set(primary.toLowerCase(), primary);
@@ -598,9 +800,27 @@ export function QuickCountTab({
 
     return Array.from(namesMap.values()).map((name) => ({
       name,
-      count: countedItems.filter((item) => itemBelongsToUserName(item, name)).length,
+      count: sessionFilteredPool.filter((item) => itemBelongsToUserName(item, name)).length,
     }));
-  }, [isOwner, teamAccounts, countedItems, currentUser.name]);
+  }, [
+    isOwner,
+    teamAccounts,
+    filterableSessions,
+    effectiveRecordSessionFilter,
+    sessionFilteredPool,
+    currentUser.name,
+  ]);
+
+  useEffect(() => {
+    if (
+      scopeFilter.type === 'user' &&
+      !userQuickFilters.some(
+        (u) => u.name.toLowerCase() === scopeFilter.userName.toLowerCase()
+      )
+    ) {
+      setScopeFilter({ type: 'all' });
+    }
+  }, [scopeFilter, userQuickFilters]);
 
   const activeFilterUserName = useMemo(() => {
     if (!isOwner || scopeFilter.type === 'mine') return currentUser.name;
@@ -611,12 +831,12 @@ export function QuickCountTab({
   const scopedPool = useMemo(() => {
     if (!isOwner || scopeFilter.type === 'mine') return myCountedPool;
     if (scopeFilter.type === 'user') {
-      return countedItems.filter((item) =>
+      return sessionFilteredPool.filter((item) =>
         itemBelongsToUserName(item, scopeFilter.userName)
       );
     }
-    return countedItems;
-  }, [isOwner, scopeFilter, myCountedPool, countedItems]);
+    return sessionFilteredPool;
+  }, [isOwner, scopeFilter, myCountedPool, sessionFilteredPool]);
 
   const usedCategoryIds = useMemo(() => {
     const set = new Set<string>();
@@ -631,43 +851,75 @@ export function QuickCountTab({
     return scopedPool.filter((item) => {
       if (categoryFilter !== 'ALL' && item.category !== categoryFilter) return false;
       if (!q) return true;
+      const storeLabel = (
+        item.storeName ||
+        storeNameBySession[item.sessionId] ||
+        ''
+      ).toLowerCase();
       return (
         item.barcode.toLowerCase().includes(q) ||
         item.name.toLowerCase().includes(q) ||
         (item.shelf || '').toLowerCase().includes(q) ||
-        item.countedByName.toLowerCase().includes(q)
+        item.countedByName.toLowerCase().includes(q) ||
+        storeLabel.includes(q)
       );
     });
-  }, [scopedPool, categoryFilter, searchQuery]);
+  }, [scopedPool, categoryFilter, searchQuery, storeNameBySession]);
+
+  const selectedFilterSession = useMemo(
+    () =>
+      effectiveRecordSessionFilter === 'ALL'
+        ? null
+        : filterableSessions.find((s) => s.id === effectiveRecordSessionFilter) ?? null,
+    [effectiveRecordSessionFilter, filterableSessions]
+  );
 
   const exportButtonLabel = useMemo(() => {
     const catSuffix =
       categoryFilter !== 'ALL'
         ? ` — ${getCategoryLabel(categoryFilter, categories, locale)}`
         : '';
+    const storeSuffix =
+      effectiveRecordSessionFilter === 'ALL'
+        ? ` (${qc.allSessionsFilter})`
+        : selectedFilterSession &&
+            (!activeSession || selectedFilterSession.id !== activeSession.id)
+          ? ` (${selectedFilterSession.clientName})`
+          : '';
     if (!isOwner || scopeFilter.type === 'mine') {
       return locale === 'ar'
-        ? `تصدير جرد ${currentUser.name}${catSuffix} (Excel)`
-        : `Export ${currentUser.name}${catSuffix} (Excel)`;
+        ? `تصدير جرد ${currentUser.name}${storeSuffix}${catSuffix} (Excel)`
+        : `Export ${currentUser.name}${storeSuffix}${catSuffix} (Excel)`;
     }
     if (scopeFilter.type === 'user') {
       return locale === 'ar'
-        ? `تصدير جرد ${scopeFilter.userName}${catSuffix} (Excel)`
-        : `Export ${scopeFilter.userName}${catSuffix} (Excel)`;
+        ? `تصدير جرد ${scopeFilter.userName}${storeSuffix}${catSuffix} (Excel)`
+        : `Export ${scopeFilter.userName}${storeSuffix}${catSuffix} (Excel)`;
     }
     return locale === 'ar'
-      ? `تصدير جميع المستخدمين${catSuffix} (Excel)`
-      : `Export All Users${catSuffix} (Excel)`;
-  }, [isOwner, scopeFilter, currentUser.name, categoryFilter, categories, locale]);
+      ? `تصدير جميع المستخدمين${storeSuffix}${catSuffix} (Excel)`
+      : `Export All Users${storeSuffix}${catSuffix} (Excel)`;
+  }, [
+    isOwner,
+    scopeFilter,
+    currentUser.name,
+    categoryFilter,
+    categories,
+    locale,
+    effectiveRecordSessionFilter,
+    selectedFilterSession,
+    activeSession,
+    qc.allSessionsFilter,
+  ]);
 
   if (!activeSession) {
     return (
       <div className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-8 text-center space-y-2">
         <h2 className="text-lg font-extrabold text-neutral-900 dark:text-white">
-          {qc.noSessionTitle}
+          {isOwner ? qc.noSessionTitle : qc.noAssignedSessionTitle}
         </h2>
         <p className="text-sm text-neutral-500 dark:text-neutral-400 max-w-md mx-auto">
-          {qc.noSessionBody}
+          {isOwner ? qc.noSessionBody : qc.noAssignedSessionBody}
         </p>
       </div>
     );
@@ -675,6 +927,34 @@ export function QuickCountTab({
 
   return (
     <div className="space-y-4">
+      {/* Counter Assigned Store Switcher (only shows stores assigned to this counter) */}
+      {!isOwner && assignedSessions.length > 1 && onSelectAssignedSession && (
+        <section className="rounded-2xl border border-[#F75D08]/40 bg-amber-50/40 dark:bg-amber-950/20 px-4 py-3 space-y-2">
+          <p className="text-xs font-extrabold text-neutral-800 dark:text-neutral-200">
+            {qc.switchStoreLabel} ({assignedSessions.length})
+          </p>
+          <div className="flex flex-wrap gap-2">
+            {assignedSessions.map((sess) => {
+              const selected = sess.id === activeSession.id;
+              return (
+                <button
+                  key={sess.id}
+                  type="button"
+                  onClick={() => onSelectAssignedSession(sess.id)}
+                  className={`min-h-[38px] px-3.5 rounded-xl text-xs sm:text-sm font-extrabold border transition-colors cursor-pointer ${
+                    selected
+                      ? 'bg-[#F75D08] text-white border-[#F75D08] shadow-xs'
+                      : 'bg-white dark:bg-neutral-900 text-neutral-800 dark:text-neutral-200 border-neutral-200 dark:border-neutral-700 hover:border-[#F75D08]'
+                  }`}
+                >
+                  {sess.clientName}
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       {/* Archived Banner */}
       {isArchived && (
         <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-4 py-3 text-xs sm:text-sm font-bold text-amber-900 dark:text-amber-200">
@@ -682,8 +962,8 @@ export function QuickCountTab({
         </div>
       )}
 
-      {/* Pre-Stocktake File Status & Quick Upload for Owner */}
-      {(isOwner || systemStock.length > 0) && (
+      {/* Pre-Stocktake File Status & Quick Upload for Owner Only */}
+      {isOwner && (
         <div className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-center gap-2 text-xs sm:text-sm">
             <FileSpreadsheet
@@ -705,7 +985,7 @@ export function QuickCountTab({
             </span>
           </div>
 
-          {isOwner && !isArchived && (
+          {!isArchived && (
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               <input
                 ref={preStockUploadRef}
@@ -812,7 +1092,7 @@ export function QuickCountTab({
                       </p>
                     </div>
 
-                    {lookup.systemQty !== null && (
+                    {isOwner && lookup.systemQty !== null && (
                       <div className="rounded-xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 px-3 py-1.5 text-end">
                         <span className="block text-[11px] text-neutral-500 dark:text-neutral-400">
                           {qc.systemQtyLabel}
@@ -851,17 +1131,19 @@ export function QuickCountTab({
                         {lookup.barcode}
                       </p>
                     </div>
-                    <div className="rounded-xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 px-3 py-1.5 text-end">
-                      <span className="block text-[11px] text-neutral-500 dark:text-neutral-400">
-                        {locale === 'ar' ? 'إجمالي كمية النظام' : 'Total System Qty'}
-                      </span>
-                      <span className="text-base font-extrabold font-mono tabular-nums">
-                        {lookup.matches.reduce(
-                          (sum, m) => sum + (Number(m.systemQty) || 0),
-                          0
-                        )}
-                      </span>
-                    </div>
+                    {isOwner && (
+                      <div className="rounded-xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 px-3 py-1.5 text-end">
+                        <span className="block text-[11px] text-neutral-500 dark:text-neutral-400">
+                          {locale === 'ar' ? 'إجمالي كمية النظام' : 'Total System Qty'}
+                        </span>
+                        <span className="text-base font-extrabold font-mono tabular-nums">
+                          {lookup.matches.reduce(
+                            (sum, m) => sum + (Number(m.systemQty) || 0),
+                            0
+                          )}
+                        </span>
+                      </div>
+                    )}
                   </div>
 
                   <p className="text-xs font-bold text-neutral-700 dark:text-neutral-300">
@@ -898,9 +1180,11 @@ export function QuickCountTab({
                             />
                             <span>{m.shelf || qc.noShelf}</span>
                           </span>
-                          <span className="text-xs font-mono font-bold tabular-nums opacity-90">
-                            {qc.systemQtyLabel}: {m.systemQty}
-                          </span>
+                          {isOwner && (
+                            <span className="text-xs font-mono font-bold tabular-nums opacity-90">
+                              {qc.systemQtyLabel}: {m.systemQty}
+                            </span>
+                          )}
                         </button>
                       );
                     })}
@@ -1053,6 +1337,53 @@ export function QuickCountTab({
 
       {/* Counted Items List Section (Vertical Stacked 1-Column List) */}
       <section className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-4 sm:p-5 space-y-4 shadow-xs">
+        {/* Session / Store Filter Bar */}
+        {((isOwner && filterableSessions.length > 0) ||
+          (!isOwner && filterableSessions.length > 1)) && (
+          <div className="flex flex-wrap items-center gap-2 pb-2 border-b border-neutral-100 dark:border-neutral-800">
+            <span className="inline-flex items-center gap-1.5 text-xs font-extrabold text-neutral-600 dark:text-neutral-300 me-1">
+              <Store className="w-3.5 h-3.5 text-[#F75D08]" aria-hidden="true" />
+              <span>{qc.sessionFilterLabel}:</span>
+            </span>
+
+            <button
+              type="button"
+              onClick={() => {
+                setRecordSessionFilter('ALL');
+                setCategoryFilter('ALL');
+              }}
+              className={`min-h-[36px] px-3 text-xs font-bold rounded-xl border transition-colors cursor-pointer ${
+                effectiveRecordSessionFilter === 'ALL'
+                  ? 'bg-neutral-900 text-white border-neutral-900 dark:bg-white dark:text-neutral-950 dark:border-white'
+                  : 'bg-neutral-50 dark:bg-neutral-950 text-neutral-700 dark:text-neutral-300 border-neutral-200 dark:border-neutral-700 hover:border-[#F75D08]'
+              }`}
+            >
+              {qc.allSessionsFilter} ({sessionCountBadges.total})
+            </button>
+
+            {filterableSessions.map((sess) => {
+              const selected = effectiveRecordSessionFilter === sess.id;
+              return (
+                <button
+                  key={sess.id}
+                  type="button"
+                  onClick={() => {
+                    setRecordSessionFilter(sess.id);
+                    setCategoryFilter('ALL');
+                  }}
+                  className={`min-h-[36px] px-3 text-xs font-bold rounded-xl border transition-colors cursor-pointer ${
+                    selected
+                      ? 'bg-[#F75D08] text-white border-[#F75D08]'
+                      : 'bg-neutral-50 dark:bg-neutral-950 text-neutral-700 dark:text-neutral-300 border-neutral-200 dark:border-neutral-700 hover:border-[#F75D08]'
+                  }`}
+                >
+                  {sess.clientName} ({sessionCountBadges.bySession[sess.id] ?? 0})
+                </button>
+              );
+            })}
+          </div>
+        )}
+
         {/* Category Tabs */}
         <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
           <button
@@ -1114,7 +1445,7 @@ export function QuickCountTab({
                       : 'bg-neutral-50 dark:bg-neutral-950 border-neutral-200 dark:border-neutral-700'
                   }`}
                 >
-                  {qc.allItems} ({countedItems.length})
+                  {qc.allItems} ({sessionFilteredPool.length})
                 </button>
 
                 <button
@@ -1160,24 +1491,31 @@ export function QuickCountTab({
               </>
             )}
 
-            <button
-              type="button"
-              disabled={visibleItems.length === 0}
-              onClick={() =>
-                exportQuickCountExcel({
-                  storeName: activeSession.clientName,
-                  items: visibleItems,
-                  systemStock,
-                  categories,
-                  locale,
-                  userFilterName: activeFilterUserName,
-                })
-              }
-              className="min-h-[40px] px-3.5 inline-flex items-center gap-1.5 text-xs font-bold rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-40 cursor-pointer"
-            >
-              <Download className="w-4 h-4" aria-hidden="true" />
-              <span>{exportButtonLabel}</span>
-            </button>
+            {isOwner && (
+              <button
+                type="button"
+                disabled={visibleItems.length === 0}
+                onClick={() =>
+                  exportQuickCountExcel({
+                    storeName:
+                      effectiveRecordSessionFilter === 'ALL'
+                        ? 'All_Sessions'
+                        : selectedFilterSession?.clientName || activeSession.clientName,
+                    items: visibleItems,
+                    systemStock,
+                    systemStockBySession,
+                    storeNameBySession,
+                    categories,
+                    locale,
+                    userFilterName: activeFilterUserName,
+                  })
+                }
+                className="min-h-[40px] px-3.5 inline-flex items-center gap-1.5 text-xs font-bold rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-40 cursor-pointer"
+              >
+                <Download className="w-4 h-4" aria-hidden="true" />
+                <span>{exportButtonLabel}</span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -1189,11 +1527,15 @@ export function QuickCountTab({
         ) : (
           <div className="grid grid-cols-1 gap-3">
             {visibleItems.map((item) => {
+              const itemSession = filterableSessions.find((s) => s.id === item.sessionId);
+              const isItemSessionArchived = itemSession
+                ? itemSession.status === 'archived'
+                : isArchived;
               const isOwn =
                 isOwner ||
                 item.countedByName === currentUser.name ||
                 item.deviceUid === (currentUser.authUid || currentUser.id);
-              const canEdit = !isArchived && isOwn;
+              const canEdit = !isItemSessionArchived && isOwn;
               const activeContributors = Object.entries(item.userBreakdown || {}).filter(
                 ([, q]) => q > 0
               );
@@ -1207,6 +1549,8 @@ export function QuickCountTab({
               const displayedQty = activeFilterUserName
                 ? getUserQtyForItem(item, activeFilterUserName)
                 : item.quantity;
+              const itemStoreLabel =
+                item.storeName || storeNameBySession[item.sessionId] || activeSession.clientName;
 
               return (
                 <article
@@ -1227,7 +1571,7 @@ export function QuickCountTab({
                       {canEdit && (
                         <button
                           type="button"
-                          onClick={() => onDeleteCountedItem(item.id)}
+                          onClick={() => onDeleteCountedItem(item.id, item.sessionId)}
                           aria-label={qc.deleteAria}
                           className="w-9 h-9 rounded-lg border border-rose-200 dark:border-rose-900/60 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 flex items-center justify-center shrink-0 cursor-pointer"
                         >
@@ -1237,6 +1581,16 @@ export function QuickCountTab({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2 text-xs">
+                      {(effectiveRecordSessionFilter === 'ALL' ||
+                        filterableSessions.length > 1) && (
+                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-neutral-100 dark:bg-neutral-900 font-bold text-neutral-800 dark:text-neutral-200">
+                          <Store className="w-3.5 h-3.5 text-[#F75D08]" aria-hidden="true" />
+                          <span>
+                            {qc.storeBadgePrefix}: {itemStoreLabel}
+                          </span>
+                        </span>
+                      )}
+
                       {/* Category Badge or Dropdown */}
                       {canEdit ? (
                         <label className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-900">
@@ -1306,7 +1660,7 @@ export function QuickCountTab({
                         </span>
                       </span>
 
-                      {!canEdit && !isArchived && (
+                      {!canEdit && !isItemSessionArchived && (
                         <span className="inline-flex items-center gap-1 text-neutral-500 dark:text-neutral-400">
                           <Lock className="w-3.5 h-3.5" aria-hidden="true" />
                           <span>{qc.readOnlyOtherUser}</span>

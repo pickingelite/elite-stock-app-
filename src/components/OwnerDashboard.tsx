@@ -3,6 +3,7 @@ import {
   Archive,
   CheckCircle2,
   Download,
+  Edit3,
   Eye,
   EyeOff,
   FileSpreadsheet,
@@ -12,6 +13,7 @@ import {
   MapPin,
   Plus,
   RotateCcw,
+  Save,
   Search,
   Shield,
   Tag,
@@ -69,7 +71,11 @@ interface OwnerDashboardProps {
     requireExpiryDate: boolean;
     unknownItemMode: UnknownItemMode;
     defaultCategory: string;
+    assignedUserIds: string[];
+    assignedUserNames: string[];
+    newUsers: Array<{ name: string; pin: string; role: UserRole }>;
   }) => void;
+  onUpdateSession: (session: StocktakeSession) => void;
   onSelectSession: (sessionId: string) => void;
   onArchiveSession: (session: StocktakeSession) => void;
   onReopenSession: (session: StocktakeSession) => void;
@@ -85,7 +91,9 @@ interface OwnerDashboardProps {
     isActive: boolean;
   }) => Promise<void>;
   onDeleteInvite: (inviteId: string) => Promise<void>;
-  onSyncCatalogItems: (items: CatalogItem[]) => void;
+  onSyncCatalogItems: (items: CatalogItem[]) => Promise<void> | void;
+  onDeleteCatalogItems: (barcodes: string[]) => Promise<void> | void;
+  catalogVersion: number;
   onSaveCategory: (category: ProductCategory) => void;
   onDeleteCategory: (categoryId: string) => void;
   onNotify: (message: string, variant?: 'success' | 'error' | 'info') => void;
@@ -105,6 +113,7 @@ export function OwnerDashboard({
   ownerInvites,
   categories,
   onCreateSession,
+  onUpdateSession,
   onSelectSession,
   onArchiveSession,
   onReopenSession,
@@ -116,6 +125,8 @@ export function OwnerDashboard({
   onSaveInvite,
   onDeleteInvite,
   onSyncCatalogItems,
+  onDeleteCatalogItems,
+  catalogVersion,
   onSaveCategory,
   onDeleteCategory,
   onNotify,
@@ -128,6 +139,21 @@ export function OwnerDashboard({
   const [requireExpiry, setRequireExpiry] = useState(false);
   const [unknownMode, setUnknownMode] = useState<UnknownItemMode>('skip-name');
   const [defaultCategory, setDefaultCategory] = useState('other');
+  const [assignedUserIds, setAssignedUserIds] = useState<string[]>([]);
+  const [draftUsers, setDraftUsers] = useState<Array<{ tempId: string; name: string; pin: string }>>(
+    () => [
+      {
+        tempId: `draft_${Date.now().toString(36)}_0`,
+        name: '',
+        pin: '',
+      },
+    ]
+  );
+  const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
+  const [editClientName, setEditClientName] = useState('');
+  const [editAssignedIds, setEditAssignedIds] = useState<string[]>([]);
+  const [editNewUserName, setEditNewUserName] = useState('');
+  const [editNewUserPin, setEditNewUserPin] = useState('');
   const [confirmDeleteSessionId, setConfirmDeleteSessionId] = useState<string | null>(null);
   const preStockInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -148,12 +174,15 @@ export function OwnerDashboard({
   const [catalogSearch, setCatalogSearch] = useState('');
   const [selectedBarcodes, setSelectedBarcodes] = useState<string[]>([]);
   const [bulkShelf, setBulkShelf] = useState('');
+  const [confirmDeleteSelected, setConfirmDeleteSelected] = useState(false);
+  const [isCatalogBusy, setIsCatalogBusy] = useState(false);
   const [newSkuBarcode, setNewSkuBarcode] = useState('');
   const [newSkuNameAr, setNewSkuNameAr] = useState('');
   const [newSkuNameEn, setNewSkuNameEn] = useState('');
   const [newSkuShelf, setNewSkuShelf] = useState('');
   const [newSkuCategory, setNewSkuCategory] = useState('other');
   const catalogUploadRef = useRef<HTMLInputElement | null>(null);
+  const selectAllRef = useRef<HTMLInputElement | null>(null);
 
   // Categories state
   const [catNameAr, setCatNameAr] = useState('');
@@ -168,12 +197,66 @@ export function OwnerDashboard({
     if (subTab === 'catalog') {
       void refreshLocalCatalog();
     }
-  }, [subTab]);
+  }, [subTab, catalogVersion]);
 
   const filteredCatalog = useMemo(
     () => searchCatalogInMemory(catalogItems, catalogSearch, 100),
     [catalogItems, catalogSearch]
   );
+
+  const visibleBarcodes = useMemo(
+    () => filteredCatalog.map((i) => i.barcode),
+    [filteredCatalog]
+  );
+
+  const selectedSet = useMemo(() => new Set(selectedBarcodes), [selectedBarcodes]);
+
+  const allVisibleSelected =
+    visibleBarcodes.length > 0 && visibleBarcodes.every((b) => selectedSet.has(b));
+  const someVisibleSelected =
+    visibleBarcodes.some((b) => selectedSet.has(b)) && !allVisibleSelected;
+
+  useEffect(() => {
+    if (selectAllRef.current) {
+      selectAllRef.current.indeterminate = someVisibleSelected;
+    }
+  }, [someVisibleSelected]);
+
+  useEffect(() => {
+    if (selectedBarcodes.length === 0) {
+      setConfirmDeleteSelected(false);
+    }
+  }, [selectedBarcodes.length]);
+
+  // General / unscoped users (not bound to a specific session) + counter email invites
+  const assignableGlobalUsers = useMemo(() => {
+    const list: Array<{ id: string; name: string; role: UserRole; pin?: string }> = [];
+    const seen = new Set<string>();
+    for (const acc of teamAccounts) {
+      if (!acc.isActive) continue;
+      if (acc.sessionId && acc.sessionId.trim()) continue;
+      if (seen.has(acc.id)) continue;
+      seen.add(acc.id);
+      list.push({ id: acc.id, name: acc.name, role: acc.role, pin: acc.pin });
+    }
+    for (const inv of ownerInvites) {
+      if (!inv.isActive || inv.role !== 'counter') continue;
+      if (seen.has(inv.inviteId)) continue;
+      seen.add(inv.inviteId);
+      list.push({
+        id: inv.inviteId,
+        name: inv.displayName || inv.email,
+        role: inv.role,
+      });
+    }
+    return list.sort((a, b) => (a.role === b.role ? 0 : a.role === 'counter' ? -1 : 1));
+  }, [teamAccounts, ownerInvites]);
+
+  const sessionNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const s of sessions) map.set(s.id, s.clientName);
+    return map;
+  }, [sessions]);
 
   const activeSessions = useMemo(
     () => sessions.filter((s) => s.status === 'active'),
@@ -184,16 +267,188 @@ export function OwnerDashboard({
     [sessions]
   );
 
+  const toggleCreateUserId = (uid: string) => {
+    setAssignedUserIds((prev) =>
+      prev.includes(uid) ? prev.filter((id) => id !== uid) : [...prev, uid]
+    );
+  };
+
+  const toggleEditUserId = (uid: string) => {
+    setEditAssignedIds((prev) =>
+      prev.includes(uid) ? prev.filter((id) => id !== uid) : [...prev, uid]
+    );
+  };
+
+  const addDraftUserRow = () => {
+    setDraftUsers((prev) => [
+      ...prev,
+      {
+        tempId: `draft_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        name: '',
+        pin: '',
+      },
+    ]);
+  };
+
+  const updateDraftUserRow = (tempId: string, patch: { name?: string; pin?: string }) => {
+    setDraftUsers((prev) =>
+      prev.map((row) => (row.tempId === tempId ? { ...row, ...patch } : row))
+    );
+  };
+
+  const removeDraftUserRow = (tempId: string) => {
+    setDraftUsers((prev) => {
+      if (prev.length <= 1) {
+        return [{ ...prev[0], name: '', pin: '' }];
+      }
+      return prev.filter((row) => row.tempId !== tempId);
+    });
+  };
+
+  const hasExactNamePinCollision = (
+    name: string,
+    pin: string,
+    extraList: Array<{ name: string; pin: string }> = []
+  ): boolean => {
+    const cleanName = name.trim().toLowerCase();
+    const cleanPin = pin.trim();
+    if (!cleanName || !cleanPin) return false;
+    const hitExisting = teamAccounts.some(
+      (acc) => acc.name.trim().toLowerCase() === cleanName && acc.pin.trim() === cleanPin
+    );
+    if (hitExisting) return true;
+    return extraList.some(
+      (u) => u.name.trim().toLowerCase() === cleanName && u.pin.trim() === cleanPin
+    );
+  };
+
   const handleCreateSessionSubmit = (e: FormEvent) => {
     e.preventDefault();
     if (!clientName.trim()) return;
+
+    const nonEmptyDrafts = draftUsers.filter((r) => r.name.trim() || r.pin.trim());
+    for (const row of nonEmptyDrafts) {
+      if (!row.name.trim() || !row.pin.trim()) {
+        onNotify(ow.incompleteUserRowError, 'error');
+        return;
+      }
+    }
+
+    const newUsers: Array<{ name: string; pin: string; role: UserRole }> = [];
+    for (const row of nonEmptyDrafts) {
+      const cleanName = row.name.trim();
+      const cleanPin = row.pin.trim();
+      if (hasExactNamePinCollision(cleanName, cleanPin, newUsers)) {
+        onNotify(ow.duplicateUserError, 'error');
+        return;
+      }
+      newUsers.push({ name: cleanName, pin: cleanPin, role: 'counter' });
+    }
+
+    const assignedNames = assignedUserIds
+      .map((id) => assignableGlobalUsers.find((u) => u.id === id)?.name || '')
+      .filter(Boolean);
+
     onCreateSession({
       clientName: clientName.trim(),
       requireExpiryDate: requireExpiry,
       unknownItemMode: unknownMode,
       defaultCategory,
+      assignedUserIds,
+      assignedUserNames: assignedNames,
+      newUsers,
     });
     setClientName('');
+    setAssignedUserIds([]);
+    setDraftUsers([
+      {
+        tempId: `draft_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        name: '',
+        pin: '',
+      },
+    ]);
+  };
+
+  const startEditingSession = (sess: StocktakeSession) => {
+    setEditingSessionId(sess.id);
+    setEditClientName(sess.clientName);
+    setEditNewUserName('');
+    setEditNewUserPin('');
+    const matchedIds = new Set<string>(sess.assignedUserIds || []);
+    for (const acc of teamAccounts) {
+      if (acc.sessionId === sess.id) matchedIds.add(acc.id);
+    }
+    for (const name of sess.assignedUserNames || []) {
+      const hit = assignableGlobalUsers.find(
+        (u) => u.name.trim().toLowerCase() === name.trim().toLowerCase()
+      );
+      if (hit) matchedIds.add(hit.id);
+    }
+    setEditAssignedIds(Array.from(matchedIds));
+  };
+
+  const handleAddInlineUserToSession = (sess: StocktakeSession) => {
+    const cleanName = editNewUserName.trim();
+    const cleanPin = editNewUserPin.trim();
+    if (!cleanName || !cleanPin) {
+      onNotify(ow.incompleteUserRowError, 'error');
+      return;
+    }
+    if (hasExactNamePinCollision(cleanName, cleanPin)) {
+      onNotify(ow.duplicateUserError, 'error');
+      return;
+    }
+    const newId = `team_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    const newAccount: AppUser = {
+      id: newId,
+      name: cleanName,
+      pin: cleanPin,
+      role: 'counter',
+      isActive: true,
+      sessionId: sess.id,
+      createdAt: Date.now(),
+    };
+    onSaveTeamAccount(newAccount);
+
+    const nextIds = Array.from(new Set([...editAssignedIds, newId]));
+    setEditAssignedIds(nextIds);
+
+    const nextNames = Array.from(
+      new Set([
+        ...(sess.assignedUserNames || []),
+        cleanName,
+      ])
+    );
+    onUpdateSession({
+      ...sess,
+      clientName: editClientName.trim() || sess.clientName,
+      assignedUserIds: nextIds,
+      assignedUserNames: nextNames,
+      updatedAt: Date.now(),
+    });
+    setEditNewUserName('');
+    setEditNewUserPin('');
+  };
+
+  const handleSaveSessionEdit = (sess: StocktakeSession) => {
+    const cleanName = editClientName.trim() || sess.clientName;
+    const sessionOwnedAccounts = teamAccounts.filter((acc) => acc.sessionId === sess.id);
+    const names = editAssignedIds
+      .map(
+        (id) =>
+          sessionOwnedAccounts.find((a) => a.id === id)?.name ||
+          assignableGlobalUsers.find((u) => u.id === id)?.name ||
+          ''
+      )
+      .filter(Boolean);
+    onUpdateSession({
+      ...sess,
+      clientName: cleanName,
+      assignedUserIds: editAssignedIds,
+      assignedUserNames: Array.from(new Set(names)),
+      updatedAt: Date.now(),
+    });
+    setEditingSessionId(null);
   };
 
   const handleUploadPreStock = async (e: ChangeEvent<HTMLInputElement>) => {
@@ -294,7 +549,7 @@ export function OwnerDashboard({
         return;
       }
       await upsertCatalogItems(parsed);
-      onSyncCatalogItems(parsed);
+      await onSyncCatalogItems(parsed);
       await refreshLocalCatalog();
       onNotify(
         locale === 'ar'
@@ -308,24 +563,72 @@ export function OwnerDashboard({
   };
 
   const handleApplyBulkShelf = async () => {
-    if (selectedBarcodes.length === 0) return;
-    await bulkUpdateCatalogShelf(selectedBarcodes, bulkShelf);
-    const updated = catalogItems
-      .filter((i) => selectedBarcodes.includes(i.barcode))
-      .map((i) => ({ ...i, shelf: bulkShelf.trim(), updatedAt: Date.now() }));
-    onSyncCatalogItems(updated);
-    await refreshLocalCatalog();
-    setSelectedBarcodes([]);
-    setBulkShelf('');
-    onNotify(
-      locale === 'ar' ? 'تم تحديث الرف للأصناف المحددة.' : 'Updated shelf for selected SKUs.',
-      'success'
-    );
+    if (selectedBarcodes.length === 0 || isCatalogBusy) return;
+    setIsCatalogBusy(true);
+    try {
+      const cleanShelf = bulkShelf.trim();
+      await bulkUpdateCatalogShelf(selectedBarcodes, cleanShelf);
+      const targetSet = new Set(selectedBarcodes.map((b) => b.trim()));
+      const updated = catalogItems
+        .filter((i) => targetSet.has(i.barcode.trim()))
+        .map((i) => ({ ...i, shelf: cleanShelf, updatedAt: Date.now() }));
+      await onSyncCatalogItems(updated);
+      await refreshLocalCatalog();
+      setSelectedBarcodes([]);
+      setBulkShelf('');
+      onNotify(
+        locale === 'ar'
+          ? `تم تحديث الرف لـ ${updated.length} صنف.`
+          : `Updated shelf for ${updated.length} SKUs.`,
+        'success'
+      );
+    } catch {
+      onNotify(
+        locale === 'ar' ? 'تعذر تحديث الرف للأصناف المحددة.' : 'Failed to update shelf.',
+        'error'
+      );
+    } finally {
+      setIsCatalogBusy(false);
+    }
+  };
+
+  const handleToggleSelectAllVisible = () => {
+    if (visibleBarcodes.length === 0 || isCatalogBusy) return;
+    if (allVisibleSelected) {
+      const visSet = new Set(visibleBarcodes);
+      setSelectedBarcodes((prev) => prev.filter((b) => !visSet.has(b)));
+    } else {
+      setSelectedBarcodes((prev) => {
+        const next = new Set(prev);
+        for (const b of visibleBarcodes) next.add(b);
+        return Array.from(next);
+      });
+    }
+  };
+
+  const handleDeleteSelectedCatalog = async () => {
+    if (selectedBarcodes.length === 0 || isCatalogBusy) return;
+    setIsCatalogBusy(true);
+    try {
+      const count = selectedBarcodes.length;
+      await onDeleteCatalogItems(selectedBarcodes);
+      await refreshLocalCatalog();
+      setSelectedBarcodes([]);
+      setConfirmDeleteSelected(false);
+      onNotify(ow.deletedSelectedToast(count), 'success');
+    } catch {
+      onNotify(
+        locale === 'ar' ? 'تعذر حذف الأصناف المحددة.' : 'Failed to delete selected items.',
+        'error'
+      );
+    } finally {
+      setIsCatalogBusy(false);
+    }
   };
 
   const handleSingleShelfSave = async (item: CatalogItem, shelf: string) => {
     await updateCatalogItemShelf(item.barcode, shelf);
-    onSyncCatalogItems([{ ...item, shelf: shelf.trim(), updatedAt: Date.now() }]);
+    await onSyncCatalogItems([{ ...item, shelf: shelf.trim(), updatedAt: Date.now() }]);
     await refreshLocalCatalog();
   };
 
@@ -540,6 +843,144 @@ export function OwnerDashboard({
                 </div>
               </div>
 
+              {/* Create Session-Scoped Users Inline + Optional General Users */}
+              <div className="p-3.5 rounded-xl border border-neutral-200 dark:border-neutral-800 bg-neutral-50/70 dark:bg-neutral-950/60 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs sm:text-sm font-extrabold flex items-center gap-1.5">
+                      <Users className="w-4 h-4 text-[#F75D08]" aria-hidden="true" />
+                      <span>{ow.sessionUsersCreateTitle}</span>
+                    </p>
+                    <p className="text-[11px] text-neutral-500">{ow.sessionUsersCreateHint}</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={addDraftUserRow}
+                    className="min-h-[34px] px-3 inline-flex items-center gap-1 rounded-xl border border-[#F75D08]/50 bg-[#F75D08]/10 hover:bg-[#F75D08] text-[#F75D08] hover:text-white text-xs font-extrabold transition-colors cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>{ow.addSessionUserRowBtn.replace(/^\+\s*/, '')}</span>
+                  </button>
+                </div>
+
+                <div className="space-y-2">
+                  {draftUsers.map((row, idx) => {
+                    const cleanPin = row.pin.trim();
+                    const cleanName = row.name.trim().toLowerCase();
+                    const pinSharedWithOther =
+                      Boolean(cleanPin) &&
+                      (teamAccounts.some(
+                        (a) =>
+                          a.pin.trim() === cleanPin &&
+                          (!cleanName || a.name.trim().toLowerCase() !== cleanName)
+                      ) ||
+                        draftUsers.some(
+                          (other) =>
+                            other.tempId !== row.tempId && other.pin.trim() === cleanPin
+                        ));
+
+                    return (
+                      <div key={row.tempId} className="space-y-1">
+                        <div className="grid grid-cols-1 sm:grid-cols-[1fr_1fr_auto] gap-2 items-center">
+                          <input
+                            type="text"
+                            value={row.name}
+                            onChange={(e) =>
+                              updateDraftUserRow(row.tempId, { name: e.target.value })
+                            }
+                            placeholder={`${ow.sessionUserNamePlaceholder} (${idx + 1})`}
+                            className="min-h-[42px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-xs sm:text-sm focus:outline-none focus:border-[#F75D08]"
+                          />
+                          <input
+                            type="text"
+                            dir="ltr"
+                            value={row.pin}
+                            onChange={(e) =>
+                              updateDraftUserRow(row.tempId, { pin: e.target.value })
+                            }
+                            placeholder={ow.sessionUserPinPlaceholder}
+                            className="min-h-[42px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-xs sm:text-sm font-mono focus:outline-none focus:border-[#F75D08]"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => removeDraftUserRow(row.tempId)}
+                            aria-label={ow.deleteSessionBtn}
+                            className="min-h-[42px] px-2.5 rounded-xl border border-neutral-200 dark:border-neutral-700 hover:border-rose-400 text-neutral-400 hover:text-rose-600 inline-flex items-center justify-center cursor-pointer"
+                          >
+                            <Trash2 className="w-4 h-4" aria-hidden="true" />
+                          </button>
+                        </div>
+                        {pinSharedWithOther && (
+                          <p className="text-[11px] text-amber-600 dark:text-amber-400 font-semibold">
+                            {locale === 'ar'
+                              ? 'تنبيه: هذا الرمز مستخدم لحساب آخر — سيحتاج الجارد إدخال الاسم مع الرمز عند الدخول.'
+                              : 'Note: PIN is shared with another account — counter must enter username + PIN to sign in.'}
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {assignableGlobalUsers.length > 0 && (
+                  <div className="pt-2.5 border-t border-neutral-200/80 dark:border-neutral-800 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-xs font-bold text-neutral-600 dark:text-neutral-300">
+                        {ow.existingGlobalUsersLabel}
+                      </p>
+                      <div className="flex items-center gap-2 text-xs">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setAssignedUserIds(assignableGlobalUsers.map((u) => u.id))
+                          }
+                          className="font-bold text-[#F75D08] hover:underline cursor-pointer"
+                        >
+                          {ow.selectAllLabel}
+                        </button>
+                        {assignedUserIds.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setAssignedUserIds([])}
+                            className="font-semibold text-neutral-500 hover:text-neutral-800 cursor-pointer"
+                          >
+                            {ow.cancelAction}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      {assignableGlobalUsers.map((u) => {
+                        const checked = assignedUserIds.includes(u.id);
+                        return (
+                          <label
+                            key={u.id}
+                            className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs font-bold cursor-pointer select-none transition-colors ${
+                              checked
+                                ? 'bg-[#F75D08]/10 border-[#F75D08] text-[#F75D08]'
+                                : 'bg-white dark:bg-neutral-900 border-neutral-200 dark:border-neutral-700 text-neutral-700 dark:text-neutral-300'
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleCreateUserId(u.id)}
+                              className="w-3.5 h-3.5 accent-[#F75D08]"
+                            />
+                            <span>{u.name}</span>
+                            {u.pin && (
+                              <span className="text-[10px] font-mono opacity-75">
+                                ({u.pin})
+                              </span>
+                            )}
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+
               <button
                 type="submit"
                 className="min-h-[46px] px-5 inline-flex items-center gap-2 rounded-xl bg-neutral-900 dark:bg-white text-white dark:text-neutral-950 hover:bg-[#F75D08] dark:hover:bg-[#F75D08] dark:hover:text-white text-sm font-extrabold cursor-pointer"
@@ -556,99 +997,334 @@ export function OwnerDashboard({
             <div className="space-y-2.5">
               {activeSessions.map((sess) => {
                 const isCurrent = activeSession?.id === sess.id;
+                const isEditing = editingSessionId === sess.id;
+                const sessionOwnedUsers = teamAccounts.filter(
+                  (acc) => acc.sessionId === sess.id
+                );
+                const activeSessionOwned = sessionOwnedUsers.filter((acc) => acc.isActive);
+                const assignedGlobalChips = (sess.assignedUserIds || [])
+                  .map((id) => assignableGlobalUsers.find((u) => u.id === id))
+                  .filter((u): u is { id: string; name: string; role: UserRole; pin?: string } => Boolean(u));
+                const legacyNamedOnly = (sess.assignedUserNames || []).filter(
+                  (name) =>
+                    !activeSessionOwned.some(
+                      (a) => a.name.trim().toLowerCase() === name.trim().toLowerCase()
+                    ) &&
+                    !assignedGlobalChips.some(
+                      (g) => g.name.trim().toLowerCase() === name.trim().toLowerCase()
+                    )
+                );
+
                 return (
                   <div
                     key={sess.id}
-                    className={`rounded-xl border p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                    className={`rounded-xl border p-3.5 space-y-3 ${
                       isCurrent
                         ? 'border-[#F75D08] bg-[#F75D08]/5'
                         : 'border-neutral-200 dark:border-neutral-800'
                     }`}
                   >
-                    <div className="space-y-1">
-                      <div className="flex items-center gap-2">
-                        <span className="font-extrabold text-sm sm:text-base">
-                          {sess.clientName}
-                        </span>
-                        {isCurrent && (
-                          <span className="text-xs font-extrabold text-[#F75D08]">
-                            · {ow.activeNowBadge}
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="space-y-1.5">
+                        <div className="flex items-center gap-2">
+                          <span className="font-extrabold text-sm sm:text-base">
+                            {sess.clientName}
                           </span>
-                        )}
+                          {isCurrent && (
+                            <span className="text-xs font-extrabold text-[#F75D08]">
+                              · {ow.activeNowBadge}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-neutral-500">
+                          {getCategoryLabel(sess.defaultCategory, categories, locale)}
+                          {sess.systemFileName ? ` · ${sess.systemFileName}` : ''}
+                        </p>
+                        <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold">
+                          <Users className="w-3.5 h-3.5 text-[#F75D08] shrink-0" aria-hidden="true" />
+                          {activeSessionOwned.length === 0 &&
+                          assignedGlobalChips.length === 0 &&
+                          legacyNamedOnly.length === 0 ? (
+                            <span className="text-amber-600 dark:text-amber-400">
+                              {ow.unassignedBadge}
+                            </span>
+                          ) : (
+                            <>
+                              <span className="text-neutral-500">{ow.assignedToPrefix}:</span>
+                              {activeSessionOwned.map((u) => (
+                                <span
+                                  key={u.id}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border border-[#F75D08]/35 bg-[#F75D08]/10 text-neutral-900 dark:text-white text-[11px] font-bold"
+                                >
+                                  <span>{u.name}</span>
+                                  <span className="font-mono text-[#F75D08]">PIN:{u.pin}</span>
+                                </span>
+                              ))}
+                              {assignedGlobalChips.map((u) => (
+                                <span
+                                  key={u.id}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-[11px] font-bold"
+                                >
+                                  <span>{u.name}</span>
+                                  {u.pin && (
+                                    <span className="font-mono text-neutral-500">
+                                      PIN:{u.pin}
+                                    </span>
+                                  )}
+                                </span>
+                              ))}
+                              {legacyNamedOnly.map((name) => (
+                                <span
+                                  key={name}
+                                  className="inline-flex items-center px-2 py-0.5 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-[11px] font-bold"
+                                >
+                                  {name}
+                                </span>
+                              ))}
+                            </>
+                          )}
+                        </div>
                       </div>
-                      <p className="text-xs text-neutral-500">
-                        {getCategoryLabel(sess.defaultCategory, categories, locale)}
-                        {sess.systemFileName ? ` · ${sess.systemFileName}` : ''}
-                      </p>
-                    </div>
 
-                    <div className="flex flex-wrap items-center gap-2">
-                      {!isCurrent && (
-                        <button
-                          type="button"
-                          onClick={() => onSelectSession(sess.id)}
-                          className="min-h-[38px] px-3 text-xs font-bold rounded-lg bg-[#F75D08] text-white cursor-pointer"
-                        >
-                          {ow.selectActiveBtn}
-                        </button>
-                      )}
-                      {isCurrent && countedItems.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        {!isCurrent && (
+                          <button
+                            type="button"
+                            onClick={() => onSelectSession(sess.id)}
+                            className="min-h-[38px] px-3 text-xs font-bold rounded-lg bg-[#F75D08] text-white cursor-pointer"
+                          >
+                            {ow.selectActiveBtn}
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() =>
-                            exportQuickCountExcel({
-                              storeName: sess.clientName,
-                              items: countedItems,
-                              systemStock,
-                              categories,
-                              locale,
-                            })
+                            isEditing ? setEditingSessionId(null) : startEditingSession(sess)
                           }
-                          className="min-h-[38px] px-3 inline-flex items-center gap-1 text-xs font-bold rounded-lg bg-emerald-600 text-white cursor-pointer"
+                          className="min-h-[38px] px-3 inline-flex items-center gap-1 text-xs font-bold rounded-lg border border-neutral-300 dark:border-neutral-700 hover:border-[#F75D08] cursor-pointer"
                         >
-                          <Download className="w-3.5 h-3.5" />
-                          <span>{ow.exportSessionExcelBtn}</span>
+                          <Edit3 className="w-3.5 h-3.5 text-[#F75D08]" />
+                          <span>{isEditing ? ow.cancelAction : ow.editSessionBtn}</span>
                         </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => onArchiveSession(sess)}
-                        className="min-h-[38px] px-3 inline-flex items-center gap-1 text-xs font-bold rounded-lg border border-neutral-300 dark:border-neutral-700 cursor-pointer"
-                      >
-                        <Archive className="w-3.5 h-3.5" />
-                        <span>{ow.finishArchiveBtn}</span>
-                      </button>
-
-                      {confirmDeleteSessionId === sess.id ? (
-                        <div className="flex items-center gap-1">
+                        {isCurrent && countedItems.length > 0 && (
                           <button
                             type="button"
-                            onClick={() => {
-                              onDeleteSession(sess.id);
-                              setConfirmDeleteSessionId(null);
-                            }}
-                            className="min-h-[38px] px-2.5 text-xs font-bold rounded-lg bg-rose-600 text-white cursor-pointer"
+                            onClick={() =>
+                              exportQuickCountExcel({
+                                storeName: sess.clientName,
+                                items: countedItems,
+                                systemStock,
+                                categories,
+                                locale,
+                              })
+                            }
+                            className="min-h-[38px] px-3 inline-flex items-center gap-1 text-xs font-bold rounded-lg bg-emerald-600 text-white cursor-pointer"
                           >
-                            {ow.confirmDeleteAction}
+                            <Download className="w-3.5 h-3.5" />
+                            <span>{ow.exportSessionExcelBtn}</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => onArchiveSession(sess)}
+                          className="min-h-[38px] px-3 inline-flex items-center gap-1 text-xs font-bold rounded-lg border border-neutral-300 dark:border-neutral-700 cursor-pointer"
+                        >
+                          <Archive className="w-3.5 h-3.5" />
+                          <span>{ow.finishArchiveBtn}</span>
+                        </button>
+
+                        {confirmDeleteSessionId === sess.id ? (
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onDeleteSession(sess.id);
+                                setConfirmDeleteSessionId(null);
+                              }}
+                              className="min-h-[38px] px-2.5 text-xs font-bold rounded-lg bg-rose-600 text-white cursor-pointer"
+                            >
+                              {ow.confirmDeleteAction}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteSessionId(null)}
+                              className="min-h-[38px] px-2.5 text-xs rounded-lg border cursor-pointer"
+                            >
+                              {ow.cancelAction}
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteSessionId(sess.id)}
+                            className="min-h-[38px] px-2.5 text-xs font-bold rounded-lg border border-rose-200 text-rose-600 cursor-pointer"
+                          >
+                            {ow.deleteSessionBtn}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {isEditing && (
+                      <div className="pt-3 border-t border-neutral-200 dark:border-neutral-800 space-y-3">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <label className="block text-xs font-bold mb-1">
+                              {ow.clientNameLabel}
+                            </label>
+                            <input
+                              type="text"
+                              value={editClientName}
+                              onChange={(e) => setEditClientName(e.target.value)}
+                              className="w-full min-h-[40px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-xs sm:text-sm"
+                            />
+                          </div>
+                        </div>
+
+                        {/* Session-owned Users + Inline Creation inside Edit */}
+                        <div className="rounded-xl border border-neutral-200 dark:border-neutral-800 bg-neutral-50/70 dark:bg-neutral-950/50 p-3 space-y-2.5">
+                          <p className="text-xs font-extrabold flex items-center gap-1.5">
+                            <Users className="w-3.5 h-3.5 text-[#F75D08]" aria-hidden="true" />
+                            <span>{ow.sessionUsersCreateTitle}</span>
+                          </p>
+
+                          {sessionOwnedUsers.length > 0 && (
+                            <div className="space-y-1.5">
+                              {sessionOwnedUsers.map((acc) => (
+                                <div
+                                  key={acc.id}
+                                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 px-3 py-2"
+                                >
+                                  <div className="flex items-center gap-2 text-xs">
+                                    <span className="font-bold">{acc.name}</span>
+                                    <span className="font-mono px-1.5 py-0.5 rounded bg-neutral-100 dark:bg-neutral-800">
+                                      PIN: {acc.pin}
+                                    </span>
+                                    <span className="text-[10px] font-bold text-[#F75D08]">
+                                      {ow.sessionScopedUserBadge}
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onSaveTeamAccount({ ...acc, isActive: !acc.isActive })
+                                      }
+                                      className={`min-h-[30px] px-2.5 text-[11px] font-bold rounded-lg border cursor-pointer ${
+                                        acc.isActive
+                                          ? 'border-emerald-300 text-emerald-700 dark:text-emerald-400'
+                                          : 'border-neutral-300 text-neutral-500'
+                                      }`}
+                                    >
+                                      {acc.isActive
+                                        ? locale === 'ar'
+                                          ? 'نشط'
+                                          : 'Active'
+                                        : locale === 'ar'
+                                          ? 'معطّل'
+                                          : 'Disabled'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        onDeleteTeamAccount(acc.id);
+                                        setEditAssignedIds((prev) =>
+                                          prev.filter((id) => id !== acc.id)
+                                        );
+                                      }}
+                                      aria-label={ow.deleteSessionBtn}
+                                      className="w-7 h-7 rounded-lg border border-rose-200 text-rose-600 inline-flex items-center justify-center cursor-pointer"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                                    </button>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+
+                          <div className="grid grid-cols-1 sm:grid-cols-[1fr_1fr_auto] gap-2 items-center pt-1">
+                            <input
+                              type="text"
+                              value={editNewUserName}
+                              onChange={(e) => setEditNewUserName(e.target.value)}
+                              placeholder={ow.sessionUserNamePlaceholder}
+                              className="min-h-[38px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-xs focus:outline-none focus:border-[#F75D08]"
+                            />
+                            <input
+                              type="text"
+                              dir="ltr"
+                              value={editNewUserPin}
+                              onChange={(e) => setEditNewUserPin(e.target.value)}
+                              placeholder={ow.sessionUserPinPlaceholder}
+                              className="min-h-[38px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-xs font-mono focus:outline-none focus:border-[#F75D08]"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => handleAddInlineUserToSession(sess)}
+                              className="min-h-[38px] px-3 inline-flex items-center justify-center gap-1 rounded-xl bg-[#F75D08] hover:bg-[#e15306] text-white text-xs font-extrabold cursor-pointer"
+                            >
+                              <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span>{ow.addAndLinkUserBtn}</span>
+                            </button>
+                          </div>
+
+                          {assignableGlobalUsers.length > 0 && (
+                            <div className="pt-2 border-t border-neutral-200 dark:border-neutral-800 space-y-1.5">
+                              <p className="text-[11px] font-bold text-neutral-500">
+                                {ow.existingGlobalUsersLabel}
+                              </p>
+                              <div className="flex flex-wrap gap-2">
+                                {assignableGlobalUsers.map((u) => {
+                                  const checked = editAssignedIds.includes(u.id);
+                                  return (
+                                    <label
+                                      key={u.id}
+                                      className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs font-bold cursor-pointer select-none ${
+                                        checked
+                                          ? 'bg-[#F75D08]/10 border-[#F75D08] text-[#F75D08]'
+                                          : 'bg-white dark:bg-neutral-900 border-neutral-200 dark:border-neutral-700'
+                                      }`}
+                                    >
+                                      <input
+                                        type="checkbox"
+                                        checked={checked}
+                                        onChange={() => toggleEditUserId(u.id)}
+                                        className="w-3.5 h-3.5 accent-[#F75D08]"
+                                      />
+                                      <span>{u.name}</span>
+                                      {u.pin && (
+                                        <span className="text-[10px] font-mono opacity-75">
+                                          ({u.pin})
+                                        </span>
+                                      )}
+                                    </label>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleSaveSessionEdit(sess)}
+                            className="min-h-[38px] px-4 inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold cursor-pointer"
+                          >
+                            <Save className="w-3.5 h-3.5" />
+                            <span>{ow.saveSessionChangesBtn}</span>
                           </button>
                           <button
                             type="button"
-                            onClick={() => setConfirmDeleteSessionId(null)}
-                            className="min-h-[38px] px-2.5 text-xs rounded-lg border cursor-pointer"
+                            onClick={() => setEditingSessionId(null)}
+                            className="min-h-[38px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 text-xs font-semibold cursor-pointer"
                           >
                             {ow.cancelAction}
                           </button>
                         </div>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteSessionId(sess.id)}
-                          className="min-h-[38px] px-2.5 text-xs font-bold rounded-lg border border-rose-200 text-rose-600 cursor-pointer"
-                        >
-                          {ow.deleteSessionBtn}
-                        </button>
-                      )}
-                    </div>
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -740,7 +1416,7 @@ export function OwnerDashboard({
                   key={acc.id}
                   className="rounded-xl border border-neutral-200 dark:border-neutral-800 p-3 flex flex-wrap items-center justify-between gap-2"
                 >
-                  <div className="flex items-center gap-3">
+                  <div className="flex flex-wrap items-center gap-2.5">
                     <span className="font-bold text-sm">{acc.name}</span>
                     <span className="text-xs font-mono px-2 py-0.5 rounded bg-neutral-100 dark:bg-neutral-800">
                       PIN: {acc.pin}
@@ -748,6 +1424,15 @@ export function OwnerDashboard({
                     <span className="text-xs font-semibold text-[#F75D08]">
                       {strings.roles[acc.role]}
                     </span>
+                    {acc.sessionId ? (
+                      <span className="text-[11px] font-bold px-2 py-0.5 rounded-lg bg-[#F75D08]/10 text-[#F75D08]">
+                        {ow.sessionScopedUserBadge}: {sessionNameById.get(acc.sessionId) || acc.sessionId}
+                      </span>
+                    ) : (
+                      <span className="text-[11px] font-semibold px-2 py-0.5 rounded-lg bg-neutral-100 dark:bg-neutral-800 text-neutral-500">
+                        {ow.globalUserBadge}
+                      </span>
+                    )}
                   </div>
                   <div className="flex items-center gap-2">
                     <button
@@ -988,8 +1673,8 @@ export function OwnerDashboard({
               </button>
             </form>
 
-            {/* Search & Bulk Shelf Bar */}
-            <div className="flex flex-col sm:flex-row gap-2">
+            {/* Search & Bulk Actions Bar */}
+            <div className="flex flex-col lg:flex-row lg:items-center gap-2">
               <div className="relative flex-1">
                 <Search className="w-4 h-4 text-neutral-400 absolute top-1/2 -translate-y-1/2 start-3" />
                 <input
@@ -1002,7 +1687,7 @@ export function OwnerDashboard({
               </div>
 
               {selectedBarcodes.length > 0 && (
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <span className="text-xs font-bold text-[#F75D08]">
                     {ow.selectedCount(selectedBarcodes.length)}
                   </span>
@@ -1010,19 +1695,92 @@ export function OwnerDashboard({
                     type="text"
                     value={bulkShelf}
                     onChange={(e) => setBulkShelf(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void handleApplyBulkShelf();
+                      }
+                    }}
                     placeholder={ow.bulkShelfPlaceholder}
-                    className="min-h-[42px] px-3 rounded-xl border border-neutral-300 text-xs"
+                    className="min-h-[42px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 text-xs"
                   />
                   <button
                     type="button"
-                    onClick={handleApplyBulkShelf}
-                    className="min-h-[42px] px-3 rounded-xl bg-[#F75D08] text-white text-xs font-bold cursor-pointer"
+                    disabled={isCatalogBusy}
+                    onClick={() => void handleApplyBulkShelf()}
+                    className="min-h-[42px] px-3 rounded-xl bg-[#F75D08] hover:bg-[#e15306] text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
                   >
                     {ow.applyBulkShelfBtn}
                   </button>
+
+                  {confirmDeleteSelected ? (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={isCatalogBusy}
+                        onClick={() => void handleDeleteSelectedCatalog()}
+                        className="min-h-[42px] px-3 inline-flex items-center gap-1 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold disabled:opacity-50 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>{ow.confirmDeleteSelectedBtn(selectedBarcodes.length)}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isCatalogBusy}
+                        onClick={() => setConfirmDeleteSelected(false)}
+                        className="min-h-[42px] px-2.5 rounded-xl border border-neutral-300 dark:border-neutral-700 text-xs font-semibold disabled:opacity-50 cursor-pointer"
+                      >
+                        {ow.cancelAction}
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={isCatalogBusy}
+                      onClick={() => setConfirmDeleteSelected(true)}
+                      className="min-h-[42px] px-3 inline-flex items-center gap-1.5 rounded-xl border border-rose-300 dark:border-rose-800 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 text-xs font-bold disabled:opacity-50 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>{ow.deleteSelectedBtn}</span>
+                    </button>
+                  )}
                 </div>
               )}
             </div>
+
+            {/* Select All Bar above items list */}
+            {filteredCatalog.length > 0 && (
+              <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800">
+                <label className="inline-flex items-center gap-2 text-xs sm:text-sm font-bold text-neutral-800 dark:text-neutral-200 cursor-pointer select-none">
+                  <input
+                    ref={selectAllRef}
+                    type="checkbox"
+                    checked={allVisibleSelected}
+                    disabled={isCatalogBusy}
+                    onChange={handleToggleSelectAllVisible}
+                    className="w-4 h-4 accent-[#F75D08] cursor-pointer"
+                  />
+                  <span>
+                    {ow.selectAllLabel} (
+                    {catalogItems.length > filteredCatalog.length && !catalogSearch.trim()
+                      ? `${filteredCatalog.length} / ${catalogItems.length}`
+                      : filteredCatalog.length}
+                    )
+                  </span>
+                </label>
+
+                {selectedBarcodes.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={isCatalogBusy}
+                    onClick={() => setSelectedBarcodes([])}
+                    className="text-xs font-semibold text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200 cursor-pointer"
+                  >
+                    {ow.cancelAction}
+                  </button>
+                )}
+              </div>
+            )}
 
             <div className="space-y-2 max-h-[420px] overflow-y-auto">
               {filteredCatalog.map((item) => {
@@ -1058,9 +1816,16 @@ export function OwnerDashboard({
                     <div className="flex items-center gap-1.5">
                       <MapPin className="w-3.5 h-3.5 text-[#F75D08]" />
                       <input
+                        key={`${item.barcode}::${item.shelf || ''}`}
                         type="text"
                         defaultValue={item.shelf || ''}
                         placeholder={strings.quickCount.shelfLabel}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            e.currentTarget.blur();
+                          }
+                        }}
                         onBlur={(e) => {
                           if (e.target.value.trim() !== (item.shelf || '').trim()) {
                             void handleSingleShelfSave(item, e.target.value);

@@ -62,6 +62,8 @@ export interface StocktakingStrings {
     invalidEmailCredsError: string;
     popupClosedError: string;
     signingIn: string;
+    assignedSessionBadgeLabel: string;
+    assignedSessionsBadgeLabel: string;
   };
   camera: {
     openButton: string;
@@ -78,6 +80,9 @@ export interface StocktakingStrings {
   quickCount: {
     noSessionTitle: string;
     noSessionBody: string;
+    noAssignedSessionTitle: string;
+    noAssignedSessionBody: string;
+    switchStoreLabel: string;
     archivedBanner: string;
     preStockBannerTitle: (count: number, fileName: string) => string;
     preStockBannerEmpty: string;
@@ -108,6 +113,9 @@ export interface StocktakingStrings {
     allCategories: string;
     myItemsOnly: string;
     allItems: string;
+    sessionFilterLabel: string;
+    allSessionsFilter: string;
+    storeBadgePrefix: string;
     exportExcelBtn: string;
     exportAllBtn: string;
     emptyItems: string;
@@ -130,11 +138,15 @@ export interface StocktakingStrings {
   comparison: {
     title: string;
     subtitle: string;
+    storeScopeLabel: string;
+    allStoresOption: string;
+    refreshAllStoresBtn: string;
     uploadSystemBtn: string;
     replaceSystemBtn: string;
     downloadSampleBtn: string;
     clearSystemBtn: string;
     exportComparisonBtn: string;
+    exportAllComparisonBtn: string;
     loadedSystemInfo: (count: number, fileName: string) => string;
     noSystemInfo: string;
     summary: {
@@ -188,6 +200,24 @@ export interface StocktakingStrings {
     unknownModeSkip: string;
     unknownModePrompt: string;
     defaultCategoryLabel: string;
+    assignedUsersLabel: string;
+    assignedUsersHint: string;
+    sessionUsersCreateTitle: string;
+    sessionUsersCreateHint: string;
+    addSessionUserRowBtn: string;
+    sessionUserNamePlaceholder: string;
+    sessionUserPinPlaceholder: string;
+    existingGlobalUsersLabel: string;
+    sessionScopedUserBadge: string;
+    globalUserBadge: string;
+    addAndLinkUserBtn: string;
+    duplicateUserError: string;
+    incompleteUserRowError: string;
+    noTeamCountersHint: string;
+    unassignedBadge: string;
+    assignedToPrefix: string;
+    editSessionBtn: string;
+    saveSessionChangesBtn: string;
     createSessionBtn: string;
     preStockSectionTitle: string;
     preStockSectionDesc: string;
@@ -228,6 +258,10 @@ export interface StocktakingStrings {
     exportCatalogBtn: string;
     bulkShelfPlaceholder: string;
     applyBulkShelfBtn: string;
+    selectAllLabel: string;
+    deleteSelectedBtn: string;
+    confirmDeleteSelectedBtn: (count: number) => string;
+    deletedSelectedToast: (count: number) => string;
     selectedCount: (count: number) => string;
     addCatalogItemTitle: string;
     catalogSearchPlaceholder: string;
@@ -305,6 +339,8 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
       invalidEmailCredsError: 'البريد الإلكتروني أو كلمة المرور غير صحيحة.',
       popupClosedError: 'تم إغلاق نافذة Google قبل إتمام الدخول.',
       signingIn: 'جارٍ تسجيل الدخول...',
+      assignedSessionBadgeLabel: 'الجلسة / المحل المخصص لك',
+      assignedSessionsBadgeLabel: 'الجلسات / المحلات المخصصة لك',
     },
     camera: {
       openButton: 'فتح الكاميرا لمسح الباركود',
@@ -322,6 +358,10 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
       noSessionTitle: 'لا توجد جلسة جرد نشطة حالياً',
       noSessionBody:
         'قم بإنشاء جلسة جديدة أو تفعيل جلسة من "لوحة المالك" للبدء بمسح الباركود.',
+      noAssignedSessionTitle: 'لا توجد جلسات أو محلات مخصصة لك حالياً',
+      noAssignedSessionBody:
+        'اطلب من المالك تعيين اسمك في الجلسة المطلوبة من لوحة المالك لتظهر لك هنا.',
+      switchStoreLabel: 'المحل / الجلسة المخصصة لك',
       archivedBanner: 'هذه الجلسة مؤرشفة (للقراءة والتصدير فقط).',
       preStockBannerTitle: (count, fileName) =>
         `ملف الأصناف السابقة محمّل (${count.toLocaleString('en-US')} صنف/موقع${
@@ -356,6 +396,9 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
       allCategories: 'الكل',
       myItemsOnly: 'جردي فقط',
       allItems: 'جميع المستخدمين',
+      sessionFilterLabel: 'تصفية حسب الجلسة / المحل',
+      allSessionsFilter: 'كل الجلسات',
+      storeBadgePrefix: 'المحل',
       exportExcelBtn: 'تصدير جردي (Excel)',
       exportAllBtn: 'تصدير الكل (Excel)',
       emptyItems: 'لم يتم جرد أي أصناف في هذه الجلسة بعد.',
@@ -378,12 +421,16 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
     comparison: {
       title: 'مقارنة الجرد (الكمية السابقة مقابل الجرد الفعلي)',
       subtitle:
-        'قارن الأصناف المجرودة حالياً مع ملف الأصناف السابقة / النظام (.xlsx أو .csv) حسب الباركود والموقع، وصدّر التقرير بصيغة Excel.',
+        'قارن الأصناف المجرودة مع ملفات النظام لكل محل، أو صدّر المقارنة النهائية الشاملة لكل الجلسات والمحلات.',
+      storeScopeLabel: 'نطاق الجلسة / المحل',
+      allStoresOption: 'جميع الجلسات والمحلات (المقارنة النهائية الشاملة)',
+      refreshAllStoresBtn: 'تحديث كل المحلات',
       uploadSystemBtn: 'استيراد ملف الأصناف السابقة (Excel)',
       replaceSystemBtn: 'تحديث ملف النظام (Excel)',
       downloadSampleBtn: 'تنزيل نموذج (.xlsx)',
       clearSystemBtn: 'مسح ملف النظام',
-      exportComparisonBtn: 'تصدير مقارنة الجرد (Excel .xlsx)',
+      exportComparisonBtn: 'تحميل المقارنة (Excel .xlsx)',
+      exportAllComparisonBtn: 'تحميل المقارنة النهائية الشاملة (كل المحلات)',
       loadedSystemInfo: (count, fileName) =>
         `تم ربط ${count.toLocaleString('en-US')} سجل من ملف (${fileName || 'النظام'})`,
       noSystemInfo: 'ارفع ملف Excel بالأصناف السابقة والمواقع للبدء بالمقارنة الدقيقة.',
@@ -438,7 +485,27 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
       unknownModeSkip: 'إدخال الكمية والرف مباشرة دون إلزام الاسم',
       unknownModePrompt: 'طلب إدخال اسم الصنف قبل الحفظ',
       defaultCategoryLabel: 'التصنيف الافتراضي',
-      createSessionBtn: 'إنشاء وتفعيل الجلسة',
+      assignedUsersLabel: 'المستخدمون المسموح لهم بهذه الجلسة',
+      assignedUsersHint:
+        'اختر المستخدمين الجاردين المسموح لهم برؤية هذا المحل والعمل على هذه الجلسة.',
+      sessionUsersCreateTitle: 'إنشاء مستخدمي هذه الجلسة (مرتبطين بها مباشرة)',
+      sessionUsersCreateHint:
+        'أضف اسم كل جارد ورمز PIN الخاص به ليتم إنشاؤه وربطه بهذه الجلسة فقط تلقائياً.',
+      addSessionUserRowBtn: '+ إضافة مستخدم آخر للجلسة',
+      sessionUserNamePlaceholder: 'اسم المستخدم (مثال: يوزر 1)',
+      sessionUserPinPlaceholder: 'رمز PIN / الكود (مثال: 1111)',
+      existingGlobalUsersLabel: 'أو ربط مستخدمين عامّين موجودين:',
+      sessionScopedUserBadge: 'تابع للجلسة',
+      globalUserBadge: 'مستخدم عام',
+      addAndLinkUserBtn: 'إنشاء وربط بالجلسة',
+      duplicateUserError: 'يوجد مستخدم بنفس الاسم ورمز PIN بالفعل.',
+      incompleteUserRowError: 'يرجى إدخال الاسم ورمز PIN معاً لكل مستخدم مُضاف.',
+      noTeamCountersHint: 'أنشئ مستخدمي الجلسة أعلاه أو أضف مستخدمين عامّين من «الفريق والصلاحيات».',
+      unassignedBadge: 'لم يُعيَّن مستخدمون بعد',
+      assignedToPrefix: 'المعيّنون',
+      editSessionBtn: 'تعديل المستخدمين / الجلسة',
+      saveSessionChangesBtn: 'حفظ التعديلات',
+      createSessionBtn: 'إنشاء الجلسة والمستخدمين وتفعيلها',
       preStockSectionTitle: 'ملف الأصناف السابقة والمواقع للجلسة النشطة (قبل الجرد)',
       preStockSectionDesc:
         'ارفع ملف Excel بالترتيب الموحد (الباركود، اسم الصنف، الموقع / الرف، كمية النظام...). سيصل فوراً لجميع الجاردين ليظهر لهم مكان كل صنف عند مسح الباركود.',
@@ -482,6 +549,10 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
       exportCatalogBtn: 'تصدير الكتالوج (Excel)',
       bulkShelfPlaceholder: 'أدخل الرف للمحددين (مثال: الرف 1 أو A-2)...',
       applyBulkShelfBtn: 'تعيين الرف للمحددين',
+      selectAllLabel: 'تحديد الكل',
+      deleteSelectedBtn: 'مسح المحددة',
+      confirmDeleteSelectedBtn: (count) => `تأكيد مسح (${count})`,
+      deletedSelectedToast: (count) => `تم مسح ${count} صنف من الكتالوج و Firebase.`,
       selectedCount: (count) => `${count} صنف محدد`,
       addCatalogItemTitle: 'إضافة / تحديث صنف يدوياً',
       catalogSearchPlaceholder: 'ابحث بالباركود أو الاسم أو الرف...',
@@ -556,6 +627,8 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
       invalidEmailCredsError: 'Invalid email or password.',
       popupClosedError: 'Google sign-in popup was closed before finishing.',
       signingIn: 'Signing in...',
+      assignedSessionBadgeLabel: 'Assigned Store / Session',
+      assignedSessionsBadgeLabel: 'Assigned Stores / Sessions',
     },
     camera: {
       openButton: 'Open Camera to Scan Barcode',
@@ -573,6 +646,10 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
       noSessionTitle: 'No active stocktake session',
       noSessionBody:
         'Create or activate a session from the Owner Panel to begin scanning items.',
+      noAssignedSessionTitle: 'No stores or sessions assigned to you yet',
+      noAssignedSessionBody:
+        'Ask the Owner to assign your user account to a session from the Owner Panel.',
+      switchStoreLabel: 'Your Assigned Store / Session',
       archivedBanner: 'This session is archived (read & export only).',
       preStockBannerTitle: (count, fileName) =>
         `Previous stock file loaded (${count.toLocaleString('en-US')} SKU-locations${
@@ -607,6 +684,9 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
       allCategories: 'All',
       myItemsOnly: 'My Counts',
       allItems: 'All Counters',
+      sessionFilterLabel: 'Filter by Session / Store',
+      allSessionsFilter: 'All Sessions',
+      storeBadgePrefix: 'Store',
       exportExcelBtn: 'Export My Counts (Excel)',
       exportAllBtn: 'Export All (Excel)',
       emptyItems: 'No items counted in this session yet.',
@@ -630,12 +710,16 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
     comparison: {
       title: 'Stocktaking Comparison (Previous vs. Counted)',
       subtitle:
-        'Compare counted items against the uploaded pre-stocktake Excel (.xlsx / .csv) by barcode and location, then export to Excel.',
+        'Compare counted items against each store pre-stocktake Excel, or export the consolidated report across all sessions & stores.',
+      storeScopeLabel: 'Session / Store Scope',
+      allStoresOption: 'All Sessions & Stores (Final Consolidated Comparison)',
+      refreshAllStoresBtn: 'Refresh All Stores',
       uploadSystemBtn: 'Import Previous Stock (Excel)',
       replaceSystemBtn: 'Replace System File (Excel)',
       downloadSampleBtn: 'Sample (.xlsx)',
       clearSystemBtn: 'Clear System File',
-      exportComparisonBtn: 'Export Comparison (Excel .xlsx)',
+      exportComparisonBtn: 'Download Comparison (Excel .xlsx)',
+      exportAllComparisonBtn: 'Download Final Comparison (All Stores .xlsx)',
       loadedSystemInfo: (count, fileName) =>
         `Linked ${count.toLocaleString('en-US')} rows from (${fileName || 'System'})`,
       noSystemInfo: 'Upload an Excel file with previous items & locations to compare.',
@@ -690,7 +774,27 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
       unknownModeSkip: 'Allow direct quantity & location entry without requiring name',
       unknownModePrompt: 'Prompt for item name before saving',
       defaultCategoryLabel: 'Default Category',
-      createSessionBtn: 'Create & Activate Session',
+      assignedUsersLabel: 'Assigned Users for This Session',
+      assignedUsersHint:
+        'Select which counters are allowed to view this store and count in this session.',
+      sessionUsersCreateTitle: 'Create Users for This Session (Session-Bound)',
+      sessionUsersCreateHint:
+        'Add each counter name and PIN here to create and bind them directly to this session.',
+      addSessionUserRowBtn: '+ Add Another User to Session',
+      sessionUserNamePlaceholder: 'Username (e.g., User 1)',
+      sessionUserPinPlaceholder: 'PIN / Code (e.g., 1111)',
+      existingGlobalUsersLabel: 'Or link existing general users:',
+      sessionScopedUserBadge: 'Session-bound',
+      globalUserBadge: 'General user',
+      addAndLinkUserBtn: 'Create & Link to Session',
+      duplicateUserError: 'A user with the same name and PIN already exists.',
+      incompleteUserRowError: 'Please enter both Name and PIN for every added user.',
+      noTeamCountersHint: 'Create session users above or add general users in Team & Access.',
+      unassignedBadge: 'No users assigned yet',
+      assignedToPrefix: 'Assigned',
+      editSessionBtn: 'Edit Session & Users',
+      saveSessionChangesBtn: 'Save Changes',
+      createSessionBtn: 'Create Session & Users & Activate',
       preStockSectionTitle: 'Pre-Stocktake Excel File for Active Session (with Locations)',
       preStockSectionDesc:
         'Upload an Excel file using the unified order (Barcode, Item Name, Location / Shelf, System Qty...). Counters will immediately see each item location when scanning.',
@@ -734,6 +838,10 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
       exportCatalogBtn: 'Export Catalog (Excel)',
       bulkShelfPlaceholder: 'Shelf for selected (e.g., Shelf 1 or A-2)...',
       applyBulkShelfBtn: 'Assign Shelf to Selected',
+      selectAllLabel: 'Select All',
+      deleteSelectedBtn: 'Delete Selected',
+      confirmDeleteSelectedBtn: (count) => `Confirm Delete (${count})`,
+      deletedSelectedToast: (count) => `Deleted ${count} SKUs from catalog and Firebase.`,
       selectedCount: (count) => `${count} selected`,
       addCatalogItemTitle: 'Add / Update Catalog SKU',
       catalogSearchPlaceholder: 'Search barcode, name, or shelf...',

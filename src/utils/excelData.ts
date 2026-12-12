@@ -92,17 +92,17 @@ export async function parseSystemStockExcel(file: File): Promise<SystemStockItem
     (h) =>
       !isCountedOrDiffHeader(h) &&
       !isStoreOrUserHeader(h) &&
-      /كميه النظام|الكميه السابقه|كميه سابقه|رصيد النظام|الرصيد السابق|مخزون النظام|system qty|system quantity|prev qty|previous qty|system stock|opening/.test(
+      /كميه النظام|الكميه السابقه|كميه سابقه|رصيد النظام|الرصيد السابق|مخزون النظام|الكميه الدفتريه|رصيد دفتري|قبل الجرد|system qty|system quantity|prev qty|previous qty|system stock|book qty|opening/.test(
         h
       ),
     (h) =>
       !isCountedOrDiffHeader(h) &&
       !isStoreOrUserHeader(h) &&
-      /النظام|نظام|السابق|سابقه|system|previous|prev|balance|stock/.test(h),
+      /النظام|نظام|السابق|سابقه|دفتري|مخزون|system|previous|prev|balance|stock|on hand/.test(h),
     (h) =>
       !isCountedOrDiffHeader(h) &&
       !isStoreOrUserHeader(h) &&
-      /الكميه|كميه|العدد|عدد|الرصيد|رصيد|qty|quantity/.test(h),
+      /الكميه|كميه|العدد|عدد|الرصيد|رصيد|متوفر|المتوفر|qty|quantity/.test(h),
   ]);
 
   const hasHeader =
@@ -181,15 +181,15 @@ export function downloadSampleSystemStockExcel(
           ['5000167079012', 'بنادول أدفانس أزرق 500 ملغ (24 قرص)', 'الرف 1', 12, '', '', '', storeName],
           ['5000167079012', 'بنادول أدفانس أزرق 500 ملغ (24 قرص)', 'مستودع خلفي B1', 24, '', '', '', storeName],
           ['5000167079210', 'بنادول للأطفال شراب 120 مل', 'الرف 3', 8, '', '', '', storeName],
-          ['6281001001015', 'بنادول إكسترا 24 قرص', 'A-1', 15, '', '', '', storeName],
           ['6281001004047', 'حليب أطفال المرحلة 1 (400 جم)', 'رف الألبان', 6, '', '', '', storeName],
+          ['25452728', 'منتج مستهلك قياسي (25452728)', 'B-2', 15, '', '', '', storeName],
         ]
       : [
           ['5000167079012', 'Panadol Advance 500mg 24 Tabs', 'Shelf 1', 12, '', '', '', storeName],
           ['5000167079012', 'Panadol Advance 500mg 24 Tabs', 'Backstore B1', 24, '', '', '', storeName],
-          ['5000167079210', 'Panadol Children Suspension 120ml', 'Shelf 3', 8, '', '', '', storeName],
-          ['6281001001015', 'Panadol Extra 24 Tablets', 'A-1', 15, '', '', '', storeName],
+          ['5000167079210', 'Panadol Children Infant Suspension 120ml', 'Shelf 3', 8, '', '', '', storeName],
           ['6281001004047', 'Infant Formula Stage 1 (400g)', 'Dairy Shelf', 6, '', '', '', storeName],
+          ['25452728', 'Standard Retail SKU (25452728)', 'B-2', 15, '', '', '', storeName],
         ];
 
   downloadExcelWorkbook({
@@ -327,11 +327,21 @@ export function exportQuickCountExcel(params: {
   storeName: string;
   items: CountedItem[];
   systemStock?: SystemStockItem[];
+  systemStockBySession?: Record<string, SystemStockItem[]>;
+  storeNameBySession?: Record<string, string>;
   categories?: ProductCategory[];
   locale: Locale;
   userFilterName?: string;
 }): void {
-  const { storeName, items, systemStock = [], locale, userFilterName } = params;
+  const {
+    storeName,
+    items,
+    systemStock = [],
+    systemStockBySession,
+    storeNameBySession,
+    locale,
+    userFilterName,
+  } = params;
   if (items.length === 0) return;
 
   const headers = UNIFIED_EXCEL_HEADERS[locale];
@@ -350,7 +360,9 @@ export function exportQuickCountExcel(params: {
         }
       }
 
-      const systemQty = lookupSystemQtyForCountedItem(item, systemStock);
+      const itemSystemStock =
+        (systemStockBySession && systemStockBySession[item.sessionId]) || systemStock;
+      const systemQty = lookupSystemQtyForCountedItem(item, itemSystemStock);
       const difference = exportedQty - systemQty;
 
       const userLabel =
@@ -362,6 +374,12 @@ export function exportQuickCountExcel(params: {
               .join(locale === 'ar' ? '، ' : ', ')
           : item.countedByName || '');
 
+      const rowStoreName =
+        item.storeName ||
+        (storeNameBySession && storeNameBySession[item.sessionId]) ||
+        (storeName === 'ALL' ? '' : storeName) ||
+        '';
+
       return [
         unwrapBarcodeText(item.barcode),
         item.name || (locale === 'ar' ? 'صنف غير مسمى' : 'Unnamed Item'),
@@ -370,7 +388,7 @@ export function exportQuickCountExcel(params: {
         exportedQty,
         difference,
         userLabel,
-        storeName || '',
+        rowStoreName,
       ];
     }),
   ];
@@ -391,8 +409,9 @@ export function exportComparisonExcel(params: {
   rows: ComparisonRow[];
   categories?: ProductCategory[];
   locale: Locale;
+  isAllStores?: boolean;
 }): void {
-  const { storeName, rows, locale } = params;
+  const { storeName, rows, locale, isAllStores = false } = params;
   if (rows.length === 0) return;
 
   const mainHeaders = UNIFIED_EXCEL_HEADERS[locale];
@@ -407,7 +426,7 @@ export function exportComparisonExcel(params: {
       Number(r.countedQty) || 0,
       Number(r.difference) || 0,
       r.usersLabel || '',
-      storeName || '',
+      r.storeName || storeName || '',
     ]),
   ];
 
@@ -418,11 +437,20 @@ export function exportComparisonExcel(params: {
   const totalSystemQty = rows.reduce((sum, r) => sum + (Number(r.systemQty) || 0), 0);
   const totalCountedQty = rows.reduce((sum, r) => sum + (Number(r.countedQty) || 0), 0);
 
+  const uniqueStores = Array.from(
+    new Set(rows.map((r) => (r.storeName || storeName || '').trim()).filter(Boolean))
+  );
+
   const summaryRows: Array<Array<string | number>> =
     locale === 'ar'
       ? [
           ['ملخص مقارنة الجرد', 'القيمة'],
-          ['اسم المحل / العميل', storeName || '—'],
+          [
+            'نطاق التقرير',
+            isAllStores || uniqueStores.length > 1
+              ? `جميع المحلات (${uniqueStores.length})`
+              : uniqueStores[0] || storeName || '—',
+          ],
           ['إجمالي السجلات', rows.length],
           ['إجمالي كمية النظام', totalSystemQty],
           ['إجمالي الكمية المجردة', totalCountedQty],
@@ -434,7 +462,12 @@ export function exportComparisonExcel(params: {
         ]
       : [
           ['Comparison Summary', 'Value'],
-          ['Store / Client', storeName || '—'],
+          [
+            'Report Scope',
+            isAllStores || uniqueStores.length > 1
+              ? `All Stores (${uniqueStores.length})`
+              : uniqueStores[0] || storeName || '—',
+          ],
           ['Total Entries', rows.length],
           ['Total System Qty', totalSystemQty],
           ['Total Counted Qty', totalCountedQty],
@@ -445,7 +478,57 @@ export function exportComparisonExcel(params: {
           ['Unlisted', unlisted],
         ];
 
-  const safeClient = sanitizeFileSegment(storeName || 'Comparison') || 'Comparison';
+  if (uniqueStores.length > 1 || isAllStores) {
+    summaryRows.push([]);
+    summaryRows.push(
+      locale === 'ar'
+        ? [
+            'اسم المحل / العميل',
+            'السجلات',
+            'كمية النظام',
+            'الكمية المجردة',
+            'الفرق',
+            'مطابق',
+            'نقص',
+            'زيادة',
+            'غير مسجل',
+          ]
+        : [
+            'Store / Client',
+            'Rows',
+            'System Qty',
+            'Counted Qty',
+            'Difference',
+            'Matched',
+            'Shortage',
+            'Surplus',
+            'Unlisted',
+          ]
+    );
+    for (const sName of uniqueStores) {
+      const sRows = rows.filter(
+        (r) => (r.storeName || storeName || '').trim() === sName
+      );
+      const sSys = sRows.reduce((sum, r) => sum + (Number(r.systemQty) || 0), 0);
+      const sCnt = sRows.reduce((sum, r) => sum + (Number(r.countedQty) || 0), 0);
+      summaryRows.push([
+        sName,
+        sRows.length,
+        sSys,
+        sCnt,
+        sCnt - sSys,
+        sRows.filter((r) => r.status === 'matched').length,
+        sRows.filter((r) => r.status === 'shortage').length,
+        sRows.filter((r) => r.status === 'surplus').length,
+        sRows.filter((r) => r.status === 'unlisted').length,
+      ]);
+    }
+  }
+
+  const safeClient =
+    isAllStores || uniqueStores.length > 1
+      ? 'All_Stores'
+      : sanitizeFileSegment(storeName || 'Comparison') || 'Comparison';
   downloadMultiSheetWorkbook({
     filename: `Elite_Comparison_${safeClient}_${new Date().toISOString().slice(0, 10)}.xlsx`,
     sheets: [

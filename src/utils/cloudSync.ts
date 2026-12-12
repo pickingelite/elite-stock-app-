@@ -3,6 +3,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
   limit,
   onSnapshot,
   query,
@@ -10,6 +11,7 @@ import {
   setDoc,
   updateDoc,
   where,
+  writeBatch,
 } from 'firebase/firestore';
 import {
   AppUser,
@@ -30,9 +32,12 @@ import {
 } from './firebase';
 import {
   enqueueOutboxMutation,
+  enqueueOutboxMutations,
   getPendingOutbox,
   removeOutboxMutations,
 } from './syncOutbox';
+
+const catalogDocIdsByBarcode = new Map<string, Set<string>>();
 
 export function sanitizeFirestoreId(raw: string): string {
   const cleaned = raw.trim().replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -166,6 +171,12 @@ export function subscribeToSessions(
           ownerId: String(d.ownerId || ''),
           createdByName: String(d.createdByName || ''),
           systemFileName: typeof d.systemFileName === 'string' ? d.systemFileName : '',
+          assignedUserIds: Array.isArray(d.assignedUserIds)
+            ? d.assignedUserIds.map((v: unknown) => String(v)).filter(Boolean)
+            : [],
+          assignedUserNames: Array.isArray(d.assignedUserNames)
+            ? d.assignedUserNames.map((v: unknown) => String(v)).filter(Boolean)
+            : [],
           updatedAt: Number(d.clientUpdatedAt || Date.now()),
         });
       });
@@ -200,6 +211,7 @@ export function subscribeToSessionItems(
         rows.push({
           id: String(d.id || docSnap.id),
           sessionId: String(d.sessionId || sessionId),
+          storeName: typeof d.storeName === 'string' ? d.storeName : '',
           barcode: String(d.barcode || ''),
           name: String(d.name || ''),
           category: String(d.category || 'other'),
@@ -282,6 +294,10 @@ export function subscribeToTeamAccounts(
           role: d.role === 'owner' ? 'owner' : 'counter',
           pin: String(d.pin || ''),
           isActive: Boolean(d.isActive),
+          sessionId:
+            typeof d.sessionId === 'string' && d.sessionId.trim()
+              ? d.sessionId.trim()
+              : undefined,
           createdAt: Number(d.clientCreatedAt || Date.now()),
         });
       });
@@ -329,7 +345,7 @@ export function subscribeToCategories(
 }
 
 export function subscribeToCatalogItems(
-  onUpdate: (items: CatalogItem[]) => void
+  onUpdate: (items: CatalogItem[], fromCache: boolean) => void
 ): () => void {
   if (!auth.currentUser) return () => {};
   const path = 'catalogItems';
@@ -337,10 +353,20 @@ export function subscribeToCatalogItems(
     query(collection(db, path), limit(2500)),
     (snap) => {
       const rows: CatalogItem[] = [];
+      catalogDocIdsByBarcode.clear();
       snap.forEach((docSnap) => {
         const d = docSnap.data();
+        const barcode = String(d.barcode || '').trim();
+        if (barcode) {
+          let set = catalogDocIdsByBarcode.get(barcode);
+          if (!set) {
+            set = new Set<string>();
+            catalogDocIdsByBarcode.set(barcode, set);
+          }
+          set.add(docSnap.id);
+        }
         rows.push({
-          barcode: String(d.barcode || ''),
+          barcode,
           gtin14: typeof d.gtin14 === 'string' ? d.gtin14 : '',
           nameAr: String(d.nameAr || ''),
           nameEn: String(d.nameEn || ''),
@@ -350,7 +376,7 @@ export function subscribeToCatalogItems(
           updatedAt: Number(d.clientUpdatedAt || Date.now()),
         });
       });
-      onUpdate(rows);
+      onUpdate(rows, snap.metadata.fromCache);
     },
     (error) => {
       try {
@@ -403,6 +429,15 @@ async function writeSessionToCloud(session: StocktakeSession): Promise<void> {
   const sessionId = sanitizeFirestoreId(session.id);
   const ref = doc(db, 'sessions', sessionId);
   const existing = await getDoc(ref);
+  const assignedUserIds = (session.assignedUserIds || [])
+    .map((id) => String(id).trim().slice(0, 128))
+    .filter(Boolean)
+    .slice(0, 100);
+  const assignedUserNames = (session.assignedUserNames || [])
+    .map((n) => String(n).trim().slice(0, 100))
+    .filter(Boolean)
+    .slice(0, 100);
+
   if (!existing.exists()) {
     await setDoc(ref, {
       id: sessionId,
@@ -416,6 +451,8 @@ async function writeSessionToCloud(session: StocktakeSession): Promise<void> {
       ownerId: sanitizeFirestoreId(session.ownerId || uid),
       createdByName: (session.createdByName || 'Owner').slice(0, 100),
       systemFileName: (session.systemFileName || '').slice(0, 200),
+      assignedUserIds,
+      assignedUserNames,
       clientCreatedAt: session.createdAt,
       clientUpdatedAt: session.updatedAt ?? Date.now(),
       createdAt: serverTimestamp(),
@@ -431,6 +468,8 @@ async function writeSessionToCloud(session: StocktakeSession): Promise<void> {
       finishedAtMs: session.finishedAt ?? null,
       expiresAtMs: session.expiresAt ?? null,
       systemFileName: (session.systemFileName || '').slice(0, 200),
+      assignedUserIds,
+      assignedUserNames,
       clientUpdatedAt: Date.now(),
       updatedAt: serverTimestamp(),
     });
@@ -446,6 +485,7 @@ async function writeItemToCloud(item: CountedItem): Promise<void> {
   const existing = await getDoc(ref);
 
   const safePayload = {
+    storeName: (item.storeName || '').slice(0, 140),
     name: (item.name || '').slice(0, 200),
     category: (item.category || 'other').slice(0, 80),
     shelf: (item.shelf || '').slice(0, 80),
@@ -501,25 +541,169 @@ async function writeSystemStockToCloud(
   });
 }
 
-async function writeCatalogToCloud(item: CatalogItem): Promise<void> {
-  const uid = auth.currentUser?.uid;
-  if (!uid) throw new Error('Not signed in');
-  const docId = catalogDocIdForBarcode(item.barcode);
-  const nameAr = (item.nameAr || item.nameEn || item.barcode).slice(0, 200);
-  const nameEn = (item.nameEn || item.nameAr || item.barcode).slice(0, 200);
-
-  await setDoc(doc(db, 'catalogItems', docId), {
-    barcode: item.barcode.slice(0, 128),
+function buildCatalogCloudPayload(item: CatalogItem, uid: string) {
+  const cleanBarcode = item.barcode.trim().slice(0, 128);
+  const nameAr = (item.nameAr || item.nameEn || cleanBarcode).slice(0, 200);
+  const nameEn = (item.nameEn || item.nameAr || cleanBarcode).slice(0, 200);
+  return {
+    barcode: cleanBarcode,
     gtin14: (item.gtin14 || '').slice(0, 32),
     nameAr,
     nameEn,
     category: (item.category || 'other').slice(0, 80),
     shelf: (item.shelf || '').slice(0, 80),
-    source: item.source === 'learned' ? 'learned' : 'imported',
+    source: (item.source === 'learned' ? 'learned' : 'imported') as 'learned' | 'imported',
     updatedByUid: sanitizeFirestoreId(uid),
     clientUpdatedAt: item.updatedAt || Date.now(),
     updatedAt: serverTimestamp(),
-  });
+  };
+}
+
+async function writeCatalogToCloud(item: CatalogItem): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (!uid) throw new Error('Not signed in');
+  const cleanBarcode = item.barcode.trim();
+  if (!cleanBarcode) return;
+  const docId = catalogDocIdForBarcode(cleanBarcode);
+  await setDoc(doc(db, 'catalogItems', docId), buildCatalogCloudPayload(item, uid));
+}
+
+export async function batchWriteCatalogToCloud(items: CatalogItem[]): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (!uid) throw new Error('Not signed in');
+  const validItems = items.filter((i) => i.barcode?.trim());
+  if (validItems.length === 0) return;
+
+  const CHUNK_SIZE = 350;
+  for (let i = 0; i < validItems.length; i += CHUNK_SIZE) {
+    const chunk = validItems.slice(i, i + CHUNK_SIZE);
+    const batch = writeBatch(db);
+    for (const item of chunk) {
+      const cleanBarcode = item.barcode.trim();
+      const trackedIds = catalogDocIdsByBarcode.get(cleanBarcode);
+      const docId =
+        trackedIds && trackedIds.size === 1
+          ? Array.from(trackedIds)[0]
+          : catalogDocIdForBarcode(cleanBarcode);
+      batch.set(doc(db, 'catalogItems', docId), buildCatalogCloudPayload(item, uid));
+    }
+    await batch.commit();
+  }
+}
+
+async function deleteCatalogFromCloud(barcode: string): Promise<void> {
+  const cleanBarcode = barcode.trim();
+  if (!cleanBarcode) return;
+  const targetIds = new Set<string>([catalogDocIdForBarcode(cleanBarcode)]);
+  const tracked = catalogDocIdsByBarcode.get(cleanBarcode);
+  if (tracked) {
+    for (const id of tracked) {
+      if (id && /^[a-zA-Z0-9_-]{1,128}$/.test(id)) targetIds.add(id);
+    }
+  }
+  for (const docId of targetIds) {
+    await deleteDoc(doc(db, 'catalogItems', docId));
+  }
+}
+
+export async function batchDeleteCatalogFromCloud(barcodes: string[]): Promise<void> {
+  if (!auth.currentUser?.uid) throw new Error('Not signed in');
+  const docIds = new Set<string>();
+  for (const raw of barcodes) {
+    const clean = raw.trim();
+    if (!clean) continue;
+    docIds.add(catalogDocIdForBarcode(clean));
+    const tracked = catalogDocIdsByBarcode.get(clean);
+    if (tracked) {
+      for (const id of tracked) {
+        if (id && /^[a-zA-Z0-9_-]{1,128}$/.test(id)) docIds.add(id);
+      }
+    }
+  }
+  const idList = Array.from(docIds);
+  if (idList.length === 0) return;
+
+  const CHUNK_SIZE = 350;
+  for (let i = 0; i < idList.length; i += CHUNK_SIZE) {
+    const chunk = idList.slice(i, i + CHUNK_SIZE);
+    const batch = writeBatch(db);
+    for (const docId of chunk) {
+      batch.delete(doc(db, 'catalogItems', docId));
+    }
+    await batch.commit();
+  }
+}
+
+export function queueCatalogBatchUpserts(items: CatalogItem[]): void {
+  enqueueOutboxMutations(
+    items
+      .filter((i) => i.barcode?.trim())
+      .map((item) => ({
+        type: 'upsert-catalog' as const,
+        docId: item.barcode.trim(),
+        payload: item,
+      }))
+  );
+}
+
+export function queueCatalogBatchDeletes(barcodes: string[]): void {
+  enqueueOutboxMutations(
+    barcodes
+      .map((b) => b.trim())
+      .filter(Boolean)
+      .map((code) => ({
+        type: 'delete-catalog' as const,
+        docId: code,
+        payload: null,
+      }))
+  );
+}
+
+const CLOUD_CATALOG_SEEDED_KEY = 'elite_stock_catalog_cloud_seeded_v2';
+
+/**
+ * Seeds the real global preloaded catalog items to Firestore ONCE (guarded by persisted flag),
+ * and deletes any legacy dummy 00001-00004 barcodes if present. Never re-seeds after deletion.
+ */
+export async function seedPreloadedCatalogToCloudOnce(
+  preloadedItems: CatalogItem[],
+  legacyDummyBarcodes: string[]
+): Promise<boolean> {
+  if (!navigator.onLine || !auth.currentUser) return false;
+  try {
+    if (localStorage.getItem(CLOUD_CATALOG_SEEDED_KEY) === '1') {
+      return false;
+    }
+    const existingSnap = await getDocs(query(collection(db, 'catalogItems'), limit(50)));
+    const existingBarcodes = new Set<string>();
+    existingSnap.forEach((docSnap) => {
+      const b = String(docSnap.data().barcode || '').trim();
+      if (b) existingBarcodes.add(b);
+    });
+
+    for (const dummy of legacyDummyBarcodes) {
+      if (existingBarcodes.has(dummy)) {
+        try {
+          await deleteCatalogFromCloud(dummy);
+        } catch {
+          // Ignore if non-owner lacks delete permission on legacy doc
+        }
+      }
+    }
+
+    let wroteAny = false;
+    for (const item of preloadedItems) {
+      if (!existingBarcodes.has(item.barcode.trim())) {
+        await writeCatalogToCloud(item);
+        wroteAny = true;
+      }
+    }
+
+    localStorage.setItem(CLOUD_CATALOG_SEEDED_KEY, '1');
+    return wroteAny;
+  } catch {
+    return false;
+  }
 }
 
 async function writeTeamAccountToCloud(account: AppUser): Promise<void> {
@@ -528,12 +712,16 @@ async function writeTeamAccountToCloud(account: AppUser): Promise<void> {
   const accountId = sanitizeFirestoreId(account.id);
   const ref = doc(db, 'teamAccounts', accountId);
   const existing = await getDoc(ref);
+  const cleanSessionId = account.sessionId?.trim()
+    ? sanitizeFirestoreId(account.sessionId)
+    : '';
   await setDoc(ref, {
     id: accountId,
     name: account.name.slice(0, 100),
     role: account.role === 'owner' ? 'owner' : 'counter',
     pin: account.pin.slice(0, 64),
     isActive: Boolean(account.isActive),
+    ...(cleanSessionId ? { sessionId: cleanSessionId } : {}),
     clientCreatedAt: existing.exists()
       ? Number(existing.data().clientCreatedAt || account.createdAt)
       : account.createdAt,
@@ -653,6 +841,9 @@ async function executeMutation(
     case 'upsert-catalog':
       await writeCatalogToCloud(mutation.payload as CatalogItem);
       return;
+    case 'delete-catalog':
+      await deleteCatalogFromCloud(mutation.docId);
+      return;
     case 'upsert-team-account':
       await writeTeamAccountToCloud(mutation.payload as AppUser);
       return;
@@ -674,7 +865,45 @@ export async function flushPendingOutbox(): Promise<number> {
   if (pending.length === 0) return 0;
 
   const succeededIds: string[] = [];
-  for (const mut of pending) {
+  const catalogUpserts = pending.filter((m) => m.type === 'upsert-catalog');
+  const catalogDeletes = pending.filter((m) => m.type === 'delete-catalog');
+  const others = pending.filter(
+    (m) => m.type !== 'upsert-catalog' && m.type !== 'delete-catalog'
+  );
+
+  if (catalogUpserts.length > 0) {
+    try {
+      await batchWriteCatalogToCloud(catalogUpserts.map((m) => m.payload as CatalogItem));
+      for (const m of catalogUpserts) succeededIds.push(m.id);
+    } catch {
+      for (const m of catalogUpserts) {
+        try {
+          await executeMutation(m);
+          succeededIds.push(m.id);
+        } catch {
+          // Keep failed mutation for next retry
+        }
+      }
+    }
+  }
+
+  if (catalogDeletes.length > 0) {
+    try {
+      await batchDeleteCatalogFromCloud(catalogDeletes.map((m) => m.docId));
+      for (const m of catalogDeletes) succeededIds.push(m.id);
+    } catch {
+      for (const m of catalogDeletes) {
+        try {
+          await executeMutation(m);
+          succeededIds.push(m.id);
+        } catch {
+          // Keep failed mutation for next retry
+        }
+      }
+    }
+  }
+
+  for (const mut of others) {
     try {
       await executeMutation(mut);
       succeededIds.push(mut.id);
@@ -684,4 +913,60 @@ export async function flushPendingOutbox(): Promise<number> {
   }
   const remaining = removeOutboxMutations(succeededIds);
   return remaining.length;
+}
+
+export async function fetchSessionDataFromCloud(sessionIdRaw: string): Promise<{
+  items: CountedItem[];
+  systemFileName: string;
+  systemStock: SystemStockItem[];
+}> {
+  if (!auth.currentUser || !sessionIdRaw) {
+    return { items: [], systemFileName: '', systemStock: [] };
+  }
+  const sessionId = sanitizeFirestoreId(sessionIdRaw);
+
+  const [itemsSnap, sysSnap] = await Promise.all([
+    getDocs(query(collection(db, 'sessions', sessionId, 'items'), limit(1500))),
+    getDoc(doc(db, 'sessions', sessionId, 'system', 'baseline')),
+  ]);
+
+  const items: CountedItem[] = [];
+  itemsSnap.forEach((docSnap) => {
+    const d = docSnap.data();
+    items.push({
+      id: String(d.id || docSnap.id),
+      sessionId: String(d.sessionId || sessionId),
+      storeName: typeof d.storeName === 'string' ? d.storeName : '',
+      barcode: String(d.barcode || ''),
+      name: String(d.name || ''),
+      category: String(d.category || 'other'),
+      shelf: typeof d.shelf === 'string' ? d.shelf : '',
+      expiryDate: String(d.expiryDate || ''),
+      batchNumber: typeof d.batchNumber === 'string' ? d.batchNumber : '',
+      quantity: Number(d.quantity || 1),
+      countedById: String(d.countedById || ''),
+      countedByName: String(d.countedByName || ''),
+      deviceUid: typeof d.deviceUid === 'string' ? d.deviceUid : '',
+      userBreakdown:
+        d.userBreakdown && typeof d.userBreakdown === 'object'
+          ? (d.userBreakdown as Record<string, number>)
+          : {},
+      updatedAt: Number(d.clientUpdatedAt || Date.now()),
+    });
+  });
+
+  let systemFileName = '';
+  let systemStock: SystemStockItem[] = [];
+  if (sysSnap.exists()) {
+    const d = sysSnap.data();
+    systemFileName = String(d.systemFileName || '');
+    try {
+      const parsed = JSON.parse(String(d.itemsJson || '[]')) as SystemStockItem[];
+      if (Array.isArray(parsed)) systemStock = parsed;
+    } catch {
+      systemStock = [];
+    }
+  }
+
+  return { items, systemFileName, systemStock };
 }
