@@ -408,13 +408,13 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
       columns: {
         barcode: 'الباركود',
         name: 'اسم الصنف',
-        shelf: 'الرف / الموقع',
+        shelf: 'الموقع / الرف',
         category: 'التصنيف',
-        systemQty: 'الكمية السابقة',
-        countedQty: 'الكمية المجرودة',
+        systemQty: 'كمية النظام',
+        countedQty: 'الكمية المجردة',
         difference: 'الفرق',
         status: 'الحالة',
-        users: 'المستخدمون',
+        users: 'المستخدم',
       },
       statusLabels: {
         matched: 'مطابق',
@@ -441,9 +441,9 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
       createSessionBtn: 'إنشاء وتفعيل الجلسة',
       preStockSectionTitle: 'ملف الأصناف السابقة والمواقع للجلسة النشطة (قبل الجرد)',
       preStockSectionDesc:
-        'ارفع ملف Excel يحتوي على (الباركود، اسم الصنف، الموقع / الرف، كمية النظام). سيصل فوراً لجميع الجاردين ليظهر لهم مكان كل صنف عند مسح الباركود.',
+        'ارفع ملف Excel بالترتيب الموحد (الباركود، اسم الصنف، الموقع / الرف، كمية النظام...). سيصل فوراً لجميع الجاردين ليظهر لهم مكان كل صنف عند مسح الباركود.',
       uploadPreStockExcelBtn: 'رفع / تحديث ملف الأصناف السابقة (Excel)',
-      downloadSampleExcelBtn: 'تنزيل ملف نموذجي (.xlsx)',
+      downloadSampleExcelBtn: 'تنزيل نموذج موحد (.xlsx)',
       clearPreStockBtn: 'حذف ملف النظام من الجلسة',
       preStockLoadedStatus: (count, fileName) =>
         `محمّل للجلسة النشطة: ${count.toLocaleString('en-US')} صنف/موقع (${fileName || 'Excel'})`,
@@ -662,11 +662,11 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
         name: 'Item Name',
         shelf: 'Location / Shelf',
         category: 'Category',
-        systemQty: 'Previous Qty',
+        systemQty: 'System Qty',
         countedQty: 'Counted Qty',
         difference: 'Difference',
         status: 'Status',
-        users: 'Counters',
+        users: 'User',
       },
       statusLabels: {
         matched: 'Matched',
@@ -693,9 +693,9 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
       createSessionBtn: 'Create & Activate Session',
       preStockSectionTitle: 'Pre-Stocktake Excel File for Active Session (with Locations)',
       preStockSectionDesc:
-        'Upload an Excel file with (Barcode, Item Name, Location/Shelf, System Qty). Counters will immediately see each item location when scanning.',
+        'Upload an Excel file using the unified order (Barcode, Item Name, Location / Shelf, System Qty...). Counters will immediately see each item location when scanning.',
       uploadPreStockExcelBtn: 'Upload / Update Pre-Stock Excel',
-      downloadSampleExcelBtn: 'Sample (.xlsx)',
+      downloadSampleExcelBtn: 'Unified Template (.xlsx)',
       clearPreStockBtn: 'Clear Session Pre-Stock File',
       preStockLoadedStatus: (count, fileName) =>
         `Loaded for active session: ${count.toLocaleString('en-US')} rows (${fileName || 'Excel'})`,

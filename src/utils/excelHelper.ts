@@ -8,15 +8,65 @@ export function sanitizeFileSegment(raw: string): string {
     .replace(/\s+/g, '_');
 }
 
+/**
+ * Expands positive scientific notation (e.g. "5.000167079012E+12" or "1.23e+21")
+ * into a full plain digit string without "E+".
+ */
+export function expandScientificNotation(raw: string): string {
+  const match = /^([+-]?)(\d+)(?:[.,](\d+))?[eE]\+(\d+)$/.exec(raw.trim());
+  if (!match) return raw;
+
+  const sign = match[1] === '-' ? '-' : '';
+  const intPart = match[2];
+  const fracPart = match[3] || '';
+  const exponent = Number.parseInt(match[4], 10);
+  if (!Number.isFinite(exponent) || exponent < 0 || exponent > 60) {
+    return raw;
+  }
+
+  const combined = intPart + fracPart;
+  const decimalPos = intPart.length + exponent;
+  if (decimalPos >= combined.length) {
+    return sign + combined + '0'.repeat(decimalPos - combined.length);
+  }
+  return sign + combined.slice(0, decimalPos) + '.' + combined.slice(decimalPos);
+}
+
 export function unwrapCellText(raw: unknown): string {
   if (raw === null || raw === undefined) return '';
   if (typeof raw === 'number') {
     if (!Number.isFinite(raw)) return '';
-    return Number.isInteger(raw) ? raw.toFixed(0) : String(raw);
+    if (Math.abs(raw) < 1e21 && Number.isInteger(raw)) {
+      return raw.toFixed(0);
+    }
+    return expandScientificNotation(String(raw));
   }
-  const trimmed = String(raw).trim();
+  const trimmed = String(raw)
+    .replace(/[\u200e\u200f\u202a-\u202e\ufeff]/g, '')
+    .trim();
   const formulaMatch = /^="?(.*?)"?$/.exec(trimmed);
-  return formulaMatch ? formulaMatch[1].trim() : trimmed;
+  return (formulaMatch ? formulaMatch[1] : trimmed).trim();
+}
+
+/**
+ * Always preserves barcodes as full non-scientific Text.
+ * Handles JS numbers, Excel ="..." formulas, leading zeros, and E+ strings.
+ */
+export function unwrapBarcodeText(raw: unknown): string {
+  if (raw === null || raw === undefined) return '';
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw)) return '';
+    if (Math.abs(raw) < 1e21 && Number.isInteger(raw)) {
+      return raw.toFixed(0);
+    }
+    return expandScientificNotation(String(raw));
+  }
+  const text = unwrapCellText(raw);
+  if (!text) return '';
+  if (/^\d+(?:[.,]\d+)?[eE]\+\d+$/.test(text)) {
+    return expandScientificNotation(text).replace(/\.\d+$/, '');
+  }
+  return text;
 }
 
 export function parseArabicOrEnglishNumber(raw: unknown): number {
@@ -25,16 +75,37 @@ export function parseArabicOrEnglishNumber(raw: unknown): number {
   }
   const str = unwrapCellText(raw);
   if (!str) return NaN;
+
   const arabicDigits = '٠١٢٣٤٥٦٧٨٩';
+  const persianDigits = '۰۱۲۳۴۵۶۷۸۹';
   const normalized = str
     .replace(/[٠-٩]/g, (d) => String(arabicDigits.indexOf(d)))
-    .replace(/,/g, '');
-  const parsed = Number(normalized);
-  return Number.isFinite(parsed) ? parsed : NaN;
+    .replace(/[۰-۹]/g, (d) => String(persianDigits.indexOf(d)))
+    .replace(/٫/g, '.')
+    .replace(/[,،٬\s\u00a0]/g, '');
+
+  if (!normalized) return NaN;
+  const direct = Number(normalized);
+  if (Number.isFinite(direct)) return direct;
+
+  const numToken = /^-?\d+(?:\.\d+)?/.exec(normalized);
+  if (numToken) {
+    const parsed = Number(numToken[0]);
+    return Number.isFinite(parsed) ? parsed : NaN;
+  }
+  return NaN;
 }
 
 export function normalizeHeaderCell(cell: unknown): string {
-  return unwrapCellText(cell).toLowerCase().replace(/[\s_-]+/g, ' ');
+  return unwrapCellText(cell)
+    .toLowerCase()
+    .replace(/[\u064B-\u065F\u0670]/g, '')
+    .replace(/[أإآٱ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/[()[\]{}<>\/|\\_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 function decodeTextWithArabicFallback(buffer: ArrayBuffer): string {
@@ -47,6 +118,54 @@ function decodeTextWithArabicFallback(buffer: ArrayBuffer): string {
   } catch {
     return new TextDecoder('windows-1256').decode(bytes);
   }
+}
+
+function extractSheetRowsPreservingText(sheet: XLSX.WorkSheet): unknown[][] {
+  const ref = sheet['!ref'];
+  if (!ref) {
+    return XLSX.utils.sheet_to_json<unknown[]>(sheet, {
+      header: 1,
+      defval: '',
+      raw: true,
+    });
+  }
+
+  const range = XLSX.utils.decode_range(ref);
+  const rows: unknown[][] = [];
+
+  for (let r = range.s.r; r <= range.e.r; r += 1) {
+    const row: unknown[] = [];
+    for (let c = range.s.c; c <= range.e.c; c += 1) {
+      const addr = XLSX.utils.encode_cell({ r, c });
+      const cell = sheet[addr];
+      if (!cell) {
+        row.push('');
+        continue;
+      }
+
+      if (cell.t === 's') {
+        row.push(cell.v !== undefined ? String(cell.v) : cell.w || '');
+      } else if (cell.t === 'n' && typeof cell.v === 'number') {
+        const fmt = typeof cell.z === 'string' ? cell.z.trim() : '';
+        if (fmt && /^0+$/.test(fmt) && Number.isInteger(cell.v) && cell.v >= 0) {
+          row.push(cell.v.toFixed(0).padStart(fmt.length, '0'));
+        } else if (
+          typeof cell.w === 'string' &&
+          /^0\d+$/.test(cell.w.trim()) &&
+          !/[eE]/.test(cell.w)
+        ) {
+          row.push(cell.w.trim());
+        } else {
+          row.push(cell.v);
+        }
+      } else {
+        row.push(cell.v !== undefined ? cell.v : cell.w || '');
+      }
+    }
+    rows.push(row);
+  }
+
+  return rows;
 }
 
 export async function parseSpreadsheetFile(file: File): Promise<unknown[][]> {
@@ -62,21 +181,13 @@ export async function parseSpreadsheetFile(file: File): Promise<unknown[][]> {
     const workbook = XLSX.read(text, { type: 'string', raw: true });
     const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
     if (firstSheet) {
-      rows = XLSX.utils.sheet_to_json<unknown[]>(firstSheet, {
-        header: 1,
-        defval: '',
-        raw: true,
-      });
+      rows = extractSheetRowsPreservingText(firstSheet);
     }
   } else {
     const workbook = XLSX.read(buffer, { type: 'array' });
     const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
     if (firstSheet) {
-      rows = XLSX.utils.sheet_to_json<unknown[]>(firstSheet, {
-        header: 1,
-        defval: '',
-        raw: true,
-      });
+      rows = extractSheetRowsPreservingText(firstSheet);
     }
   }
 
@@ -105,7 +216,7 @@ function buildWorksheetFromDefinition({
   const normalizedRows = rows.map((row, rowIdx) =>
     row.map((cell, colIdx) => {
       if (rowIdx > 0 && textColSet.has(colIdx)) {
-        return cell === null || cell === undefined ? '' : String(cell);
+        return cell === null || cell === undefined ? '' : unwrapBarcodeText(cell);
       }
       return cell ?? '';
     })
@@ -113,19 +224,22 @@ function buildWorksheetFromDefinition({
 
   const worksheet = XLSX.utils.aoa_to_sheet(normalizedRows);
 
-  // Force text cell type ('s') and '@' number format on barcode columns
+  // Force Text ('s' + '@') on barcode columns, and true numeric ('n') on number cells
   for (let rowIdx = 1; rowIdx < normalizedRows.length; rowIdx += 1) {
-    for (const colIdx of textColSet) {
+    const row = normalizedRows[rowIdx];
+    for (let colIdx = 0; colIdx < row.length; colIdx += 1) {
       const addr = XLSX.utils.encode_cell({ r: rowIdx, c: colIdx });
-      const existing = worksheet[addr];
-      const textVal = String(normalizedRows[rowIdx][colIdx] ?? '');
-      if (existing) {
-        existing.t = 's';
-        existing.v = textVal;
-        existing.z = '@';
-        delete existing.w;
-      } else {
+      const rawCell = row[colIdx];
+
+      if (textColSet.has(colIdx)) {
+        const textVal = rawCell === null || rawCell === undefined ? '' : String(rawCell);
         worksheet[addr] = { t: 's', v: textVal, z: '@' };
+      } else if (typeof rawCell === 'number' && Number.isFinite(rawCell)) {
+        worksheet[addr] = {
+          t: 'n',
+          v: rawCell,
+          z: Number.isInteger(rawCell) ? '0' : '0.##',
+        };
       }
     }
   }
@@ -142,7 +256,7 @@ function buildWorksheetFromDefinition({
         maxLen = effectiveLen;
       }
     }
-    const minTextWidth = textColSet.has(c) ? 18 : 12;
+    const minTextWidth = textColSet.has(c) ? 20 : 14;
     colWidths.push({ wch: Math.min(52, Math.max(minTextWidth, maxLen + 4)) });
   }
   worksheet['!cols'] = colWidths;

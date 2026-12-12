@@ -443,7 +443,9 @@ export function OwnerDashboard({
 
                   <button
                     type="button"
-                    onClick={() => downloadSampleSystemStockExcel(locale)}
+                    onClick={() =>
+                      downloadSampleSystemStockExcel(locale, activeSession?.clientName || '')
+                    }
                     className="min-h-[44px] px-3.5 inline-flex items-center gap-1.5 text-xs font-bold rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 cursor-pointer"
                   >
                     <Download className="w-4 h-4 text-[#F75D08]" />
@@ -597,6 +599,7 @@ export function OwnerDashboard({
                             exportQuickCountExcel({
                               storeName: sess.clientName,
                               items: countedItems,
+                              systemStock,
                               categories,
                               locale,
                             })

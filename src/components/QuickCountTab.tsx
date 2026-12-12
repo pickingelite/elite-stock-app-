@@ -31,7 +31,11 @@ import {
 } from '../types/stocktaking';
 import { playDuplicateBeep, playScanBeep, unlockAudio } from '../utils/audio';
 import { getCatalogItemByBarcode } from '../utils/catalogDb';
-import { exportQuickCountExcel, parseSystemStockExcel } from '../utils/excelData';
+import {
+  downloadSampleSystemStockExcel,
+  exportQuickCountExcel,
+  parseSystemStockExcel,
+} from '../utils/excelData';
 import { expandBarcodeCandidates, parseGs1Barcode } from '../utils/gs1';
 import { BarcodeScannerModal } from './BarcodeScannerModal';
 import { DuplicateAlertModal } from './DuplicateAlertModal';
@@ -702,7 +706,7 @@ export function QuickCountTab({
           </div>
 
           {isOwner && !isArchived && (
-            <>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
               <input
                 ref={preStockUploadRef}
                 type="file"
@@ -718,7 +722,17 @@ export function QuickCountTab({
                 <Upload className="w-3.5 h-3.5 text-[#F75D08]" aria-hidden="true" />
                 <span>{qc.uploadPreStockBtn}</span>
               </button>
-            </>
+              <button
+                type="button"
+                onClick={() =>
+                  downloadSampleSystemStockExcel(locale, activeSession.clientName)
+                }
+                className="min-h-[38px] px-3 inline-flex items-center justify-center gap-1.5 text-xs font-bold rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 hover:border-[#F75D08] transition-colors cursor-pointer shrink-0"
+              >
+                <Download className="w-3.5 h-3.5 text-[#F75D08]" aria-hidden="true" />
+                <span>{strings.comparison.downloadSampleBtn}</span>
+              </button>
+            </div>
           )}
         </div>
       )}
@@ -825,16 +839,29 @@ export function QuickCountTab({
               {/* Multi-Location Match */}
               {lookup.mode === 'multi' && (
                 <div className="space-y-3">
-                  <div>
-                    <span className="text-xs font-bold text-[#F75D08]">
-                      {qc.multiLocationTitle(lookup.matches.length)}
-                    </span>
-                    <h3 className="text-base sm:text-lg font-extrabold text-neutral-900 dark:text-white mt-0.5">
-                      {lookup.matches[0]?.name || qc.unnamedItem}
-                    </h3>
-                    <p className="text-xs font-mono text-neutral-500 dark:text-neutral-400">
-                      {lookup.barcode}
-                    </p>
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div>
+                      <span className="text-xs font-bold text-[#F75D08]">
+                        {qc.multiLocationTitle(lookup.matches.length)}
+                      </span>
+                      <h3 className="text-base sm:text-lg font-extrabold text-neutral-900 dark:text-white mt-0.5">
+                        {lookup.matches[0]?.name || qc.unnamedItem}
+                      </h3>
+                      <p className="text-xs font-mono text-neutral-500 dark:text-neutral-400">
+                        {lookup.barcode}
+                      </p>
+                    </div>
+                    <div className="rounded-xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 px-3 py-1.5 text-end">
+                      <span className="block text-[11px] text-neutral-500 dark:text-neutral-400">
+                        {locale === 'ar' ? 'إجمالي كمية النظام' : 'Total System Qty'}
+                      </span>
+                      <span className="text-base font-extrabold font-mono tabular-nums">
+                        {lookup.matches.reduce(
+                          (sum, m) => sum + (Number(m.systemQty) || 0),
+                          0
+                        )}
+                      </span>
+                    </div>
                   </div>
 
                   <p className="text-xs font-bold text-neutral-700 dark:text-neutral-300">
@@ -1140,6 +1167,7 @@ export function QuickCountTab({
                 exportQuickCountExcel({
                   storeName: activeSession.clientName,
                   items: visibleItems,
+                  systemStock,
                   categories,
                   locale,
                   userFilterName: activeFilterUserName,

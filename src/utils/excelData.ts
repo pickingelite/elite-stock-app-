@@ -6,17 +6,50 @@ import {
   ProductCategory,
   SystemStockItem,
 } from '../types/stocktaking';
-import { getCategoryLabel } from '../data/categories';
 import {
   downloadExcelWorkbook,
   downloadMultiSheetWorkbook,
-  formatExportTimestamp,
   normalizeHeaderCell,
   parseArabicOrEnglishNumber,
   parseSpreadsheetFile,
   sanitizeFileSegment,
+  unwrapBarcodeText,
   unwrapCellText,
 } from './excelHelper';
+
+export const UNIFIED_EXCEL_HEADERS: Record<Locale, string[]> = {
+  ar: [
+    'الباركود',
+    'اسم الصنف',
+    'الموقع / الرف',
+    'كمية النظام',
+    'الكمية المجردة',
+    'الفرق',
+    'المستخدم',
+    'اسم المحل / العميل',
+  ],
+  en: [
+    'Barcode',
+    'Item Name',
+    'Location / Shelf',
+    'System Qty',
+    'Counted Qty',
+    'Difference',
+    'User',
+    'Store / Client',
+  ],
+};
+
+function findBestHeaderIndex(
+  headers: string[],
+  matchers: Array<(h: string) => boolean>
+): number {
+  for (const matcher of matchers) {
+    const idx = headers.findIndex(matcher);
+    if (idx !== -1) return idx;
+  }
+  return -1;
+}
 
 export async function parseSystemStockExcel(file: File): Promise<SystemStockItem[]> {
   const rows = await parseSpreadsheetFile(file);
@@ -25,21 +58,52 @@ export async function parseSystemStockExcel(file: File): Promise<SystemStockItem
   const firstRow = rows[0];
   const headers = firstRow.map(normalizeHeaderCell);
 
-  const barcodeCol = headers.findIndex((h) =>
-    /barcode|sku|code|ean|upc|باركود|الباركود|رمز|كود/.test(h)
-  );
-  const nameCol = headers.findIndex((h) =>
-    /name|item|product|title|description|اسم|الصنف|المنتج/.test(h)
-  );
-  const shelfCol = headers.findIndex((h) =>
-    /location|loc|shelf|aisle|rack|bin|warehouse|الموقع|موقع|الرف|رف|ممر|مكان|مستودع/.test(h)
-  );
-  const categoryCol = headers.findIndex((h) =>
-    /category|cat|group|dept|تصنيف|التصنيف|فئة|قسم/.test(h)
-  );
-  const qtyCol = headers.findIndex((h) =>
-    /qty|quantity|system|stock|balance|previous|prev|كمية|الكمية|الرصيد|النظام|السابقة/.test(h)
-  );
+  const isStoreOrUserHeader = (h: string) =>
+    /محل|عميل|متجر|فرع|مستخدم|جارد|store|client|branch|user|counter/.test(h);
+
+  const isCountedOrDiffHeader = (h: string) =>
+    /مجرود|مجرد|فعلي|جرد|counted|actual|الفرق|فرق|difference|diff|variance/.test(h);
+
+  const barcodeCol = findBestHeaderIndex(headers, [
+    (h) => /^(الباركود|باركود|barcode|ean|upc|sku)$/.test(h),
+    (h) => /باركود|الباركود|barcode|ean|upc|sku/.test(h),
+    (h) => /كود الصنف|رمز الصنف|item code|product code|كود|رمز|code/.test(h),
+  ]);
+
+  const nameCol = findBestHeaderIndex(headers, [
+    (h) =>
+      !isStoreOrUserHeader(h) &&
+      /اسم الصنف|اسم المنتج|وصف الصنف|item name|product name/.test(h),
+    (h) =>
+      !isStoreOrUserHeader(h) &&
+      /الصنف|المنتج|البيان|الوصف|name|item|product|title|description/.test(h),
+  ]);
+
+  const shelfCol = findBestHeaderIndex(headers, [
+    (h) => /الموقع|الرف|موقع|رف/.test(h),
+    (h) => /location|loc|shelf|aisle|rack|bin|warehouse|مكان|ممر|مستودع/.test(h),
+  ]);
+
+  const categoryCol = findBestHeaderIndex(headers, [
+    (h) => /التصنيف|تصنيف|فئه|الفئه|قسم|القسم|category|cat|group|dept/.test(h),
+  ]);
+
+  const qtyCol = findBestHeaderIndex(headers, [
+    (h) =>
+      !isCountedOrDiffHeader(h) &&
+      !isStoreOrUserHeader(h) &&
+      /كميه النظام|الكميه السابقه|كميه سابقه|رصيد النظام|الرصيد السابق|مخزون النظام|system qty|system quantity|prev qty|previous qty|system stock|opening/.test(
+        h
+      ),
+    (h) =>
+      !isCountedOrDiffHeader(h) &&
+      !isStoreOrUserHeader(h) &&
+      /النظام|نظام|السابق|سابقه|system|previous|prev|balance|stock/.test(h),
+    (h) =>
+      !isCountedOrDiffHeader(h) &&
+      !isStoreOrUserHeader(h) &&
+      /الكميه|كميه|العدد|عدد|الرصيد|رصيد|qty|quantity/.test(h),
+  ]);
 
   const hasHeader =
     barcodeCol !== -1 || nameCol !== -1 || shelfCol !== -1 || qtyCol !== -1;
@@ -48,7 +112,7 @@ export async function parseSystemStockExcel(file: File): Promise<SystemStockItem
   let rBarcode = barcodeCol;
   let rName = nameCol;
   let rShelf = shelfCol;
-  let rCategory = categoryCol;
+  const rCategory = categoryCol;
   let rQty = qtyCol;
 
   if (!hasHeader) {
@@ -75,24 +139,26 @@ export async function parseSystemStockExcel(file: File): Promise<SystemStockItem
     }
   }
 
-  // Keep distinct (barcode + shelf) entries separate so multi-location SKUs remain selectable!
+  // Keep distinct (barcode + shelf) entries separate so multi-location SKUs remain selectable,
+  // and sum quantities whenever the exact same (barcode + shelf) repeats across rows.
   const map = new Map<string, SystemStockItem>();
 
   for (let i = startIdx; i < rows.length; i += 1) {
     const row = rows[i];
-    const barcode = unwrapCellText(row[rBarcode]);
+    const barcode = unwrapBarcodeText(row[rBarcode]);
     if (!barcode) continue;
 
-    const parsedQty = parseArabicOrEnglishNumber(row[rQty]);
+    const parsedQty = rQty >= 0 ? parseArabicOrEnglishNumber(row[rQty]) : NaN;
     const systemQty = Number.isNaN(parsedQty) ? 0 : parsedQty;
     const name = rName >= 0 ? unwrapCellText(row[rName]) : '';
     const shelf = rShelf >= 0 ? unwrapCellText(row[rShelf]).slice(0, 80) : '';
     const category = rCategory >= 0 ? unwrapCellText(row[rCategory]).slice(0, 80) : '';
 
-    const key = `${barcode.trim()}::${shelf.trim().toLowerCase()}`;
+    const normalizedShelfKey = shelf.trim().replace(/\s+/g, ' ').toLowerCase();
+    const key = `${barcode.trim()}::${normalizedShelfKey}`;
     const existing = map.get(key);
     if (!existing) {
-      map.set(key, { barcode: barcode.trim(), name, shelf, category, systemQty });
+      map.set(key, { barcode: barcode.trim(), name, shelf: shelf.trim(), category, systemQty });
     } else {
       existing.systemQty += systemQty;
       if (!existing.name && name) existing.name = name;
@@ -103,32 +169,32 @@ export async function parseSystemStockExcel(file: File): Promise<SystemStockItem
   return Array.from(map.values());
 }
 
-export function downloadSampleSystemStockExcel(locale: Locale): void {
-  const headers =
-    locale === 'ar'
-      ? ['الباركود', 'اسم الصنف', 'الموقع / الرف', 'كمية النظام']
-      : ['Barcode', 'Item Name', 'Location / Shelf', 'System Qty'];
+export function downloadSampleSystemStockExcel(
+  locale: Locale,
+  storeName = ''
+): void {
+  const headers = UNIFIED_EXCEL_HEADERS[locale];
 
   const sampleRows: Array<Array<string | number>> =
     locale === 'ar'
       ? [
-          ['5000167079012', 'بنادول أدفانس أزرق 500 ملغ (24 قرص)', 'الرف 1', 12],
-          ['5000167079012', 'بنادول أدفانس أزرق 500 ملغ (24 قرص)', 'مستودع خلفي B1', 24],
-          ['5000167079210', 'بنادول للأطفال شراب 120 مل', 'الرف 3', 8],
-          ['6281001001015', 'بنادول إكسترا 24 قرص', 'A-1', 15],
-          ['6281001004047', 'حليب أطفال المرحلة 1 (400 جم)', 'رف الألبان', 6],
+          ['5000167079012', 'بنادول أدفانس أزرق 500 ملغ (24 قرص)', 'الرف 1', 12, '', '', '', storeName],
+          ['5000167079012', 'بنادول أدفانس أزرق 500 ملغ (24 قرص)', 'مستودع خلفي B1', 24, '', '', '', storeName],
+          ['5000167079210', 'بنادول للأطفال شراب 120 مل', 'الرف 3', 8, '', '', '', storeName],
+          ['6281001001015', 'بنادول إكسترا 24 قرص', 'A-1', 15, '', '', '', storeName],
+          ['6281001004047', 'حليب أطفال المرحلة 1 (400 جم)', 'رف الألبان', 6, '', '', '', storeName],
         ]
       : [
-          ['5000167079012', 'Panadol Advance 500mg 24 Tabs', 'Shelf 1', 12],
-          ['5000167079012', 'Panadol Advance 500mg 24 Tabs', 'Backstore B1', 24],
-          ['5000167079210', 'Panadol Children Suspension 120ml', 'Shelf 3', 8],
-          ['6281001001015', 'Panadol Extra 24 Tablets', 'A-1', 15],
-          ['6281001004047', 'Infant Formula Stage 1 (400g)', 'Dairy Shelf', 6],
+          ['5000167079012', 'Panadol Advance 500mg 24 Tabs', 'Shelf 1', 12, '', '', '', storeName],
+          ['5000167079012', 'Panadol Advance 500mg 24 Tabs', 'Backstore B1', 24, '', '', '', storeName],
+          ['5000167079210', 'Panadol Children Suspension 120ml', 'Shelf 3', 8, '', '', '', storeName],
+          ['6281001001015', 'Panadol Extra 24 Tablets', 'A-1', 15, '', '', '', storeName],
+          ['6281001004047', 'Infant Formula Stage 1 (400g)', 'Dairy Shelf', 6, '', '', '', storeName],
         ];
 
   downloadExcelWorkbook({
     filename: 'elite-pre-stocktake-sample.xlsx',
-    sheetName: locale === 'ar' ? 'الأصناف السابقة والمواقع' : 'Pre-Stocktake Sample',
+    sheetName: locale === 'ar' ? 'نموذج الجرد الموحد' : 'Unified Stock Template',
     rows: [headers, ...sampleRows],
     textColumnIndices: [0],
     rtl: locale === 'ar',
@@ -142,20 +208,28 @@ export async function parseCatalogExcel(file: File): Promise<CatalogItem[]> {
   const firstRow = rows[0];
   const headers = firstRow.map(normalizeHeaderCell);
 
+  const isStoreHeader = (h: string) => /محل|عميل|store|client/.test(h);
+
   const barcodeCol = headers.findIndex((h) =>
     /barcode|sku|code|ean|upc|باركود|الباركود|رمز|كود/.test(h)
   );
-  const nameArCol = headers.findIndex((h) =>
-    /namear|arabic|عربي|اسم الصنف بالعربي|الاسم/.test(h)
+  const nameArCol = headers.findIndex(
+    (h) =>
+      !isStoreHeader(h) &&
+      /namear|arabic|عربي|اسم الصنف بالعربي|الاسم بالعربي/.test(h)
   );
-  const nameEnCol = headers.findIndex((h) =>
-    /nameen|english|انجليزي|إنجليزي/.test(h)
+  const nameEnCol = headers.findIndex(
+    (h) =>
+      !isStoreHeader(h) &&
+      /nameen|english|انجليزي|إنجليزي|الاسم بالانجليزي/.test(h)
   );
-  const genericNameCol = headers.findIndex((h) =>
-    /name|item|product|title|اسم|الصنف|المنتج/.test(h)
+  const genericNameCol = headers.findIndex(
+    (h) =>
+      !isStoreHeader(h) &&
+      /name|item|product|title|اسم الصنف|اسم|الصنف|المنتج/.test(h)
   );
   const categoryCol = headers.findIndex((h) =>
-    /category|cat|group|تصنيف|التصنيف|فئة/.test(h)
+    /category|cat|group|تصنيف|التصنيف|فئه|الفئه/.test(h)
   );
   const shelfCol = headers.findIndex((h) =>
     /location|loc|shelf|aisle|rack|bin|الموقع|موقع|الرف|رف|مكان/.test(h)
@@ -172,7 +246,7 @@ export async function parseCatalogExcel(file: File): Promise<CatalogItem[]> {
 
   for (let i = startIdx; i < rows.length; i += 1) {
     const row = rows[i];
-    const barcode = unwrapCellText(row[rBarcode]);
+    const barcode = unwrapBarcodeText(row[rBarcode]);
     if (!barcode) continue;
     const ar = rNameAr >= 0 ? unwrapCellText(row[rNameAr]) : '';
     const en = rNameEn >= 0 ? unwrapCellText(row[rNameEn]) : '';
@@ -200,13 +274,13 @@ export async function parseCatalogExcel(file: File): Promise<CatalogItem[]> {
 export function exportCatalogExcel(items: CatalogItem[], locale: Locale): void {
   const headers =
     locale === 'ar'
-      ? ['الباركود', 'الاسم بالعربي', 'الاسم بالإنجليزي', 'الرف / الموقع', 'التصنيف']
+      ? ['الباركود', 'الاسم بالعربي', 'الاسم بالإنجليزي', 'الموقع / الرف', 'التصنيف']
       : ['Barcode', 'Arabic Name', 'English Name', 'Location / Shelf', 'Category'];
 
   const rows: Array<Array<string | number>> = [
     headers,
     ...items.map((item) => [
-      item.barcode,
+      unwrapBarcodeText(item.barcode),
       item.nameAr,
       item.nameEn,
       item.shelf || '',
@@ -223,41 +297,62 @@ export function exportCatalogExcel(items: CatalogItem[], locale: Locale): void {
   });
 }
 
+function lookupSystemQtyForCountedItem(
+  item: CountedItem,
+  systemStock: SystemStockItem[]
+): number {
+  if (!systemStock || systemStock.length === 0) return 0;
+  const code = item.barcode.trim();
+  const shelfNorm = (item.shelf || '').trim().replace(/\s+/g, ' ').toLowerCase();
+  const byCode = systemStock.filter((s) => s.barcode.trim() === code);
+  if (byCode.length === 0) return 0;
+
+  if (shelfNorm) {
+    const exactShelf = byCode.filter(
+      (s) => s.shelf.trim().replace(/\s+/g, ' ').toLowerCase() === shelfNorm
+    );
+    if (exactShelf.length > 0) {
+      return exactShelf.reduce((sum, s) => sum + (Number(s.systemQty) || 0), 0);
+    }
+    if (byCode.length === 1 && !byCode[0].shelf.trim()) {
+      return Number(byCode[0].systemQty) || 0;
+    }
+    return 0;
+  }
+
+  return byCode.reduce((sum, s) => sum + (Number(s.systemQty) || 0), 0);
+}
+
 export function exportQuickCountExcel(params: {
   storeName: string;
   items: CountedItem[];
-  categories: ProductCategory[];
+  systemStock?: SystemStockItem[];
+  categories?: ProductCategory[];
   locale: Locale;
   userFilterName?: string;
 }): void {
-  const { storeName, items, categories, locale, userFilterName } = params;
+  const { storeName, items, systemStock = [], locale, userFilterName } = params;
   if (items.length === 0) return;
 
-  const headers = [
-    'اسم المحل / العميل',
-    'المستخدم',
-    'الباركود',
-    'اسم الصنف',
-    'الرف',
-    'التصنيف',
-    'الكمية المجرودة',
-    'آخر تحديث',
-  ];
-
+  const headers = UNIFIED_EXCEL_HEADERS[locale];
   const targetUserLower = userFilterName?.trim().toLowerCase();
 
   const rows: Array<Array<string | number>> = [
     headers,
     ...items.map((item) => {
-      let exportedQty = item.quantity;
+      let exportedQty = Number(item.quantity) || 0;
       if (targetUserLower && item.userBreakdown) {
         const matchedKey = Object.keys(item.userBreakdown).find(
           (k) => k.trim().toLowerCase() === targetUserLower
         );
         if (matchedKey && item.userBreakdown[matchedKey] > 0) {
-          exportedQty = item.userBreakdown[matchedKey];
+          exportedQty = Number(item.userBreakdown[matchedKey]) || 0;
         }
       }
+
+      const systemQty = lookupSystemQtyForCountedItem(item, systemStock);
+      const difference = exportedQty - systemQty;
+
       const userLabel =
         userFilterName ||
         (Object.keys(item.userBreakdown || {}).length > 1
@@ -268,14 +363,14 @@ export function exportQuickCountExcel(params: {
           : item.countedByName || '');
 
       return [
-        storeName || '',
-        userLabel,
-        item.barcode,
+        unwrapBarcodeText(item.barcode),
         item.name || (locale === 'ar' ? 'صنف غير مسمى' : 'Unnamed Item'),
         item.shelf || '',
-        getCategoryLabel(item.category, categories, locale),
+        systemQty,
         exportedQty,
-        formatExportTimestamp(item.updatedAt, locale),
+        difference,
+        userLabel,
+        storeName || '',
       ];
     }),
   ];
@@ -286,7 +381,7 @@ export function exportQuickCountExcel(params: {
     filename: `Elite_Stock_${safeClient}${safeUser}_${new Date().toISOString().slice(0, 10)}.xlsx`,
     sheetName: locale === 'ar' ? 'الجرد السريع' : 'Quick Count',
     rows,
-    textColumnIndices: [2],
+    textColumnIndices: [0],
     rtl: locale === 'ar',
   });
 }
@@ -294,68 +389,25 @@ export function exportQuickCountExcel(params: {
 export function exportComparisonExcel(params: {
   storeName: string;
   rows: ComparisonRow[];
-  categories: ProductCategory[];
+  categories?: ProductCategory[];
   locale: Locale;
 }): void {
-  const { storeName, rows, categories, locale } = params;
+  const { storeName, rows, locale } = params;
   if (rows.length === 0) return;
 
-  const statusLabel = (s: ComparisonRow['status']) => {
-    if (locale === 'ar') {
-      if (s === 'matched') return 'مطابق';
-      if (s === 'shortage') return 'نقص';
-      if (s === 'surplus') return 'زيادة';
-      return 'غير مسجل في النظام';
-    }
-    if (s === 'matched') return 'Matched';
-    if (s === 'shortage') return 'Shortage';
-    if (s === 'surplus') return 'Surplus';
-    return 'Unlisted';
-  };
-
-  const mainHeaders =
-    locale === 'ar'
-      ? [
-          'اسم المحل / العميل',
-          'المستخدم',
-          'الباركود',
-          'اسم الصنف',
-          'الرف / الموقع',
-          'التصنيف',
-          'الكمية السابقة (النظام)',
-          'الكمية المجرودة',
-          'الفرق',
-          'الحالة',
-          'آخر تحديث',
-        ]
-      : [
-          'Store / Client',
-          'Counters',
-          'Barcode',
-          'Item Name',
-          'Location / Shelf',
-          'Category',
-          'System Qty',
-          'Counted Qty',
-          'Difference',
-          'Status',
-          'Last Updated',
-        ];
+  const mainHeaders = UNIFIED_EXCEL_HEADERS[locale];
 
   const sheetRows: Array<Array<string | number>> = [
     mainHeaders,
     ...rows.map((r) => [
-      storeName || '',
-      r.usersLabel || '—',
-      r.barcode,
+      unwrapBarcodeText(r.barcode),
       r.name,
       r.shelf || '',
-      getCategoryLabel(r.category, categories, locale),
-      r.systemQty,
-      r.countedQty,
-      r.difference > 0 ? `+${r.difference}` : r.difference,
-      statusLabel(r.status),
-      r.updatedAt ? formatExportTimestamp(r.updatedAt, locale) : '',
+      Number(r.systemQty) || 0,
+      Number(r.countedQty) || 0,
+      Number(r.difference) || 0,
+      r.usersLabel || '',
+      storeName || '',
     ]),
   ];
 
@@ -363,13 +415,18 @@ export function exportComparisonExcel(params: {
   const shortage = rows.filter((r) => r.status === 'shortage').length;
   const surplus = rows.filter((r) => r.status === 'surplus').length;
   const unlisted = rows.filter((r) => r.status === 'unlisted').length;
+  const totalSystemQty = rows.reduce((sum, r) => sum + (Number(r.systemQty) || 0), 0);
+  const totalCountedQty = rows.reduce((sum, r) => sum + (Number(r.countedQty) || 0), 0);
 
   const summaryRows: Array<Array<string | number>> =
     locale === 'ar'
       ? [
-          ['ملخص مقارنة الجرد', 'العدد'],
+          ['ملخص مقارنة الجرد', 'القيمة'],
           ['اسم المحل / العميل', storeName || '—'],
           ['إجمالي السجلات', rows.length],
+          ['إجمالي كمية النظام', totalSystemQty],
+          ['إجمالي الكمية المجردة', totalCountedQty],
+          ['صافي الفرق', totalCountedQty - totalSystemQty],
           ['مطابق', matched],
           ['نقص', shortage],
           ['زيادة', surplus],
@@ -379,6 +436,9 @@ export function exportComparisonExcel(params: {
           ['Comparison Summary', 'Value'],
           ['Store / Client', storeName || '—'],
           ['Total Entries', rows.length],
+          ['Total System Qty', totalSystemQty],
+          ['Total Counted Qty', totalCountedQty],
+          ['Net Difference', totalCountedQty - totalSystemQty],
           ['Matched', matched],
           ['Shortage', shortage],
           ['Surplus', surplus],
@@ -392,7 +452,7 @@ export function exportComparisonExcel(params: {
       {
         sheetName: locale === 'ar' ? 'مقارنة الجرد' : 'Comparison',
         rows: sheetRows,
-        textColumnIndices: [2],
+        textColumnIndices: [0],
       },
       {
         sheetName: locale === 'ar' ? 'ملخص الفروقات' : 'Summary',

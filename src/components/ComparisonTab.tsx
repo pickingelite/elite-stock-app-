@@ -113,7 +113,8 @@ export function ComparisonTab({
     }
 
     const map = new Map<string, Acc>();
-    const makeKey = (b: string, s: string) => `${b.trim()}::${s.trim().toLowerCase()}`;
+    const normShelf = (s: string) => s.trim().replace(/\s+/g, ' ').toLowerCase();
+    const makeKey = (b: string, s: string) => `${b.trim()}::${normShelf(s)}`;
 
     for (const sys of systemStock) {
       const key = makeKey(sys.barcode, sys.shelf);
@@ -125,14 +126,29 @@ export function ComparisonTab({
           name: sys.name.trim(),
           category: sys.category || 'other',
           shelf: sys.shelf.trim(),
-          systemQty: sys.systemQty,
+          systemQty: Number(sys.systemQty) || 0,
           countedQty: 0,
           hasSystemEntry: true,
           userBreakdown: {},
           updatedAt: 0,
         });
       } else {
-        existing.systemQty += sys.systemQty;
+        existing.systemQty += Number(sys.systemQty) || 0;
+        if (!existing.name && sys.name.trim()) existing.name = sys.name.trim();
+      }
+    }
+
+    // Track which multi-location barcodes have at least one location-specific count
+    const multiLocHasShelfCount = new Set<string>();
+    for (const item of countedItems) {
+      const sNorm = normShelf(item.shelf || '');
+      if (!sNorm) continue;
+      for (const candidate of expandBarcodeCandidates(item.barcode.trim())) {
+        const hits = systemByBarcode.get(candidate);
+        if (hits && hits.some((h) => normShelf(h.shelf) === sNorm)) {
+          multiLocHasShelfCount.add(candidate);
+          break;
+        }
       }
     }
 
@@ -152,11 +168,70 @@ export function ComparisonTab({
         }
       }
 
-      if (!resolvedShelf && sysHits.length === 1) {
-        resolvedShelf = sysHits[0].shelf.trim();
+      if (sysHits.length === 1) {
+        const onlyHit = sysHits[0];
+        const exactKey = makeKey(resolvedCode, resolvedShelf);
+        const sysKey = makeKey(onlyHit.barcode, onlyHit.shelf);
+
+        if (!resolvedShelf) {
+          resolvedShelf = onlyHit.shelf.trim();
+        } else if (!map.has(exactKey) && map.has(sysKey)) {
+          const sysEntry = map.get(sysKey)!;
+          // If the system entry had no shelf, adopt the counted shelf;
+          // if no other count matches sysKey, attach to sysEntry so systemQty is never falsely 0.
+          if (!onlyHit.shelf.trim()) {
+            map.delete(sysKey);
+            sysEntry.key = exactKey;
+            sysEntry.shelf = resolvedShelf;
+            map.set(exactKey, sysEntry);
+          } else {
+            resolvedShelf = onlyHit.shelf.trim();
+          }
+        }
+      } else if (
+        sysHits.length > 1 &&
+        !resolvedShelf &&
+        !multiLocHasShelfCount.has(resolvedCode)
+      ) {
+        // Multi-location barcode counted without shelf: combine all system locations
+        // into one summary row so systemQty reflects the true total instead of 0.
+        const combinedKey = makeKey(resolvedCode, '__combined__');
+        let combinedAcc = map.get(combinedKey);
+        if (!combinedAcc) {
+          let totalSys = 0;
+          const shelfNames: string[] = [];
+          for (const hit of sysHits) {
+            const k = makeKey(hit.barcode, hit.shelf);
+            const entry = map.get(k);
+            if (entry) {
+              totalSys += entry.systemQty;
+              if (entry.shelf && !shelfNames.includes(entry.shelf)) {
+                shelfNames.push(entry.shelf);
+              }
+              map.delete(k);
+            }
+          }
+          combinedAcc = {
+            key: combinedKey,
+            barcode: resolvedCode,
+            name: sysHits[0].name.trim() || item.name.trim(),
+            category: sysHits[0].category || item.category || 'other',
+            shelf: shelfNames.join(locale === 'ar' ? '، ' : ', '),
+            systemQty: totalSys,
+            countedQty: 0,
+            hasSystemEntry: true,
+            userBreakdown: {},
+            updatedAt: 0,
+          };
+          map.set(combinedKey, combinedAcc);
+        }
+        resolvedShelf = '__combined__';
       }
 
-      const key = makeKey(resolvedCode, resolvedShelf);
+      const key =
+        resolvedShelf === '__combined__'
+          ? makeKey(resolvedCode, '__combined__')
+          : makeKey(resolvedCode, resolvedShelf);
       let acc = map.get(key);
       if (!acc) {
         acc = {
@@ -164,7 +239,7 @@ export function ComparisonTab({
           barcode: resolvedCode,
           name: item.name.trim() || sysHits[0]?.name?.trim() || '',
           category: item.category || sysHits[0]?.category || 'other',
-          shelf: resolvedShelf,
+          shelf: resolvedShelf === '__combined__' ? '' : resolvedShelf,
           systemQty: 0,
           countedQty: 0,
           hasSystemEntry: false,
@@ -358,7 +433,9 @@ export function ComparisonTab({
 
             <button
               type="button"
-              onClick={() => downloadSampleSystemStockExcel(locale)}
+              onClick={() =>
+                downloadSampleSystemStockExcel(locale, activeSession?.clientName || '')
+              }
               className="min-h-[44px] px-3.5 inline-flex items-center gap-1.5 text-xs sm:text-sm font-semibold rounded-xl border border-neutral-300 dark:border-neutral-700 hover:border-[#F75D08] cursor-pointer"
             >
               <FileSpreadsheet className="w-4 h-4 text-[#F75D08]" aria-hidden="true" />
@@ -513,12 +590,14 @@ export function ComparisonTab({
                   <th className="py-3 px-3 text-start whitespace-nowrap">{cp.columns.barcode}</th>
                   <th className="py-3 px-3 text-start">{cp.columns.name}</th>
                   <th className="py-3 px-3 text-start whitespace-nowrap">{cp.columns.shelf}</th>
-                  <th className="py-3 px-3 text-start whitespace-nowrap">{cp.columns.category}</th>
                   <th className="py-3 px-3 text-center whitespace-nowrap">{cp.columns.systemQty}</th>
                   <th className="py-3 px-3 text-center whitespace-nowrap">{cp.columns.countedQty}</th>
                   <th className="py-3 px-3 text-center whitespace-nowrap">{cp.columns.difference}</th>
-                  <th className="py-3 px-3 text-start whitespace-nowrap">{cp.columns.status}</th>
                   <th className="py-3 px-3 text-start">{cp.columns.users}</th>
+                  <th className="py-3 px-3 text-start whitespace-nowrap">
+                    {locale === 'ar' ? 'اسم المحل / العميل' : 'Store / Client'}
+                  </th>
+                  <th className="py-3 px-3 text-start whitespace-nowrap">{cp.columns.status}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
@@ -527,8 +606,11 @@ export function ComparisonTab({
                     <td className="py-3 px-3 font-mono text-xs tabular-nums whitespace-nowrap">
                       {r.barcode}
                     </td>
-                    <td className="py-3 px-3 font-bold text-neutral-900 dark:text-white">
-                      {r.name}
+                    <td className="py-3 px-3">
+                      <p className="font-bold text-neutral-900 dark:text-white">{r.name}</p>
+                      <p className="text-[11px] text-neutral-500">
+                        {getCategoryLabel(r.category, categories, locale)}
+                      </p>
                     </td>
                     <td className="py-3 px-3 whitespace-nowrap">
                       {r.shelf ? (
@@ -540,9 +622,6 @@ export function ComparisonTab({
                         '—'
                       )}
                     </td>
-                    <td className="py-3 px-3 whitespace-nowrap">
-                      {getCategoryLabel(r.category, categories, locale)}
-                    </td>
                     <td className="py-3 px-3 text-center font-mono font-bold tabular-nums">
                       {r.systemQty}
                     </td>
@@ -552,10 +631,13 @@ export function ComparisonTab({
                     <td className="py-3 px-3 text-center font-mono font-extrabold tabular-nums">
                       {r.difference > 0 ? `+${r.difference}` : r.difference}
                     </td>
-                    <td className="py-3 px-3 whitespace-nowrap">{renderStatusBadge(r)}</td>
                     <td className="py-3 px-3 text-xs text-neutral-600 dark:text-neutral-300">
                       {r.usersLabel || '—'}
                     </td>
+                    <td className="py-3 px-3 text-xs text-neutral-600 dark:text-neutral-300 whitespace-nowrap">
+                      {activeSession?.clientName || '—'}
+                    </td>
+                    <td className="py-3 px-3 whitespace-nowrap">{renderStatusBadge(r)}</td>
                   </tr>
                 ))}
               </tbody>
