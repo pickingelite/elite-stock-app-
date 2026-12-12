@@ -617,6 +617,7 @@ export default function App() {
             locale={locale}
             strings={strings}
             currentUser={currentUser}
+            teamAccounts={teamAccounts}
             activeSession={activeSession}
             categories={categories}
             countedItems={countedItems}

@@ -244,18 +244,40 @@ export function exportQuickCountExcel(params: {
     'آخر تحديث',
   ];
 
+  const targetUserLower = userFilterName?.trim().toLowerCase();
+
   const rows: Array<Array<string | number>> = [
     headers,
-    ...items.map((item) => [
-      storeName || '',
-      userFilterName || item.countedByName || '',
-      item.barcode,
-      item.name || (locale === 'ar' ? 'صنف غير مسمى' : 'Unnamed Item'),
-      item.shelf || '',
-      getCategoryLabel(item.category, categories, locale),
-      item.quantity,
-      formatExportTimestamp(item.updatedAt, locale),
-    ]),
+    ...items.map((item) => {
+      let exportedQty = item.quantity;
+      if (targetUserLower && item.userBreakdown) {
+        const matchedKey = Object.keys(item.userBreakdown).find(
+          (k) => k.trim().toLowerCase() === targetUserLower
+        );
+        if (matchedKey && item.userBreakdown[matchedKey] > 0) {
+          exportedQty = item.userBreakdown[matchedKey];
+        }
+      }
+      const userLabel =
+        userFilterName ||
+        (Object.keys(item.userBreakdown || {}).length > 1
+          ? Object.entries(item.userBreakdown)
+              .filter(([, q]) => q > 0)
+              .map(([u, q]) => `${u} (${q})`)
+              .join(locale === 'ar' ? '، ' : ', ')
+          : item.countedByName || '');
+
+      return [
+        storeName || '',
+        userLabel,
+        item.barcode,
+        item.name || (locale === 'ar' ? 'صنف غير مسمى' : 'Unnamed Item'),
+        item.shelf || '',
+        getCategoryLabel(item.category, categories, locale),
+        exportedQty,
+        formatExportTimestamp(item.updatedAt, locale),
+      ];
+    }),
   ];
 
   const safeClient = sanitizeFileSegment(storeName || 'Session') || 'Session';

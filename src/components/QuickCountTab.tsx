@@ -40,6 +40,7 @@ interface QuickCountTabProps {
   locale: Locale;
   strings: StocktakingStrings;
   currentUser: AppUser;
+  teamAccounts: AppUser[];
   activeSession: StocktakeSession | null;
   categories: ProductCategory[];
   countedItems: CountedItem[];
@@ -84,6 +85,7 @@ export function QuickCountTab({
   locale,
   strings,
   currentUser,
+  teamAccounts,
   activeSession,
   categories,
   countedItems,
@@ -126,9 +128,9 @@ export function QuickCountTab({
   } | null>(null);
 
   const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
-  const [scopeFilter, setScopeFilter] = useState<'all' | 'mine'>(
-    isOwner ? 'all' : 'mine'
-  );
+  const [scopeFilter, setScopeFilter] = useState<
+    { type: 'all' } | { type: 'mine' } | { type: 'user'; userName: string }
+  >(isOwner ? { type: 'all' } : { type: 'mine' });
   const [searchQuery, setSearchQuery] = useState('');
 
   useEffect(() => {
@@ -480,16 +482,137 @@ export function QuickCountTab({
     resetAfterSave();
   };
 
-  const scopedPool = useMemo(() => {
-    const effectiveScope = isOwner ? scopeFilter : 'mine';
-    if (effectiveScope === 'all') return countedItems;
+  const itemBelongsToUserName = (item: CountedItem, targetName: string): boolean => {
+    const targetLower = targetName.trim().toLowerCase();
+    if (!targetLower) return false;
+    if (item.countedByName.trim().toLowerCase() === targetLower) return true;
+    const breakdown = item.userBreakdown || {};
+    return Object.entries(breakdown).some(
+      ([u, q]) => u.trim().toLowerCase() === targetLower && q > 0
+    );
+  };
+
+  const getUserQtyForItem = (item: CountedItem, targetName: string): number => {
+    const targetLower = targetName.trim().toLowerCase();
+    const breakdown = item.userBreakdown || {};
+    const hit = Object.entries(breakdown).find(
+      ([u, q]) => u.trim().toLowerCase() === targetLower && q > 0
+    );
+    if (hit) return hit[1];
+    return item.quantity;
+  };
+
+  const handleRowQuantityChange = (
+    item: CountedItem,
+    nextQty: number,
+    filterUser?: string
+  ) => {
+    const safeQty = Math.max(1, nextQty);
+    const currentBreakdown = { ...(item.userBreakdown || {}) };
+    const entries = Object.entries(currentBreakdown).filter(([, q]) => q > 0);
+
+    if (filterUser) {
+      const targetLower = filterUser.trim().toLowerCase();
+      const existingKey =
+        Object.keys(currentBreakdown).find(
+          (k) => k.trim().toLowerCase() === targetLower
+        ) || filterUser;
+      currentBreakdown[existingKey] = safeQty;
+      const nextTotal =
+        entries.length <= 1
+          ? safeQty
+          : Object.values(currentBreakdown).reduce(
+              (sum, q) => sum + (q > 0 ? q : 0),
+              0
+            );
+      onUpsertCountedItem({
+        ...item,
+        quantity: Math.max(1, nextTotal),
+        userBreakdown: currentBreakdown,
+        updatedAt: Date.now(),
+      });
+      return;
+    }
+
+    if (entries.length <= 1) {
+      const onlyKey = entries[0]?.[0] || item.countedByName;
+      onUpsertCountedItem({
+        ...item,
+        quantity: safeQty,
+        userBreakdown: { [onlyKey]: safeQty },
+        updatedAt: Date.now(),
+      });
+      return;
+    }
+
+    onUpsertCountedItem({
+      ...item,
+      quantity: safeQty,
+      updatedAt: Date.now(),
+    });
+  };
+
+  const myCountedPool = useMemo(() => {
     const myName = currentUser.name.trim().toLowerCase();
     return countedItems.filter(
       (item) =>
         item.countedById === currentUser.id ||
-        item.countedByName.trim().toLowerCase() === myName
+        item.countedByName.trim().toLowerCase() === myName ||
+        Object.entries(item.userBreakdown || {}).some(
+          ([u, q]) => u.trim().toLowerCase() === myName && q > 0
+        )
     );
-  }, [countedItems, isOwner, scopeFilter, currentUser.id, currentUser.name]);
+  }, [countedItems, currentUser.id, currentUser.name]);
+
+  // Quick-filter user buttons for Owner: includes all named teamAccounts + any user found in countedItems
+  const userQuickFilters = useMemo(() => {
+    if (!isOwner) return [] as Array<{ name: string; count: number }>;
+    const myLower = currentUser.name.trim().toLowerCase();
+    const namesMap = new Map<string, string>();
+
+    for (const acc of teamAccounts) {
+      const clean = acc.name.trim();
+      const lower = clean.toLowerCase();
+      if (clean && lower !== myLower && !namesMap.has(lower)) {
+        namesMap.set(lower, clean);
+      }
+    }
+
+    for (const item of countedItems) {
+      const primary = item.countedByName.trim();
+      if (primary && primary.toLowerCase() !== myLower && !namesMap.has(primary.toLowerCase())) {
+        namesMap.set(primary.toLowerCase(), primary);
+      }
+      for (const [u, q] of Object.entries(item.userBreakdown || {})) {
+        const clean = u.trim();
+        const lower = clean.toLowerCase();
+        if (clean && q > 0 && lower !== myLower && !namesMap.has(lower)) {
+          namesMap.set(lower, clean);
+        }
+      }
+    }
+
+    return Array.from(namesMap.values()).map((name) => ({
+      name,
+      count: countedItems.filter((item) => itemBelongsToUserName(item, name)).length,
+    }));
+  }, [isOwner, teamAccounts, countedItems, currentUser.name]);
+
+  const activeFilterUserName = useMemo(() => {
+    if (!isOwner || scopeFilter.type === 'mine') return currentUser.name;
+    if (scopeFilter.type === 'user') return scopeFilter.userName;
+    return undefined;
+  }, [isOwner, scopeFilter, currentUser.name]);
+
+  const scopedPool = useMemo(() => {
+    if (!isOwner || scopeFilter.type === 'mine') return myCountedPool;
+    if (scopeFilter.type === 'user') {
+      return countedItems.filter((item) =>
+        itemBelongsToUserName(item, scopeFilter.userName)
+      );
+    }
+    return countedItems;
+  }, [isOwner, scopeFilter, myCountedPool, countedItems]);
 
   const usedCategoryIds = useMemo(() => {
     const set = new Set<string>();
@@ -512,6 +635,26 @@ export function QuickCountTab({
       );
     });
   }, [scopedPool, categoryFilter, searchQuery]);
+
+  const exportButtonLabel = useMemo(() => {
+    const catSuffix =
+      categoryFilter !== 'ALL'
+        ? ` — ${getCategoryLabel(categoryFilter, categories, locale)}`
+        : '';
+    if (!isOwner || scopeFilter.type === 'mine') {
+      return locale === 'ar'
+        ? `تصدير جرد ${currentUser.name}${catSuffix} (Excel)`
+        : `Export ${currentUser.name}${catSuffix} (Excel)`;
+    }
+    if (scopeFilter.type === 'user') {
+      return locale === 'ar'
+        ? `تصدير جرد ${scopeFilter.userName}${catSuffix} (Excel)`
+        : `Export ${scopeFilter.userName}${catSuffix} (Excel)`;
+    }
+    return locale === 'ar'
+      ? `تصدير جميع المستخدمين${catSuffix} (Excel)`
+      : `Export All Users${catSuffix} (Excel)`;
+  }, [isOwner, scopeFilter, currentUser.name, categoryFilter, categories, locale]);
 
   if (!activeSession) {
     return (
@@ -934,27 +1077,59 @@ export function QuickCountTab({
               <>
                 <button
                   type="button"
-                  onClick={() => setScopeFilter('mine')}
+                  onClick={() => {
+                    setScopeFilter({ type: 'all' });
+                    setCategoryFilter('ALL');
+                  }}
                   className={`min-h-[40px] px-3 text-xs font-bold rounded-xl border cursor-pointer ${
-                    scopeFilter === 'mine'
+                    scopeFilter.type === 'all'
                       ? 'bg-[#F75D08] text-white border-[#F75D08]'
                       : 'bg-neutral-50 dark:bg-neutral-950 border-neutral-200 dark:border-neutral-700'
                   }`}
                 >
-                  {qc.myItemsOnly}
+                  {qc.allItems} ({countedItems.length})
                 </button>
 
                 <button
                   type="button"
-                  onClick={() => setScopeFilter('all')}
+                  onClick={() => {
+                    setScopeFilter({ type: 'mine' });
+                    setCategoryFilter('ALL');
+                  }}
                   className={`min-h-[40px] px-3 text-xs font-bold rounded-xl border cursor-pointer ${
-                    scopeFilter === 'all'
+                    scopeFilter.type === 'mine'
                       ? 'bg-[#F75D08] text-white border-[#F75D08]'
                       : 'bg-neutral-50 dark:bg-neutral-950 border-neutral-200 dark:border-neutral-700'
                   }`}
                 >
-                  {qc.allItems}
+                  {qc.myItemsOnly} ({myCountedPool.length})
                 </button>
+
+                {userQuickFilters.map((u) => {
+                  const isActiveUserBtn =
+                    scopeFilter.type === 'user' &&
+                    scopeFilter.userName.toLowerCase() === u.name.toLowerCase();
+                  return (
+                    <button
+                      key={u.name}
+                      type="button"
+                      onClick={() => {
+                        setScopeFilter({ type: 'user', userName: u.name });
+                        setCategoryFilter('ALL');
+                      }}
+                      className={`min-h-[40px] px-3 inline-flex items-center gap-1.5 text-xs font-bold rounded-xl border cursor-pointer transition-colors ${
+                        isActiveUserBtn
+                          ? 'bg-neutral-900 text-white border-neutral-900 dark:bg-white dark:text-neutral-950 dark:border-white'
+                          : 'bg-neutral-50 dark:bg-neutral-950 text-neutral-800 dark:text-neutral-200 border-neutral-200 dark:border-neutral-700 hover:border-[#F75D08]'
+                      }`}
+                    >
+                      <User className="w-3.5 h-3.5 text-[#F75D08]" aria-hidden="true" />
+                      <span>
+                        {u.name} ({u.count})
+                      </span>
+                    </button>
+                  );
+                })}
               </>
             )}
 
@@ -967,15 +1142,13 @@ export function QuickCountTab({
                   items: visibleItems,
                   categories,
                   locale,
-                  userFilterName: !isOwner || scopeFilter === 'mine' ? currentUser.name : undefined,
+                  userFilterName: activeFilterUserName,
                 })
               }
               className="min-h-[40px] px-3.5 inline-flex items-center gap-1.5 text-xs font-bold rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-40 cursor-pointer"
             >
               <Download className="w-4 h-4" aria-hidden="true" />
-              <span>
-                {!isOwner || scopeFilter === 'mine' ? qc.exportExcelBtn : qc.exportAllBtn}
-              </span>
+              <span>{exportButtonLabel}</span>
             </button>
           </div>
         </div>
@@ -993,10 +1166,19 @@ export function QuickCountTab({
                 item.countedByName === currentUser.name ||
                 item.deviceUid === (currentUser.authUid || currentUser.id);
               const canEdit = !isArchived && isOwn;
-              const breakdownText = Object.entries(item.userBreakdown || {})
-                .filter(([, q]) => q > 0)
-                .map(([u, q]) => `(${q}) ${u}`)
-                .join(' · ');
+              const activeContributors = Object.entries(item.userBreakdown || {}).filter(
+                ([, q]) => q > 0
+              );
+              const userDisplayLabel = activeFilterUserName
+                ? activeFilterUserName
+                : activeContributors.length > 1
+                  ? activeContributors
+                      .map(([u, q]) => `${u} (${q})`)
+                      .join(locale === 'ar' ? '، ' : ', ')
+                  : activeContributors[0]?.[0] || item.countedByName;
+              const displayedQty = activeFilterUserName
+                ? getUserQtyForItem(item, activeFilterUserName)
+                : item.quantity;
 
               return (
                 <article
@@ -1092,7 +1274,7 @@ export function QuickCountTab({
                       <span className="inline-flex items-center gap-1 text-[#F75D08] font-bold">
                         <User className="w-3.5 h-3.5" aria-hidden="true" />
                         <span>
-                          {qc.countedByLabel}: {breakdownText || item.countedByName}
+                          {locale === 'ar' ? 'المستخدم' : 'User'}: {userDisplayLabel}
                         </span>
                       </span>
 
@@ -1113,13 +1295,13 @@ export function QuickCountTab({
                     <div className="flex items-center gap-1.5">
                       <button
                         type="button"
-                        disabled={!canEdit || item.quantity <= 1}
+                        disabled={!canEdit || displayedQty <= 1}
                         onClick={() =>
-                          onUpsertCountedItem({
-                            ...item,
-                            quantity: Math.max(1, item.quantity - 1),
-                            updatedAt: Date.now(),
-                          })
+                          handleRowQuantityChange(
+                            item,
+                            displayedQty - 1,
+                            activeFilterUserName
+                          )
                         }
                         className="w-10 h-10 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 flex items-center justify-center disabled:opacity-40 cursor-pointer"
                       >
@@ -1130,13 +1312,13 @@ export function QuickCountTab({
                         type="number"
                         min={1}
                         disabled={!canEdit}
-                        value={item.quantity}
+                        value={displayedQty}
                         onChange={(e) =>
-                          onUpsertCountedItem({
-                            ...item,
-                            quantity: Math.max(1, Number.parseInt(e.target.value, 10) || 1),
-                            updatedAt: Date.now(),
-                          })
+                          handleRowQuantityChange(
+                            item,
+                            Number.parseInt(e.target.value, 10) || 1,
+                            activeFilterUserName
+                          )
                         }
                         className="w-16 h-10 text-center font-mono text-base font-extrabold tabular-nums rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 disabled:opacity-70 focus:outline-none focus:border-[#F75D08]"
                       />
@@ -1145,11 +1327,11 @@ export function QuickCountTab({
                         type="button"
                         disabled={!canEdit}
                         onClick={() =>
-                          onUpsertCountedItem({
-                            ...item,
-                            quantity: item.quantity + 1,
-                            updatedAt: Date.now(),
-                          })
+                          handleRowQuantityChange(
+                            item,
+                            displayedQty + 1,
+                            activeFilterUserName
+                          )
                         }
                         className="w-10 h-10 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 flex items-center justify-center disabled:opacity-40 cursor-pointer"
                       >
