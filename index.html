@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Elite Stock | إيليت ستوك</title>
+    <meta
+      name="description"
+      content="Independent third-party inventory count, cycle auditing, bin location tagging, and fixed asset verification platform in Arabic and English."
+    />
+    <meta
+      name="keywords"
+      content="Elite Stock, إيليت ستوك, جرد المخزون, مسح الباركود بالكاميرا, مقارنة الجرد, Excel stocktaking"
+    />
+    <meta name="author" content="Elite Stock | إيليت ستوك" />
+    <meta name="robots" content="index, follow" />
+
+    <!-- Open Graph / Social Sharing -->
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Elite Stock | إيليت ستوك" />
+    <meta property="og:locale" content="ar_JO" />
+    <meta property="og:locale:alternate" content="en_US" />
+    <meta property="og:title" content="Elite Stock | إيليت ستوك" />
+    <meta
+      property="og:description"
+      content="Independent third-party inventory count, cycle auditing, bin location tagging, and fixed asset verification platform in Arabic and English."
+    />
+    <meta property="og:image" content="/src/assets/images/elite_mobile_app_scan_1795536830583.jpg" />
+    <meta
+      property="og:image:alt"
+      content="Elite Stock | إيليت ستوك"
+    />
+
+    <!-- Twitter / X Card -->
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Elite Stock | إيليت ستوك" />
+    <meta
+      name="twitter:description"
+      content="Independent third-party inventory count, cycle auditing, bin location tagging, and fixed asset verification platform in Arabic and English."
+    />
+    <meta name="twitter:image" content="/src/assets/images/hero_inventory_audit_1795255000941.jpg" />
+    <meta
+      name="twitter:image:alt"
+      content="Elite Stock inventory audit specialist verifying warehouse stock with a barcode scanner"
+    />
+
+    <link rel="icon" type="image/png" href="/assets/aistudio/_____bb3b23c3.png" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "ProfessionalService",
+        "name": "Elite Stock | إيليت ستوك",
+        "description": "Independent third-party inventory counting, cycle audits, bin tagging, and fixed asset verification services.",
+        "telephone": "+962 7 9230 2515",
+        "address": {
+          "@type": "PostalAddress",
+          "addressLocality": "Amman",
+          "addressCountry": "JO"
+        },
+        "areaServed": "JO",
+        "serviceType": [
+          "Wall-to-Wall Annual Inventory Count",
+          "Continuous Cycle Counting",
+          "Spot and Surprise Inventory Audits",
+          "Fixed Asset Verification and RFID/Barcode Tagging",
+          "Warehouse Bin Location Mapping and Tagging"
+        ]
+      }
+    </script>
+    <script>
+      (function () {
+        try {
+          var currentUrl = window.location.origin + window.location.pathname;
+          var canonical = document.createElement('link');
+          canonical.rel = 'canonical';
+          canonical.href = currentUrl;
+          document.head.appendChild(canonical);
+          var ogUrl = document.createElement('meta');
+          ogUrl.setAttribute('property', 'og:url');
+          ogUrl.content = currentUrl;
+          document.head.appendChild(ogUrl);
+        } catch (e) {}
+      })();
+    </script>
+    <script>
+      (function () {
+        try {
+          var savedTheme = localStorage.getItem('elite_stock_theme');
+          var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+          var theme = savedTheme === 'dark' || savedTheme === 'light' ? savedTheme : (prefersDark ? 'dark' : 'light');
+          if (theme === 'dark') {
+            document.documentElement.classList.add('dark');
+          } else {
+            document.documentElement.classList.remove('dark');
+          }
+          var savedLang = localStorage.getItem('elite_stock_lang');
+          var lang = savedLang === 'en' ? 'en' : 'ar';
+          document.documentElement.lang = lang;
+          document.documentElement.dir = lang === 'ar' ? 'rtl' : 'ltr';
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body class="bg-neutral-50 text-neutral-950 dark:bg-[#0A0A0A] dark:text-neutral-100 antialiased selection:bg-[#F75D08]/20 selection:text-[#C84600] dark:selection:text-[#FE8F45]">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

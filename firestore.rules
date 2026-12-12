@@ -1,0 +1,480 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: Default Deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Global Hardened Primitives ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function inviteDocIdForEmail(email) {
+      return email.lower().replace('[^a-z0-9_\\-]', '_');
+    }
+
+    function isBootstrappedOwner() {
+      return isVerified() && request.auth.token.email == 'pickingelite@gmail.com';
+    }
+
+    function isInvitedOwner() {
+      return isVerified() &&
+        request.auth.token.email is string &&
+        exists(/databases/$(database)/documents/ownerInvites/$(inviteDocIdForEmail(request.auth.token.email))) &&
+        get(/databases/$(database)/documents/ownerInvites/$(inviteDocIdForEmail(request.auth.token.email))).data.email == request.auth.token.email.lower() &&
+        get(/databases/$(database)/documents/ownerInvites/$(inviteDocIdForEmail(request.auth.token.email))).data.isActive == true &&
+        (
+          !('role' in get(/databases/$(database)/documents/ownerInvites/$(inviteDocIdForEmail(request.auth.token.email))).data) ||
+          get(/databases/$(database)/documents/ownerInvites/$(inviteDocIdForEmail(request.auth.token.email))).data.role == 'owner'
+        );
+    }
+
+    function isInvitedCounter() {
+      return isVerified() &&
+        request.auth.token.email is string &&
+        exists(/databases/$(database)/documents/ownerInvites/$(inviteDocIdForEmail(request.auth.token.email))) &&
+        get(/databases/$(database)/documents/ownerInvites/$(inviteDocIdForEmail(request.auth.token.email))).data.email == request.auth.token.email.lower() &&
+        get(/databases/$(database)/documents/ownerInvites/$(inviteDocIdForEmail(request.auth.token.email))).data.isActive == true &&
+        'role' in get(/databases/$(database)/documents/ownerInvites/$(inviteDocIdForEmail(request.auth.token.email))).data &&
+        get(/databases/$(database)/documents/ownerInvites/$(inviteDocIdForEmail(request.auth.token.email))).data.role == 'counter';
+    }
+
+    function isOwner() {
+      return isBootstrappedOwner() || (
+        isVerified() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'owner' &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isActive == true
+      );
+    }
+
+    // --- Validation Blueprints ---
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'role', 'isActive', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'role', 'isActive', 'createdAt', 'updatedAt']) &&
+        data.uid is string && data.uid == userId && isValidId(data.uid) &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
+        data.role in ['owner', 'counter'] &&
+        data.isActive is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateInfo(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'updatedAt']) &&
+        data.uid is string && data.uid == userId && isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidOwnerInvite(data, inviteId) {
+      return data.keys().hasAll(['inviteId', 'email', 'displayName', 'isActive', 'addedByUid', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['inviteId', 'email', 'displayName', 'role', 'isActive', 'addedByUid', 'createdAt', 'updatedAt']) &&
+        data.inviteId is string && data.inviteId == inviteId && isValidId(data.inviteId) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
+        (!('role' in data) || data.role in ['owner', 'counter']) &&
+        data.isActive is bool &&
+        data.addedByUid is string && isValidId(data.addedByUid) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTeamAccount(data, accountId) {
+      return data.keys().hasAll([
+          'id', 'name', 'role', 'pin', 'isActive', 'clientCreatedAt', 'clientUpdatedAt', 'updatedByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'name', 'role', 'pin', 'isActive', 'clientCreatedAt', 'clientUpdatedAt', 'updatedByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == accountId && isValidId(data.id) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+        data.role in ['owner', 'counter'] &&
+        data.pin is string && data.pin.size() >= 1 && data.pin.size() <= 64 &&
+        data.isActive is bool &&
+        data.clientCreatedAt is number &&
+        data.clientUpdatedAt is number &&
+        data.updatedByUid is string && isValidId(data.updatedByUid) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCategory(data, categoryId) {
+      return data.keys().hasAll([
+          'id', 'nameAr', 'nameEn', 'isBuiltin', 'updatedByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'nameAr', 'nameEn', 'isBuiltin', 'updatedByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id.size() >= 1 && data.id.size() <= 128 &&
+        data.nameAr is string && data.nameAr.size() >= 1 && data.nameAr.size() <= 100 &&
+        data.nameEn is string && data.nameEn.size() >= 1 && data.nameEn.size() <= 100 &&
+        data.isBuiltin is bool &&
+        data.updatedByUid is string && isValidId(data.updatedByUid) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSession(data, sessionId) {
+      return data.keys().hasAll([
+          'id', 'clientName', 'requireExpiryDate', 'unknownItemMode', 'defaultCategory',
+          'status', 'ownerId', 'createdByName', 'clientCreatedAt', 'clientUpdatedAt', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'clientName', 'requireExpiryDate', 'unknownItemMode', 'defaultCategory',
+          'status', 'finishedAtMs', 'expiresAtMs', 'ownerId', 'createdByName',
+          'systemFileName', 'clientCreatedAt', 'clientUpdatedAt', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == sessionId && isValidId(data.id) &&
+        data.clientName is string && data.clientName.size() >= 1 && data.clientName.size() <= 140 &&
+        data.requireExpiryDate is bool &&
+        data.unknownItemMode in ['skip-name', 'prompt-name'] &&
+        data.defaultCategory is string && data.defaultCategory.size() >= 1 && data.defaultCategory.size() <= 80 &&
+        data.status in ['active', 'archived'] &&
+        (!('finishedAtMs' in data) || data.finishedAtMs == null || data.finishedAtMs is number) &&
+        (!('expiresAtMs' in data) || data.expiresAtMs == null || data.expiresAtMs is number) &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        data.createdByName is string && data.createdByName.size() >= 1 && data.createdByName.size() <= 100 &&
+        (!('systemFileName' in data) || (data.systemFileName is string && data.systemFileName.size() <= 200)) &&
+        data.clientCreatedAt is number &&
+        data.clientUpdatedAt is number &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSessionSystemStock(data, sessionId) {
+      return data.keys().hasAll(['sessionId', 'systemFileName', 'itemsJson', 'updatedByUid', 'updatedAt']) &&
+        data.keys().hasOnly(['sessionId', 'systemFileName', 'itemsJson', 'updatedByUid', 'updatedAt']) &&
+        data.sessionId is string && data.sessionId == sessionId && isValidId(data.sessionId) &&
+        data.systemFileName is string && data.systemFileName.size() <= 200 &&
+        data.itemsJson is string && data.itemsJson.size() <= 800000 &&
+        data.updatedByUid is string && isValidId(data.updatedByUid) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCountedItem(data, sessionId) {
+      return data.keys().hasAll([
+          'id', 'sessionId', 'barcode', 'name', 'category', 'expiryDate',
+          'quantity', 'countedById', 'countedByName', 'deviceUid', 'userBreakdown',
+          'clientUpdatedAt', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'sessionId', 'barcode', 'name', 'category', 'shelf', 'expiryDate', 'batchNumber',
+          'quantity', 'countedById', 'countedByName', 'deviceUid', 'userBreakdown',
+          'clientUpdatedAt', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id.size() >= 1 && data.id.size() <= 180 &&
+        data.sessionId is string && data.sessionId == sessionId && isValidId(data.sessionId) &&
+        data.barcode is string && data.barcode.size() >= 1 && data.barcode.size() <= 128 &&
+        data.name is string && data.name.size() <= 200 &&
+        data.category is string && data.category.size() >= 1 && data.category.size() <= 80 &&
+        (!('shelf' in data) || (data.shelf is string && data.shelf.size() <= 80)) &&
+        data.expiryDate is string && data.expiryDate.size() <= 20 &&
+        (!('batchNumber' in data) || (data.batchNumber is string && data.batchNumber.size() <= 80)) &&
+        data.quantity is number && data.quantity >= 1 && data.quantity <= 1000000 &&
+        data.countedById is string && data.countedById.size() >= 1 && data.countedById.size() <= 128 &&
+        data.countedByName is string && data.countedByName.size() >= 1 && data.countedByName.size() <= 100 &&
+        data.deviceUid is string && isValidId(data.deviceUid) &&
+        data.userBreakdown is map && data.userBreakdown.size() <= 50 &&
+        data.clientUpdatedAt is number &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCatalogItem(data) {
+      return data.keys().hasAll([
+          'barcode', 'nameAr', 'nameEn', 'source', 'updatedByUid', 'clientUpdatedAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'barcode', 'gtin14', 'nameAr', 'nameEn', 'category', 'shelf', 'source', 'updatedByUid', 'clientUpdatedAt', 'updatedAt'
+        ]) &&
+        data.barcode is string && data.barcode.size() >= 1 && data.barcode.size() <= 128 &&
+        (!('gtin14' in data) || (data.gtin14 is string && data.gtin14.size() <= 32)) &&
+        data.nameAr is string && data.nameAr.size() <= 200 &&
+        data.nameEn is string && data.nameEn.size() <= 200 &&
+        (data.nameAr.size() > 0 || data.nameEn.size() > 0) &&
+        (!('category' in data) || (data.category is string && data.category.size() <= 80)) &&
+        (!('shelf' in data) || (data.shelf is string && data.shelf.size() <= 80)) &&
+        data.source in ['imported', 'learned'] &&
+        data.updatedByUid is string && isValidId(data.updatedByUid) &&
+        data.clientUpdatedAt is number &&
+        data.updatedAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isVerified() && (request.auth.uid == userId || isOwner());
+      allow list: if isOwner();
+
+      allow create: if isValidId(userId) && isVerified() && isValidUserProfile(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time && (
+          isOwner() ||
+          (request.auth.uid == userId && isInvitedOwner() && incoming().role == 'owner' && incoming().isActive == true) ||
+          (request.auth.uid == userId && isInvitedCounter() && incoming().role == 'counter' && incoming().isActive == true)
+        );
+
+      allow update: if isValidId(userId) && isVerified() && isValidUserProfile(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isOwner() ||
+          (
+            request.auth.uid == userId &&
+            incoming().role == existing().role &&
+            incoming().isActive == existing().isActive &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isValidId(userId) && isOwner() && userId != request.auth.uid;
+
+      match /private/{docId} {
+        allow get: if isValidId(userId) && isValidId(docId) && isVerified() && (request.auth.uid == userId || isOwner());
+        allow list: if isValidId(userId) && isVerified() && (request.auth.uid == userId || isOwner());
+
+        allow create: if isValidId(userId) && isValidId(docId) && isVerified() &&
+          isValidUserPrivateInfo(incoming(), userId) &&
+          incoming().updatedAt == request.time &&
+          (request.auth.uid == userId || isOwner());
+
+        allow update: if isValidId(userId) && isValidId(docId) && isVerified() &&
+          isValidUserPrivateInfo(incoming(), userId) &&
+          incoming().uid == existing().uid &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt']) &&
+          (request.auth.uid == userId || isOwner());
+
+        allow delete: if isValidId(userId) && isValidId(docId) && isOwner();
+      }
+    }
+
+    match /ownerInvites/{inviteId} {
+      allow get: if isValidId(inviteId) && (
+        isOwner() ||
+        (
+          isVerified() &&
+          request.auth.token.email is string &&
+          inviteId == inviteDocIdForEmail(request.auth.token.email)
+        )
+      );
+      allow list: if isOwner();
+
+      allow create: if isValidId(inviteId) && isOwner() && isValidOwnerInvite(incoming(), inviteId) &&
+        incoming().addedByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(inviteId) && isOwner() && isValidOwnerInvite(incoming(), inviteId) &&
+        incoming().inviteId == existing().inviteId &&
+        incoming().email == existing().email &&
+        incoming().addedByUid == existing().addedByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role', 'isActive', 'updatedAt']);
+
+      allow delete: if isValidId(inviteId) && isOwner();
+    }
+
+    match /teamAccounts/{accountId} {
+      allow get: if isValidId(accountId) && isSignedIn();
+      allow list: if isSignedIn();
+
+      allow create: if isValidId(accountId) && isSignedIn() && isValidTeamAccount(incoming(), accountId) &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(accountId) && isSignedIn() && isValidTeamAccount(incoming(), accountId) &&
+        incoming().id == existing().id &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().updatedAt == request.time;
+
+      allow delete: if isValidId(accountId) && (
+        isOwner() ||
+        (isSignedIn() && existing().updatedByUid == request.auth.uid)
+      );
+    }
+
+    match /categories/{categoryId} {
+      allow get: if isValidId(categoryId) && isSignedIn();
+      allow list: if isSignedIn();
+
+      allow create: if isValidId(categoryId) && isSignedIn() && isValidCategory(incoming(), categoryId) &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(categoryId) && isSignedIn() && isValidCategory(incoming(), categoryId) &&
+        incoming().id == existing().id &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().updatedAt == request.time;
+
+      allow delete: if isValidId(categoryId) && (
+        isOwner() ||
+        (isSignedIn() && existing().updatedByUid == request.auth.uid)
+      );
+    }
+
+    match /sessions/{sessionId} {
+      allow get: if isValidId(sessionId) && (
+        isOwner() ||
+        (isSignedIn() && existing().status in ['active', 'archived'])
+      );
+      allow list: if isOwner() || (isSignedIn() && existing().status in ['active', 'archived']);
+
+      allow create: if isValidId(sessionId) && isSignedIn() && isValidSession(incoming(), sessionId) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(sessionId) && isSignedIn() && isValidSession(incoming(), sessionId) &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (isOwner() || existing().ownerId == request.auth.uid) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'clientName', 'requireExpiryDate', 'unknownItemMode', 'defaultCategory',
+          'status', 'finishedAtMs', 'expiresAtMs', 'systemFileName', 'clientUpdatedAt', 'updatedAt'
+        ]);
+
+      allow delete: if isValidId(sessionId) && (
+        isOwner() ||
+        (isSignedIn() && existing().ownerId == request.auth.uid)
+      );
+
+      match /system/{docId} {
+        allow get: if isValidId(sessionId) && isValidId(docId) && (
+          isOwner() ||
+          (
+            isSignedIn() &&
+            exists(/databases/$(database)/documents/sessions/$(sessionId)) &&
+            get(/databases/$(database)/documents/sessions/$(sessionId)).data.status in ['active', 'archived']
+          )
+        );
+        allow list: if isValidId(sessionId) && (
+          isOwner() ||
+          (
+            isSignedIn() &&
+            exists(/databases/$(database)/documents/sessions/$(sessionId)) &&
+            get(/databases/$(database)/documents/sessions/$(sessionId)).data.status in ['active', 'archived']
+          )
+        );
+        allow create, update: if isValidId(sessionId) && isValidId(docId) && isSignedIn() &&
+          isValidSessionSystemStock(incoming(), sessionId) &&
+          incoming().updatedByUid == request.auth.uid &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/sessions/$(sessionId)) && (
+            isOwner() ||
+            get(/databases/$(database)/documents/sessions/$(sessionId)).data.ownerId == request.auth.uid
+          );
+        allow delete: if isValidId(sessionId) && isValidId(docId) && (
+          isOwner() ||
+          (
+            isSignedIn() &&
+            exists(/databases/$(database)/documents/sessions/$(sessionId)) &&
+            get(/databases/$(database)/documents/sessions/$(sessionId)).data.ownerId == request.auth.uid
+          )
+        );
+      }
+
+      match /items/{itemId} {
+        allow get: if isValidId(sessionId) && isValidId(itemId) && (
+          isOwner() ||
+          (
+            isSignedIn() &&
+            exists(/databases/$(database)/documents/sessions/$(sessionId)) &&
+            get(/databases/$(database)/documents/sessions/$(sessionId)).data.status in ['active', 'archived']
+          )
+        );
+        allow list: if isValidId(sessionId) && (
+          isOwner() ||
+          (
+            isSignedIn() &&
+            exists(/databases/$(database)/documents/sessions/$(sessionId)) &&
+            get(/databases/$(database)/documents/sessions/$(sessionId)).data.status in ['active', 'archived']
+          )
+        );
+
+        allow create: if isValidId(sessionId) && isValidId(itemId) && isSignedIn() &&
+          isValidCountedItem(incoming(), sessionId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/sessions/$(sessionId)) && (
+            isOwner() ||
+            get(/databases/$(database)/documents/sessions/$(sessionId)).data.ownerId == request.auth.uid ||
+            (
+              get(/databases/$(database)/documents/sessions/$(sessionId)).data.status == 'active' &&
+              incoming().deviceUid == request.auth.uid
+            )
+          );
+
+        allow update: if isValidId(sessionId) && isValidId(itemId) && isSignedIn() &&
+          isValidCountedItem(incoming(), sessionId) &&
+          incoming().id == existing().id &&
+          incoming().sessionId == existing().sessionId &&
+          incoming().barcode == existing().barcode &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/sessions/$(sessionId)) && (
+            isOwner() ||
+            get(/databases/$(database)/documents/sessions/$(sessionId)).data.ownerId == request.auth.uid ||
+            (
+              get(/databases/$(database)/documents/sessions/$(sessionId)).data.status == 'active' &&
+              incoming().deviceUid == request.auth.uid &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'name', 'category', 'shelf', 'expiryDate', 'batchNumber', 'quantity', 'countedById', 'countedByName',
+                'deviceUid', 'userBreakdown', 'clientUpdatedAt', 'updatedAt'
+              ]) &&
+              (existing().deviceUid == request.auth.uid || incoming().quantity >= existing().quantity)
+            )
+          );
+
+        allow delete: if isValidId(sessionId) && isValidId(itemId) && (
+          isOwner() ||
+          (
+            isSignedIn() &&
+            exists(/databases/$(database)/documents/sessions/$(sessionId)) &&
+            get(/databases/$(database)/documents/sessions/$(sessionId)).data.ownerId == request.auth.uid
+          )
+        );
+      }
+    }
+
+    match /catalogItems/{itemId} {
+      allow get: if isValidId(itemId) && isSignedIn();
+      allow list: if isSignedIn();
+
+      allow create, update: if isValidId(itemId) && isSignedIn() && isValidCatalogItem(incoming()) &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().updatedAt == request.time;
+
+      allow delete: if isValidId(itemId) && (
+        isOwner() ||
+        (isSignedIn() && existing().updatedByUid == request.auth.uid)
+      );
+    }
+  }
+}

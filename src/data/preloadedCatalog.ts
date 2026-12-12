@@ -1,0 +1,66 @@
+import { CatalogItem } from '../types/stocktaking';
+
+const NOW = 1765500000000;
+
+export const PRELOADED_CATALOG: CatalogItem[] = [
+  {
+    barcode: '5000167079012',
+    gtin14: '05000167079012',
+    nameAr: 'بنادول أدفانس أزرق 500 ملغ (24 قرص)',
+    nameEn: 'Panadol Advance 500mg 24 Tabs',
+    category: 'pharmacy',
+    shelf: '1',
+    source: 'imported',
+    updatedAt: NOW,
+  },
+  {
+    barcode: '5000167079210',
+    gtin14: '05000167079210',
+    nameAr: 'بنادول للأطفال شراب 120 مل',
+    nameEn: 'Panadol Children Infant Suspension 120ml',
+    category: 'pharmacy',
+    shelf: '3',
+    source: 'imported',
+    updatedAt: NOW,
+  },
+  {
+    barcode: '6281001001015',
+    gtin14: '06281001001015',
+    nameAr: 'بنادول إكسترا 24 قرص',
+    nameEn: 'Panadol Extra 24 Tablets',
+    category: 'pharmacy',
+    shelf: 'A-1',
+    source: 'imported',
+    updatedAt: NOW,
+  },
+  {
+    barcode: '6281001002029',
+    gtin14: '06281001002029',
+    nameAr: 'أوغمنتين 1 جم 14 قرص',
+    nameEn: 'Augmentin 1g 14 Tablets',
+    category: 'pharmacy',
+    shelf: 'A-2',
+    source: 'imported',
+    updatedAt: NOW,
+  },
+  {
+    barcode: '6281001003033',
+    gtin14: '06281001003033',
+    nameAr: 'فيتامين سي فوار 20 قرص',
+    nameEn: 'Vitamin C Effervescent 20 Tabs',
+    category: 'pharmacy',
+    shelf: 'B-1',
+    source: 'imported',
+    updatedAt: NOW,
+  },
+  {
+    barcode: '6281001004047',
+    gtin14: '06281001004047',
+    nameAr: 'حليب أطفال المرحلة 1 (400 جم)',
+    nameEn: 'Infant Formula Stage 1 (400g)',
+    category: 'dairy',
+    shelf: 'رف الألبان',
+    source: 'imported',
+    updatedAt: NOW,
+  },
+];

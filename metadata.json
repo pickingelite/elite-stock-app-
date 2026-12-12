@@ -1,0 +1,6 @@
+{
+  "name": "Elite Stock | إيليت ستوك",
+  "description": "Independent third-party inventory count, cycle auditing, bin location tagging, and fixed asset verification platform in Arabic and English.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

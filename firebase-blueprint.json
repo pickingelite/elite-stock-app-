@@ -1,0 +1,512 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Public role and operational status for a stocktaking team member (no PII).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "role": {
+          "type": "string",
+          "enum": ["owner", "counter"]
+        },
+        "isActive": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "role", "isActive", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Private PII document (email) isolated under user private subcollection.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "updatedAt"]
+    },
+    "OwnerInvite": {
+      "title": "OwnerInvite",
+      "description": "Owner-authorized email allowlist enabling private co-owner or team sign-in without public self-registration.",
+      "type": "object",
+      "properties": {
+        "inviteId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "role": {
+          "type": "string",
+          "enum": ["owner", "counter"]
+        },
+        "isActive": {
+          "type": "boolean"
+        },
+        "addedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["inviteId", "email", "displayName", "isActive", "addedByUid", "createdAt", "updatedAt"]
+    },
+    "TeamAccount": {
+      "title": "TeamAccount",
+      "description": "Owner-managed operator/counter account synced across devices (no email PII).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "role": {
+          "type": "string",
+          "enum": ["owner", "counter"]
+        },
+        "pin": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "isActive": {
+          "type": "boolean"
+        },
+        "clientCreatedAt": {
+          "type": "number"
+        },
+        "clientUpdatedAt": {
+          "type": "number"
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "name", "role", "pin", "isActive", "clientCreatedAt", "clientUpdatedAt", "updatedByUid", "createdAt", "updatedAt"]
+    },
+    "ProductCategory": {
+      "title": "ProductCategory",
+      "description": "Custom product category defined by the Owner and synced across team devices.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "nameAr": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "nameEn": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "isBuiltin": {
+          "type": "boolean"
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "nameAr", "nameEn", "isBuiltin", "updatedByUid", "createdAt", "updatedAt"]
+    },
+    "StocktakeSession": {
+      "title": "StocktakeSession",
+      "description": "Client stocktake session managed by the Owner with expiry mode, unknown item mode, default category, and 7-day archive metadata.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "clientName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "requireExpiryDate": {
+          "type": "boolean"
+        },
+        "unknownItemMode": {
+          "type": "string",
+          "enum": ["skip-name", "prompt-name"]
+        },
+        "defaultCategory": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "archived"]
+        },
+        "finishedAtMs": {
+          "type": ["number", "null"]
+        },
+        "expiresAtMs": {
+          "type": ["number", "null"]
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdByName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "systemFileName": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "clientCreatedAt": {
+          "type": "number"
+        },
+        "clientUpdatedAt": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "clientName",
+        "requireExpiryDate",
+        "unknownItemMode",
+        "defaultCategory",
+        "status",
+        "ownerId",
+        "createdByName",
+        "clientCreatedAt",
+        "clientUpdatedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SessionSystemStock": {
+      "title": "SessionSystemStock",
+      "description": "Uploaded expected system inventory snapshot for variance comparison.",
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "systemFileName": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "itemsJson": {
+          "type": "string",
+          "maxLength": 800000
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["sessionId", "systemFileName", "itemsJson", "updatedByUid", "updatedAt"]
+    },
+    "CountedItem": {
+      "title": "CountedItem",
+      "description": "Counted inventory item inside a client stocktake session with category and per-user breakdown.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 180
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "barcode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "category": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "shelf": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "expiryDate": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "batchNumber": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "quantity": {
+          "type": "number"
+        },
+        "countedById": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "countedByName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "deviceUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userBreakdown": {
+          "type": "object"
+        },
+        "clientUpdatedAt": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "sessionId",
+        "barcode",
+        "name",
+        "category",
+        "expiryDate",
+        "quantity",
+        "countedById",
+        "countedByName",
+        "deviceUid",
+        "userBreakdown",
+        "clientUpdatedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CatalogItem": {
+      "title": "CatalogItem",
+      "description": "Shared imported or learned catalog item synced across devices into IndexedDB.",
+      "type": "object",
+      "properties": {
+        "barcode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "gtin14": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "nameAr": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "nameEn": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "category": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "shelf": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "source": {
+          "type": "string",
+          "enum": ["imported", "learned"]
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "clientUpdatedAt": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["barcode", "nameAr", "nameEn", "source", "updatedByUid", "clientUpdatedAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserProfile"
+      },
+      "description": "User role and active status directory (no PII)."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": {
+        "$ref": "#/entities/UserPrivateInfo"
+      },
+      "description": "Isolated PII (email) accessible only to the user themselves or verified Owner/Admin."
+    },
+    "/ownerInvites/{inviteId}": {
+      "schema": {
+        "$ref": "#/entities/OwnerInvite"
+      },
+      "description": "Owner-authorized co-owner and team email allowlist."
+    },
+    "/teamAccounts/{accountId}": {
+      "schema": {
+        "$ref": "#/entities/TeamAccount"
+      },
+      "description": "Owner-managed operator roster and PIN settings synced to team devices."
+    },
+    "/categories/{categoryId}": {
+      "schema": {
+        "$ref": "#/entities/ProductCategory"
+      },
+      "description": "Custom product categories managed by the Owner."
+    },
+    "/sessions/{sessionId}": {
+      "schema": {
+        "$ref": "#/entities/StocktakeSession"
+      },
+      "description": "Client stocktake sessions managed by Owners and read/counted by active counters."
+    },
+    "/sessions/{sessionId}/system/{docId}": {
+      "schema": {
+        "$ref": "#/entities/SessionSystemStock"
+      },
+      "description": "System stock comparison dataset managed by the Owner."
+    },
+    "/sessions/{sessionId}/items/{itemId}": {
+      "schema": {
+        "$ref": "#/entities/CountedItem"
+      },
+      "description": "Counted items belonging to a parent stocktake session."
+    },
+    "/catalogItems/{itemId}": {
+      "schema": {
+        "$ref": "#/entities/CatalogItem"
+      },
+      "description": "Shared imported and learned SKU catalog entries synchronized across team devices."
+    }
+  }
+}
