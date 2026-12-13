@@ -16,12 +16,15 @@ import {
 import {
   AppUser,
   CatalogItem,
+  ComparisonReview,
   CountedItem,
   OwnerInvite,
   ProductCategory,
+  StocktakeNotification,
   StocktakeSession,
   SystemStockItem,
   UserRole,
+  UserSystemStockDataset,
 } from '../types/stocktaking';
 import {
   auth,
@@ -50,6 +53,19 @@ export function inviteDocIdForEmail(email: string): string {
 
 export function catalogDocIdForBarcode(barcode: string): string {
   return `cat_${sanitizeFirestoreId(barcode)}`.slice(0, 120);
+}
+
+export function reviewDocIdForRowKey(rowKey: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b1;
+  for (let i = 0; i < rowKey.length; i += 1) {
+    const c = rowKey.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= c + ((i + 1) & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `rev_${(h1 >>> 0).toString(36)}_${(h2 >>> 0).toString(36)}`;
 }
 
 export async function resolveAndSyncEmailUser(params: {
@@ -177,8 +193,37 @@ export function subscribeToSessions(
           assignedUserNames: Array.isArray(d.assignedUserNames)
             ? d.assignedUserNames.map((v: unknown) => String(v)).filter(Boolean)
             : [],
-          updatedAt: Number(d.clientUpdatedAt || Date.now()),
-        });
+            userShelfMap:
+              d.userShelfMap && typeof d.userShelfMap === 'object'
+                ? Object.fromEntries(
+                    Object.entries(d.userShelfMap as Record<string, unknown>).map(
+                      ([uidKey, val]) => [
+                        uidKey,
+                        Array.isArray(val)
+                          ? val.map((s) => String(s).trim()).filter(Boolean)
+                          : [],
+                      ]
+                    )
+                  )
+                : undefined,
+            userFileMap:
+              d.userFileMap && typeof d.userFileMap === 'object'
+                ? Object.fromEntries(
+                    Object.entries(d.userFileMap as Record<string, unknown>)
+                      .map(([uidKey, val]) => [uidKey, String(val || '').trim()])
+                      .filter(([, v]) => Boolean(v))
+                  )
+                : undefined,
+            userUploadExcelMap:
+              d.userUploadExcelMap && typeof d.userUploadExcelMap === 'object'
+                ? Object.fromEntries(
+                    Object.entries(d.userUploadExcelMap as Record<string, unknown>).map(
+                      ([uidKey, val]) => [uidKey, Boolean(val)]
+                    )
+                  )
+                : undefined,
+            updatedAt: Number(d.clientUpdatedAt || Date.now()),
+          });
       });
       rows.sort((a, b) => b.createdAt - a.createdAt);
       onUpdate(rows);
@@ -218,7 +263,7 @@ export function subscribeToSessionItems(
           shelf: typeof d.shelf === 'string' ? d.shelf : '',
           expiryDate: String(d.expiryDate || ''),
           batchNumber: typeof d.batchNumber === 'string' ? d.batchNumber : '',
-          quantity: Number(d.quantity || 1),
+          quantity: Number(d.quantity ?? 0),
           countedById: String(d.countedById || ''),
           countedByName: String(d.countedByName || ''),
           deviceUid: typeof d.deviceUid === 'string' ? d.deviceUid : '',
@@ -243,38 +288,83 @@ export function subscribeToSessionItems(
   );
 }
 
-export function subscribeToSessionSystemStock(
+export function subscribeToSessionSystemAll(
   sessionId: string,
-  onUpdate: (data: { fileName: string; items: SystemStockItem[] }) => void
+  onUpdate: (data: {
+    fileName: string;
+    items: SystemStockItem[];
+    baselineUploadedAtMs?: number;
+    userSystemStocks: Record<string, UserSystemStockDataset>;
+    fromCache: boolean;
+  }) => void
 ): () => void {
   if (!auth.currentUser || !sessionId) return () => {};
-  const path = `sessions/${sessionId}/system/baseline`;
+  const path = `sessions/${sessionId}/system`;
   return onSnapshot(
-    doc(db, 'sessions', sessionId, 'system', 'baseline'),
-    (docSnap) => {
-      if (!docSnap.exists()) {
-        onUpdate({ fileName: '', items: [] });
-        return;
-      }
-      const d = docSnap.data();
-      try {
-        const parsed = JSON.parse(String(d.itemsJson || '[]')) as SystemStockItem[];
-        onUpdate({
-          fileName: String(d.systemFileName || ''),
-          items: Array.isArray(parsed) ? parsed : [],
-        });
-      } catch {
-        onUpdate({ fileName: String(d.systemFileName || ''), items: [] });
-      }
+    query(collection(db, 'sessions', sessionId, 'system'), limit(105)),
+    (snap) => {
+      let baselineFileName = '';
+      let baselineItems: SystemStockItem[] = [];
+      let baselineUploadedAtMs: number | undefined;
+      const userSystemStocks: Record<string, UserSystemStockDataset> = {};
+
+      snap.forEach((docSnap) => {
+        const d = docSnap.data();
+        const fileName = String(d.systemFileName || '');
+        const uploadedAtMs =
+          typeof d.uploadedAtMs === 'number' ? d.uploadedAtMs : undefined;
+        let parsedItems: SystemStockItem[] = [];
+        try {
+          const parsed = JSON.parse(String(d.itemsJson || '[]')) as SystemStockItem[];
+          if (Array.isArray(parsed)) parsedItems = parsed;
+        } catch {
+          parsedItems = [];
+        }
+
+        if (docSnap.id === 'baseline') {
+          baselineFileName = fileName;
+          baselineItems = parsedItems;
+          baselineUploadedAtMs = uploadedAtMs;
+        } else if (docSnap.id.startsWith('user_') || d.targetUserId) {
+          const targetUid =
+            typeof d.targetUserId === 'string' && d.targetUserId.trim()
+              ? d.targetUserId.trim()
+              : docSnap.id.replace(/^user_/, '');
+          if (targetUid && (parsedItems.length > 0 || fileName)) {
+            userSystemStocks[targetUid] = {
+              fileName,
+              items: parsedItems,
+              ...(uploadedAtMs !== undefined ? { uploadedAtMs } : {}),
+            };
+          }
+        }
+      });
+
+      onUpdate({
+        fileName: baselineFileName,
+        items: baselineItems,
+        ...(baselineUploadedAtMs !== undefined ? { baselineUploadedAtMs } : {}),
+        userSystemStocks,
+        fromCache: snap.metadata.fromCache,
+      });
     },
     (error) => {
       try {
-        handleFirestoreError(error, OperationType.GET, path);
+        handleFirestoreError(error, OperationType.LIST, path);
       } catch {
         // Logged
       }
     }
   );
+}
+
+export function subscribeToSessionSystemStock(
+  sessionId: string,
+  onUpdate: (data: { fileName: string; items: SystemStockItem[] }) => void
+): () => void {
+  return subscribeToSessionSystemAll(sessionId, (data) => {
+    onUpdate({ fileName: data.fileName, items: data.items });
+  });
 }
 
 export function subscribeToTeamAccounts(
@@ -298,6 +388,12 @@ export function subscribeToTeamAccounts(
             typeof d.sessionId === 'string' && d.sessionId.trim()
               ? d.sessionId.trim()
               : undefined,
+          locationMode:
+            d.locationMode === 'restricted' ? 'restricted' : 'unrestricted',
+          assignedShelves: Array.isArray(d.assignedShelves)
+            ? d.assignedShelves.map((v: unknown) => String(v).trim()).filter(Boolean)
+            : [],
+          canUploadExcel: typeof d.canUploadExcel === 'boolean' ? d.canUploadExcel : false,
           createdAt: Number(d.clientCreatedAt || Date.now()),
         });
       });
@@ -350,7 +446,7 @@ export function subscribeToCatalogItems(
   if (!auth.currentUser) return () => {};
   const path = 'catalogItems';
   return onSnapshot(
-    query(collection(db, path), limit(2500)),
+    query(collection(db, path), limit(5000)),
     (snap) => {
       const rows: CatalogItem[] = [];
       catalogDocIdsByBarcode.clear();
@@ -421,6 +517,89 @@ export function subscribeToOwnerInvites(
   );
 }
 
+export function subscribeToSessionReviews(
+  sessionId: string,
+  onUpdate: (reviews: Record<string, ComparisonReview>) => void
+): () => void {
+  if (!auth.currentUser || !sessionId) return () => {};
+  const path = `sessions/${sessionId}/review`;
+  return onSnapshot(
+    query(collection(db, 'sessions', sanitizeFirestoreId(sessionId), 'review'), limit(1500)),
+    (snap) => {
+      const map: Record<string, ComparisonReview> = {};
+      snap.forEach((docSnap) => {
+        const d = docSnap.data();
+        const rowKey = String(d.rowKey || '');
+        if (!rowKey) return;
+        map[rowKey] = {
+          rowKey,
+          sessionId: String(d.sessionId || sessionId),
+          matched: Boolean(d.matched),
+          matchedByName: typeof d.matchedByName === 'string' ? d.matchedByName : '',
+          matchedAt: typeof d.matchedAtMs === 'number' ? d.matchedAtMs : undefined,
+          notes: typeof d.notes === 'string' ? d.notes : '',
+          updatedAt: Number(d.clientUpdatedAt || Date.now()),
+        };
+      });
+      onUpdate(map);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch {
+        // Logged
+      }
+    }
+  );
+}
+
+export function subscribeToStocktakeNotifications(
+  isOwnerRole: boolean,
+  onUpdate: (notifications: StocktakeNotification[]) => void
+): () => void {
+  if (!auth.currentUser || !isOwnerRole) return () => {};
+  const path = 'stocktakeNotifications';
+  const isVerifiedEmailOwner = Boolean(auth.currentUser.emailVerified);
+  const q = isVerifiedEmailOwner
+    ? query(collection(db, path), limit(120))
+    : query(
+        collection(db, path),
+        where('submittedByUid', '==', auth.currentUser.uid),
+        limit(120)
+      );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const rows: StocktakeNotification[] = [];
+      snap.forEach((docSnap) => {
+        const d = docSnap.data();
+        rows.push({
+          id: String(d.id || docSnap.id),
+          sessionId: String(d.sessionId || ''),
+          storeName: String(d.storeName || ''),
+          userId: String(d.userId || ''),
+          userName: String(d.userName || ''),
+          countedRowsCount: Number(d.countedRowsCount ?? 0),
+          totalUnits: Number(d.totalUnits ?? 0),
+          fileName: String(d.fileName || ''),
+          completedAtMs: Number(d.completedAtMs || Date.now()),
+          readByOwner: Boolean(d.readByOwner),
+          submittedByUid: typeof d.submittedByUid === 'string' ? d.submittedByUid : '',
+        });
+      });
+      rows.sort((a, b) => b.completedAtMs - a.completedAtMs);
+      onUpdate(rows);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch {
+        // Logged
+      }
+    }
+  );
+}
+
 // --- Direct Mutations + Outbox Flush ---
 
 async function writeSessionToCloud(session: StocktakeSession): Promise<void> {
@@ -437,6 +616,41 @@ async function writeSessionToCloud(session: StocktakeSession): Promise<void> {
     .map((n) => String(n).trim().slice(0, 100))
     .filter(Boolean)
     .slice(0, 100);
+  const safeUserShelfMap: Record<string, string[]> = {};
+  if (session.userShelfMap && typeof session.userShelfMap === 'object') {
+    for (const [key, list] of Object.entries(session.userShelfMap).slice(0, 100)) {
+      const cleanKey = sanitizeFirestoreId(key);
+      if (!cleanKey || !Array.isArray(list)) continue;
+      const cleanList = list
+        .map((s) => String(s).trim().slice(0, 80))
+        .filter(Boolean)
+        .slice(0, 100);
+      if (cleanList.length > 0) {
+        safeUserShelfMap[cleanKey] = cleanList;
+      }
+    }
+  }
+
+  const safeUserFileMap: Record<string, string> = {};
+  if (session.userFileMap && typeof session.userFileMap === 'object') {
+    for (const [key, fname] of Object.entries(session.userFileMap).slice(0, 100)) {
+      const cleanKey = sanitizeFirestoreId(key);
+      const cleanName = String(fname || '').trim().slice(0, 200);
+      if (cleanKey && cleanName) {
+        safeUserFileMap[cleanKey] = cleanName;
+      }
+    }
+  }
+
+  const safeUserUploadExcelMap: Record<string, boolean> = {};
+  if (session.userUploadExcelMap && typeof session.userUploadExcelMap === 'object') {
+    for (const [key, allowed] of Object.entries(session.userUploadExcelMap).slice(0, 100)) {
+      const cleanKey = sanitizeFirestoreId(key);
+      if (cleanKey && typeof allowed === 'boolean') {
+        safeUserUploadExcelMap[cleanKey] = allowed;
+      }
+    }
+  }
 
   if (!existing.exists()) {
     await setDoc(ref, {
@@ -453,6 +667,9 @@ async function writeSessionToCloud(session: StocktakeSession): Promise<void> {
       systemFileName: (session.systemFileName || '').slice(0, 200),
       assignedUserIds,
       assignedUserNames,
+      userShelfMap: safeUserShelfMap,
+      userFileMap: safeUserFileMap,
+      userUploadExcelMap: safeUserUploadExcelMap,
       clientCreatedAt: session.createdAt,
       clientUpdatedAt: session.updatedAt ?? Date.now(),
       createdAt: serverTimestamp(),
@@ -470,6 +687,9 @@ async function writeSessionToCloud(session: StocktakeSession): Promise<void> {
       systemFileName: (session.systemFileName || '').slice(0, 200),
       assignedUserIds,
       assignedUserNames,
+      userShelfMap: safeUserShelfMap,
+      userFileMap: safeUserFileMap,
+      userUploadExcelMap: safeUserUploadExcelMap,
       clientUpdatedAt: Date.now(),
       updatedAt: serverTimestamp(),
     });
@@ -491,7 +711,7 @@ async function writeItemToCloud(item: CountedItem): Promise<void> {
     shelf: (item.shelf || '').slice(0, 80),
     expiryDate: (item.expiryDate || '').slice(0, 20),
     batchNumber: (item.batchNumber || '').slice(0, 80),
-    quantity: Math.min(1000000, Math.max(1, Math.round(item.quantity || 1))),
+    quantity: Math.min(1000000, Math.max(0, Math.round(Number(item.quantity) || 0))),
     countedById: (item.countedById || uid).slice(0, 128),
     countedByName: (item.countedByName || 'Counter').slice(0, 100),
     deviceUid: sanitizeFirestoreId(uid),
@@ -516,7 +736,8 @@ async function writeItemToCloud(item: CountedItem): Promise<void> {
 async function writeSystemStockToCloud(
   sessionIdRaw: string,
   fileName: string,
-  items: SystemStockItem[]
+  items: SystemStockItem[],
+  uploadedAtMs?: number
 ): Promise<void> {
   const uid = auth.currentUser?.uid;
   if (!uid) throw new Error('Not signed in');
@@ -536,9 +757,77 @@ async function writeSystemStockToCloud(
     sessionId,
     systemFileName: fileName.slice(0, 200),
     itemsJson: serialized,
+    uploadedAtMs: typeof uploadedAtMs === 'number' ? uploadedAtMs : Date.now(),
     updatedByUid: sanitizeFirestoreId(uid),
     updatedAt: serverTimestamp(),
   });
+}
+
+async function writeUserSystemStockToCloud(
+  sessionIdRaw: string,
+  targetUserIdRaw: string,
+  fileName: string,
+  items: SystemStockItem[],
+  uploadedAtMs?: number
+): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (!uid) throw new Error('Not signed in');
+  const sessionId = sanitizeFirestoreId(sessionIdRaw);
+  const targetUserId = sanitizeFirestoreId(targetUserIdRaw).slice(0, 120);
+  const docId = `user_${targetUserId}`;
+  const docRef = doc(db, 'sessions', sessionId, 'system', docId);
+
+  if (items.length === 0 && !fileName.trim()) {
+    try {
+      await deleteDoc(docRef);
+    } catch {
+      // Ignore if doc didn't exist
+    }
+    return;
+  }
+
+  let serialized = JSON.stringify(items);
+  if (serialized.length > 780000) {
+    const trimmed = [...items];
+    while (trimmed.length > 0 && JSON.stringify(trimmed).length > 780000) {
+      trimmed.pop();
+    }
+    serialized = JSON.stringify(trimmed);
+  }
+
+  await setDoc(docRef, {
+    sessionId,
+    targetUserId,
+    systemFileName: fileName.slice(0, 200),
+    itemsJson: serialized,
+    uploadedAtMs: typeof uploadedAtMs === 'number' ? uploadedAtMs : Date.now(),
+    updatedByUid: sanitizeFirestoreId(uid),
+    updatedAt: serverTimestamp(),
+  });
+}
+
+export async function batchDeleteCountedItemsCloud(
+  targets: Array<{ sessionId: string; itemId: string }>
+): Promise<void> {
+  if (!auth.currentUser?.uid) throw new Error('Not signed in');
+  const deduped = new Map<string, { sessionId: string; itemId: string }>();
+  for (const t of targets) {
+    const sId = sanitizeFirestoreId(t.sessionId);
+    const iId = sanitizeFirestoreId(t.itemId);
+    if (sId && iId) deduped.set(`${sId}::${iId}`, { sessionId: sId, itemId: iId });
+  }
+  const list = Array.from(deduped.values());
+  if (list.length === 0) return;
+
+  const CHUNK_SIZE = 350;
+  for (let i = 0; i < list.length; i += CHUNK_SIZE) {
+    const chunk = list.slice(i, i + CHUNK_SIZE);
+    const batch = writeBatch(db);
+    for (const entry of chunk) {
+      batch.delete(doc(db, 'sessions', entry.sessionId, 'items', entry.itemId));
+    }
+    await batch.commit();
+  }
 }
 
 function buildCatalogCloudPayload(item: CatalogItem, uid: string) {
@@ -715,6 +1004,13 @@ async function writeTeamAccountToCloud(account: AppUser): Promise<void> {
   const cleanSessionId = account.sessionId?.trim()
     ? sanitizeFirestoreId(account.sessionId)
     : '';
+  const locationMode =
+    account.locationMode === 'restricted' ? 'restricted' : 'unrestricted';
+  const assignedShelves = (account.assignedShelves || [])
+    .map((s) => String(s).trim().slice(0, 80))
+    .filter(Boolean)
+    .slice(0, 100);
+
   await setDoc(ref, {
     id: accountId,
     name: account.name.slice(0, 100),
@@ -722,6 +1018,9 @@ async function writeTeamAccountToCloud(account: AppUser): Promise<void> {
     pin: account.pin.slice(0, 64),
     isActive: Boolean(account.isActive),
     ...(cleanSessionId ? { sessionId: cleanSessionId } : {}),
+    locationMode,
+    assignedShelves,
+    canUploadExcel: Boolean(account.canUploadExcel),
     clientCreatedAt: existing.exists()
       ? Number(existing.data().clientCreatedAt || account.createdAt)
       : account.createdAt,
@@ -786,6 +1085,70 @@ export async function deleteOwnerInviteCloud(inviteId: string): Promise<void> {
   await deleteDoc(doc(db, 'ownerInvites', sanitizeFirestoreId(inviteId)));
 }
 
+async function writeComparisonReviewToCloud(review: ComparisonReview): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (!uid) throw new Error('Not signed in');
+  const sessionId = sanitizeFirestoreId(review.sessionId);
+  const reviewId = reviewDocIdForRowKey(review.rowKey);
+  const ref = doc(db, 'sessions', sessionId, 'review', reviewId);
+  const existing = await getDoc(ref);
+
+  const safeFields = {
+    matched: Boolean(review.matched),
+    matchedByName: (review.matchedByName || '').slice(0, 100),
+    matchedAtMs: typeof review.matchedAt === 'number' ? review.matchedAt : null,
+    notes: (review.notes || '').slice(0, 500),
+    updatedByUid: sanitizeFirestoreId(uid),
+    clientUpdatedAt: review.updatedAt || Date.now(),
+    updatedAt: serverTimestamp(),
+  };
+
+  if (!existing.exists()) {
+    await setDoc(ref, {
+      id: reviewId,
+      sessionId,
+      rowKey: review.rowKey.slice(0, 240),
+      ...safeFields,
+    });
+  } else {
+    await updateDoc(ref, safeFields);
+  }
+}
+
+async function writeStocktakeNotificationToCloud(
+  notif: StocktakeNotification
+): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (!uid) throw new Error('Not signed in');
+  const notifId = sanitizeFirestoreId(notif.id);
+  const ref = doc(db, 'stocktakeNotifications', notifId);
+  await setDoc(ref, {
+    id: notifId,
+    sessionId: sanitizeFirestoreId(notif.sessionId),
+    storeName: (notif.storeName || 'Store').slice(0, 140),
+    userId: sanitizeFirestoreId(notif.userId || uid),
+    userName: (notif.userName || 'Counter').slice(0, 100),
+    countedRowsCount: Math.max(0, Math.round(Number(notif.countedRowsCount) || 0)),
+    totalUnits: Math.max(0, Math.round(Number(notif.totalUnits) || 0)),
+    fileName: (notif.fileName || '').slice(0, 200),
+    completedAtMs: Number(notif.completedAtMs || Date.now()),
+    readByOwner: false,
+    submittedByUid: sanitizeFirestoreId(uid),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+}
+
+async function markNotificationReadCloud(notifId: string): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (!uid) throw new Error('Not signed in');
+  const ref = doc(db, 'stocktakeNotifications', sanitizeFirestoreId(notifId));
+  await updateDoc(ref, {
+    readByOwner: true,
+    updatedAt: serverTimestamp(),
+  });
+}
+
 export async function syncOrQueueMutation(
   mutation: Parameters<typeof enqueueOutboxMutation>[0]
 ): Promise<boolean> {
@@ -834,10 +1197,38 @@ async function executeMutation(
         sessionId: string;
         fileName: string;
         items: SystemStockItem[];
+        uploadedAtMs?: number;
       };
-      await writeSystemStockToCloud(p.sessionId, p.fileName, p.items);
+      await writeSystemStockToCloud(p.sessionId, p.fileName, p.items, p.uploadedAtMs);
       return;
     }
+    case 'upsert-user-system-stock': {
+      const p = mutation.payload as {
+        sessionId: string;
+        targetUserId?: string;
+        userId?: string;
+        fileName: string;
+        items: SystemStockItem[];
+        uploadedAtMs?: number;
+      };
+      await writeUserSystemStockToCloud(
+        p.sessionId,
+        p.targetUserId || p.userId || '',
+        p.fileName,
+        p.items,
+        p.uploadedAtMs
+      );
+      return;
+    }
+    case 'upsert-comparison-review':
+      await writeComparisonReviewToCloud(mutation.payload as ComparisonReview);
+      return;
+    case 'upsert-notification':
+      await writeStocktakeNotificationToCloud(mutation.payload as StocktakeNotification);
+      return;
+    case 'mark-notification-read':
+      await markNotificationReadCloud(mutation.docId);
+      return;
     case 'upsert-catalog':
       await writeCatalogToCloud(mutation.payload as CatalogItem);
       return;
@@ -915,19 +1306,35 @@ export async function flushPendingOutbox(): Promise<number> {
   return remaining.length;
 }
 
-export async function fetchSessionDataFromCloud(sessionIdRaw: string): Promise<{
+export async function fetchSessionDataFromCloud(
+  sessionIdRaw: string,
+  includeReviews = false
+): Promise<{
   items: CountedItem[];
   systemFileName: string;
   systemStock: SystemStockItem[];
+  userSystemStocks: Record<string, UserSystemStockDataset>;
+  reviews: Record<string, ComparisonReview>;
 }> {
   if (!auth.currentUser || !sessionIdRaw) {
-    return { items: [], systemFileName: '', systemStock: [] };
+    return {
+      items: [],
+      systemFileName: '',
+      systemStock: [],
+      userSystemStocks: {},
+      reviews: {},
+    };
   }
   const sessionId = sanitizeFirestoreId(sessionIdRaw);
 
-  const [itemsSnap, sysSnap] = await Promise.all([
+  const [itemsSnap, sysCollectionSnap, reviewsSnap] = await Promise.all([
     getDocs(query(collection(db, 'sessions', sessionId, 'items'), limit(1500))),
-    getDoc(doc(db, 'sessions', sessionId, 'system', 'baseline')),
+    getDocs(query(collection(db, 'sessions', sessionId, 'system'), limit(105))),
+    includeReviews
+      ? getDocs(query(collection(db, 'sessions', sessionId, 'review'), limit(1500))).catch(
+          () => null
+        )
+      : Promise.resolve(null),
   ]);
 
   const items: CountedItem[] = [];
@@ -943,7 +1350,7 @@ export async function fetchSessionDataFromCloud(sessionIdRaw: string): Promise<{
       shelf: typeof d.shelf === 'string' ? d.shelf : '',
       expiryDate: String(d.expiryDate || ''),
       batchNumber: typeof d.batchNumber === 'string' ? d.batchNumber : '',
-      quantity: Number(d.quantity || 1),
+      quantity: Number(d.quantity ?? 0),
       countedById: String(d.countedById || ''),
       countedByName: String(d.countedByName || ''),
       deviceUid: typeof d.deviceUid === 'string' ? d.deviceUid : '',
@@ -957,16 +1364,56 @@ export async function fetchSessionDataFromCloud(sessionIdRaw: string): Promise<{
 
   let systemFileName = '';
   let systemStock: SystemStockItem[] = [];
-  if (sysSnap.exists()) {
-    const d = sysSnap.data();
-    systemFileName = String(d.systemFileName || '');
+  const userSystemStocks: Record<string, UserSystemStockDataset> = {};
+
+  sysCollectionSnap.forEach((docSnap) => {
+    const d = docSnap.data();
+    const fname = String(d.systemFileName || '');
+    const uploadedAtMs =
+      typeof d.uploadedAtMs === 'number' ? d.uploadedAtMs : undefined;
+    let parsedItems: SystemStockItem[] = [];
     try {
       const parsed = JSON.parse(String(d.itemsJson || '[]')) as SystemStockItem[];
-      if (Array.isArray(parsed)) systemStock = parsed;
+      if (Array.isArray(parsed)) parsedItems = parsed;
     } catch {
-      systemStock = [];
+      parsedItems = [];
     }
+
+    if (docSnap.id === 'baseline') {
+      systemFileName = fname;
+      systemStock = parsedItems;
+    } else if (docSnap.id.startsWith('user_') || d.targetUserId) {
+      const targetUid =
+        typeof d.targetUserId === 'string' && d.targetUserId.trim()
+          ? d.targetUserId.trim()
+          : docSnap.id.replace(/^user_/, '');
+      if (targetUid && (parsedItems.length > 0 || fname)) {
+        userSystemStocks[targetUid] = {
+          fileName: fname,
+          items: parsedItems,
+          ...(uploadedAtMs !== undefined ? { uploadedAtMs } : {}),
+        };
+      }
+    }
+  });
+
+  const reviews: Record<string, ComparisonReview> = {};
+  if (reviewsSnap) {
+    reviewsSnap.forEach((docSnap) => {
+      const d = docSnap.data();
+      const rowKey = String(d.rowKey || '');
+      if (!rowKey) return;
+      reviews[rowKey] = {
+        rowKey,
+        sessionId: String(d.sessionId || sessionId),
+        matched: Boolean(d.matched),
+        matchedByName: typeof d.matchedByName === 'string' ? d.matchedByName : '',
+        matchedAt: typeof d.matchedAtMs === 'number' ? d.matchedAtMs : undefined,
+        notes: typeof d.notes === 'string' ? d.notes : '',
+        updatedAt: Number(d.clientUpdatedAt || Date.now()),
+      };
+    });
   }
 
-  return { items, systemFileName, systemStock };
+  return { items, systemFileName, systemStock, userSystemStocks, reviews };
 }

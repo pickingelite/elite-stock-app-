@@ -2,20 +2,25 @@ import { ChangeEvent, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
+  CheckSquare,
   Download,
   FileSpreadsheet,
+  Lock,
   MapPin,
   RefreshCw,
   Search,
+  Square,
   Store,
   Trash2,
   TrendingDown,
   TrendingUp,
   Upload,
+  X,
 } from 'lucide-react';
 import { getCategoryLabel } from '../data/categories';
 import { StocktakingStrings } from '../data/stocktakingStrings';
 import {
+  ComparisonReview,
   ComparisonRow,
   ComparisonStatus,
   CountedItem,
@@ -23,23 +28,30 @@ import {
   ProductCategory,
   StocktakeSession,
   SystemStockItem,
+  UserSystemStockDataset,
 } from '../types/stocktaking';
 import {
   downloadSampleSystemStockExcel,
   exportComparisonExcel,
-  parseSystemStockExcel,
+  parseSystemStockExcelWithStores,
 } from '../utils/excelData';
+import { unwrapBarcodeText } from '../utils/excelHelper';
 import { expandBarcodeCandidates } from '../utils/gs1';
+import { mergeSessionSystemStocks } from '../utils/sessionAccess';
 
 export interface SessionComparisonDataset {
   countedItems: CountedItem[];
   systemStock: SystemStockItem[];
   systemFileName: string;
+  userSystemStocks?: Record<string, UserSystemStockDataset>;
+  reviews?: Record<string, ComparisonReview>;
 }
 
 interface ComparisonTabProps {
   locale: Locale;
   strings: StocktakingStrings;
+  isOwner?: boolean;
+  currentUserName?: string;
   activeSession: StocktakeSession | null;
   allSessions: StocktakeSession[];
   sessionDatasets: Record<string, SessionComparisonDataset>;
@@ -49,6 +61,8 @@ interface ComparisonTabProps {
   countedItems: CountedItem[];
   systemStock: SystemStockItem[];
   systemFileName: string;
+  sessionReviews?: Record<string, ComparisonReview>;
+  onUpsertComparisonReview?: (review: ComparisonReview) => void;
   onUploadSystemStock: (items: SystemStockItem[], fileName: string) => void;
   onClearSystemStock: () => void;
   onUploadSystemStockForSession?: (
@@ -60,14 +74,23 @@ interface ComparisonTabProps {
   onNotify: (message: string, variant?: 'success' | 'error' | 'info') => void;
 }
 
-type FilterStatus = 'all' | 'variances' | 'shortage' | 'surplus' | 'matched' | 'unlisted';
+type FilterStatus =
+  | 'all'
+  | 'variances'
+  | 'shortage'
+  | 'surplus'
+  | 'matched'
+  | 'unlisted'
+  | 'reconciledOnly'
+  | 'unreconciledOnly';
 
 export function computeSessionComparisonRows(
   session: StocktakeSession,
   countedItems: CountedItem[],
   systemStock: SystemStockItem[],
   locale: Locale,
-  unnamedLabel: string
+  unnamedLabel: string,
+  reviews: Record<string, ComparisonReview> = {}
 ): ComparisonRow[] {
   interface Acc {
     key: string;
@@ -84,7 +107,7 @@ export function computeSessionComparisonRows(
 
   const systemByBarcode = new Map<string, SystemStockItem[]>();
   for (const s of systemStock) {
-    const code = s.barcode.trim();
+    const code = unwrapBarcodeText(s.barcode);
     if (!code) continue;
     const arr = systemByBarcode.get(code);
     if (arr) arr.push(s);
@@ -93,15 +116,17 @@ export function computeSessionComparisonRows(
 
   const map = new Map<string, Acc>();
   const normShelf = (s: string) => s.trim().replace(/\s+/g, ' ').toLowerCase();
-  const makeKey = (b: string, s: string) => `${b.trim()}::${normShelf(s)}`;
+  const makeKey = (b: string, s: string) => `${unwrapBarcodeText(b)}::${normShelf(s)}`;
 
   for (const sys of systemStock) {
-    const key = makeKey(sys.barcode, sys.shelf);
+    const cleanBarcode = unwrapBarcodeText(sys.barcode);
+    if (!cleanBarcode) continue;
+    const key = makeKey(cleanBarcode, sys.shelf);
     const existing = map.get(key);
     if (!existing) {
       map.set(key, {
         key,
-        barcode: sys.barcode.trim(),
+        barcode: cleanBarcode,
         name: sys.name.trim(),
         category: sys.category || 'other',
         shelf: sys.shelf.trim(),
@@ -122,7 +147,8 @@ export function computeSessionComparisonRows(
   for (const item of countedItems) {
     const sNorm = normShelf(item.shelf || '');
     if (!sNorm) continue;
-    for (const candidate of expandBarcodeCandidates(item.barcode.trim())) {
+    const rawCode = unwrapBarcodeText(item.barcode);
+    for (const candidate of expandBarcodeCandidates(rawCode)) {
       const hits = systemByBarcode.get(candidate);
       if (hits && hits.some((h) => normShelf(h.shelf) === sNorm)) {
         multiLocHasShelfCount.add(candidate);
@@ -135,18 +161,21 @@ export function computeSessionComparisonRows(
   const singleSysResolvedShelf = new Map<string, string>();
 
   for (const item of countedItems) {
-    const rawCode = item.barcode.trim();
+    const rawCode = unwrapBarcodeText(item.barcode);
     let resolvedCode = rawCode;
     let resolvedShelf = (item.shelf || '').trim();
 
-    const candidates = expandBarcodeCandidates(rawCode);
-    let sysHits: SystemStockItem[] = [];
-    for (const candidate of candidates) {
-      const hit = systemByBarcode.get(candidate);
-      if (hit && hit.length > 0) {
-        sysHits = hit;
-        resolvedCode = candidate;
-        break;
+    const exactHit = systemByBarcode.get(rawCode);
+    let sysHits: SystemStockItem[] = exactHit && exactHit.length > 0 ? exactHit : [];
+    if (sysHits.length === 0) {
+      const candidates = expandBarcodeCandidates(rawCode);
+      for (const candidate of candidates) {
+        const hit = systemByBarcode.get(candidate);
+        if (hit && hit.length > 0) {
+          sysHits = hit;
+          resolvedCode = candidate;
+          break;
+        }
       }
     }
 
@@ -154,6 +183,20 @@ export function computeSessionComparisonRows(
       const onlyHit = sysHits[0];
       const prevMovedShelf = singleSysResolvedShelf.get(resolvedCode);
       if (prevMovedShelf !== undefined) {
+        if (!onlyHit.shelf.trim() && resolvedShelf) {
+          const movedKey = makeKey(resolvedCode, prevMovedShelf);
+          const sysEntry = map.get(movedKey);
+          if (sysEntry) {
+            const sep = locale === 'ar' ? '، ' : ', ';
+            const existingShelves = sysEntry.shelf
+              .split(/،|,/)
+              .map((s) => s.trim())
+              .filter(Boolean);
+            if (!existingShelves.some((s) => normShelf(s) === normShelf(resolvedShelf))) {
+              sysEntry.shelf = [...existingShelves, resolvedShelf].join(sep);
+            }
+          }
+        }
         resolvedShelf = prevMovedShelf;
       } else {
         const exactKey = makeKey(resolvedCode, resolvedShelf);
@@ -263,12 +306,14 @@ export function computeSessionComparisonRows(
     }
 
     const usersLabel = Object.entries(acc.userBreakdown)
-      .filter(([, q]) => q > 0)
+      .filter(([, q]) => q > 0 || acc.countedQty === 0)
       .map(([u, q]) => `${u} (${q})`)
       .join(locale === 'ar' ? '، ' : ', ');
 
+    const rev = reviews[acc.key];
     return {
       key: `${session.id}::${acc.key}`,
+      rowKey: acc.key,
       sessionId: session.id,
       storeName: session.clientName,
       barcode: acc.barcode,
@@ -281,6 +326,10 @@ export function computeSessionComparisonRows(
       status,
       userBreakdown: acc.userBreakdown,
       usersLabel,
+      matched: Boolean(rev?.matched),
+      matchedByName: rev?.matchedByName || '',
+      matchedAt: rev?.matchedAt,
+      notes: rev?.notes || '',
       updatedAt: acc.updatedAt,
     };
   });
@@ -289,6 +338,8 @@ export function computeSessionComparisonRows(
 export function ComparisonTab({
   locale,
   strings,
+  isOwner = false,
+  currentUserName = '',
   activeSession,
   allSessions,
   sessionDatasets,
@@ -298,6 +349,8 @@ export function ComparisonTab({
   countedItems,
   systemStock,
   systemFileName,
+  sessionReviews = {},
+  onUpsertComparisonReview,
   onUploadSystemStock,
   onClearSystemStock,
   onUploadSystemStockForSession,
@@ -312,6 +365,8 @@ export function ComparisonTab({
   const [shelfFilter, setShelfFilter] = useState<string>('ALL');
   const [userFilter, setUserFilter] = useState<string>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
+  const [notesDraftByKey, setNotesDraftByKey] = useState<Record<string, string>>({});
+  const [uploadSummaryBanner, setUploadSummaryBanner] = useState<string | null>(null);
 
   const scopedSessions = useMemo(() => {
     if (allSessions.length === 0) return activeSession ? [activeSession] : [];
@@ -333,16 +388,43 @@ export function ComparisonTab({
 
   const targetDataset = useMemo<SessionComparisonDataset>(() => {
     if (!targetSession) {
-      return { countedItems, systemStock, systemFileName };
+      return { countedItems, systemStock, systemFileName, reviews: sessionReviews };
     }
     if (sessionDatasets[targetSession.id]) {
       return sessionDatasets[targetSession.id];
     }
     if (activeSession && targetSession.id === activeSession.id) {
-      return { countedItems, systemStock, systemFileName };
+      return { countedItems, systemStock, systemFileName, reviews: sessionReviews };
     }
-    return { countedItems: [], systemStock: [], systemFileName: targetSession.systemFileName || '' };
-  }, [targetSession, sessionDatasets, activeSession, countedItems, systemStock, systemFileName]);
+    return {
+      countedItems: [],
+      systemStock: [],
+      systemFileName: targetSession.systemFileName || '',
+      userSystemStocks: {},
+      reviews: {},
+    };
+  }, [
+    targetSession,
+    sessionDatasets,
+    activeSession,
+    countedItems,
+    systemStock,
+    systemFileName,
+    sessionReviews,
+  ]);
+
+  const targetMergedSystemStock = useMemo(
+    () => mergeSessionSystemStocks(targetDataset.systemStock, targetDataset.userSystemStocks),
+    [targetDataset]
+  );
+
+  const targetUserFilesCount = useMemo(
+    () =>
+      Object.values(targetDataset.userSystemStocks || {}).filter(
+        (ds) => ds && ds.items.length > 0
+      ).length,
+    [targetDataset.userSystemStocks]
+  );
 
   const loadedStoresStats = useMemo(() => {
     let withSystem = 0;
@@ -353,9 +435,10 @@ export function ComparisonTab({
         (activeSession && s.id === activeSession.id
           ? { countedItems, systemStock, systemFileName }
           : { countedItems: [], systemStock: [], systemFileName: '' });
-      if (ds.systemStock.length > 0) {
+      const mergedSys = mergeSessionSystemStocks(ds.systemStock, ds.userSystemStocks);
+      if (mergedSys.length > 0) {
         withSystem += 1;
-        totalSysRows += ds.systemStock.length;
+        totalSysRows += mergedSys.length;
       }
     }
     return {
@@ -370,20 +453,157 @@ export function ComparisonTab({
     e.target.value = '';
     if (!file) return;
     try {
-      const items = await parseSystemStockExcel(file);
-      if (items.length === 0) {
+      const parsed = await parseSystemStockExcelWithStores(file);
+      if (parsed.items.length === 0) {
         onNotify(
           locale === 'ar' ? 'الملف فارغ أو لا يحتوي على باركود.' : 'No valid rows found.',
           'error'
         );
         return;
       }
-      if (targetSession && onUploadSystemStockForSession) {
-        onUploadSystemStockForSession(targetSession.id, items, file.name);
-      } else {
-        onUploadSystemStock(items, file.name);
+
+      const normStore = (s: string) => s.trim().replace(/\s+/g, ' ').toLowerCase();
+      const dedupeSystemItems = (rows: SystemStockItem[]): SystemStockItem[] => {
+        const deduped = new Map<string, SystemStockItem>();
+        for (const row of rows) {
+          const code = unwrapBarcodeText(row.barcode);
+          if (!code) continue;
+          const shelfNorm = (row.shelf || '').trim().replace(/\s+/g, ' ').toLowerCase();
+          const k = `${code}::${shelfNorm}`;
+          const prev = deduped.get(k);
+          if (!prev) {
+            deduped.set(k, {
+              barcode: code,
+              name: row.name,
+              shelf: row.shelf.trim(),
+              category: row.category,
+              systemQty: Number(row.systemQty) || 0,
+            });
+          } else {
+            prev.systemQty += Number(row.systemQty) || 0;
+            if (!prev.name && row.name) prev.name = row.name;
+            if (!prev.category && row.category) prev.category = row.category;
+          }
+        }
+        return Array.from(deduped.values());
+      };
+
+      const sessionByStore = new Map<string, StocktakeSession>();
+      for (const s of scopedSessions) {
+        const k = normStore(s.clientName);
+        if (k && !sessionByStore.has(k)) sessionByStore.set(k, s);
       }
-      onNotify(cp.loadedSystemInfo(items.length, file.name), 'success');
+
+      const groupedBySessionId = new Map<
+        string,
+        { session: StocktakeSession; rows: SystemStockItem[] }
+      >();
+
+      const appendToSession = (sess: StocktakeSession, row: SystemStockItem) => {
+        let bucket = groupedBySessionId.get(sess.id);
+        if (!bucket) {
+          bucket = { session: sess, rows: [] };
+          groupedBySessionId.set(sess.id, bucket);
+        }
+        bucket.rows.push(row);
+      };
+
+      const anyRowMatchesAnyStore =
+        parsed.hasStoreColumn &&
+        parsed.items.some((r) => r.storeName && sessionByStore.has(normStore(r.storeName)));
+
+      if (effectiveScope === 'ALL' && anyRowMatchesAnyStore && onUploadSystemStockForSession) {
+        for (const r of parsed.items) {
+          const matchedSess = r.storeName ? sessionByStore.get(normStore(r.storeName)) : undefined;
+          if (matchedSess) {
+            appendToSession(matchedSess, r);
+          } else if (targetSession) {
+            appendToSession(targetSession, r);
+          }
+        }
+      } else if (targetSession) {
+        const targetStoreNorm = normStore(targetSession.clientName);
+        const hasTargetStoreMatch =
+          parsed.hasStoreColumn &&
+          parsed.items.some((r) => r.storeName && normStore(r.storeName) === targetStoreNorm);
+        const filtered = hasTargetStoreMatch
+          ? parsed.items.filter(
+              (r) => !r.storeName || normStore(r.storeName) === targetStoreNorm
+            )
+          : parsed.items;
+        for (const r of filtered) {
+          appendToSession(targetSession, r);
+        }
+      }
+
+      if (groupedBySessionId.size === 0) {
+        onNotify(
+          locale === 'ar'
+            ? 'لم تتطابق صفوف الملف مع الجلسة المحددة.'
+            : 'No rows matched the selected session.',
+          'error'
+        );
+        return;
+      }
+
+      let totalUploadedRows = 0;
+      let totalUpdatedCounted = 0;
+      let totalMatchedEqual = 0;
+      let totalVariances = 0;
+
+      for (const { session: sess, rows: rawRows } of groupedBySessionId.values()) {
+        const cleanItems = dedupeSystemItems(rawRows);
+        if (cleanItems.length === 0) continue;
+        totalUploadedRows += cleanItems.length;
+
+        const existingDs =
+          sessionDatasets[sess.id] ??
+          (activeSession && sess.id === activeSession.id
+            ? { countedItems, systemStock, systemFileName, reviews: sessionReviews }
+            : { countedItems: [], systemStock: [], systemFileName: '', reviews: {} });
+
+        const nextMerged = mergeSessionSystemStocks(cleanItems, existingDs.userSystemStocks);
+        const nextRows = computeSessionComparisonRows(
+          sess,
+          existingDs.countedItems,
+          nextMerged,
+          locale,
+          strings.quickCount.unnamedItem,
+          existingDs.reviews || {}
+        );
+        for (const r of nextRows) {
+          if (r.countedQty > 0 && r.status !== 'unlisted') {
+            totalUpdatedCounted += 1;
+            if (r.status === 'matched') totalMatchedEqual += 1;
+            else totalVariances += 1;
+          }
+        }
+
+        if (onUploadSystemStockForSession) {
+          onUploadSystemStockForSession(sess.id, cleanItems, file.name);
+        } else {
+          onUploadSystemStock(cleanItems, file.name);
+        }
+      }
+
+      const summaryMsg =
+        totalUpdatedCounted > 0
+          ? cp.uploadSummaryWithCounted({
+              fileName: file.name,
+              totalRows: totalUploadedRows,
+              updatedCounted: totalUpdatedCounted,
+              matchedCount: totalMatchedEqual,
+              varianceCount: totalVariances,
+              storesCount: groupedBySessionId.size,
+            })
+          : cp.uploadSummaryNoCounted(
+              file.name,
+              totalUploadedRows,
+              groupedBySessionId.size
+            );
+
+      setUploadSummaryBanner(summaryMsg);
+      onNotify(summaryMsg, 'success');
     } catch {
       onNotify(
         locale === 'ar' ? 'تعذر قراءة الملف.' : 'Could not read Excel/CSV file.',
@@ -413,14 +633,18 @@ export function ComparisonTab({
       const ds =
         sessionDatasets[sess.id] ??
         (activeSession && sess.id === activeSession.id
-          ? { countedItems, systemStock, systemFileName }
-          : { countedItems: [], systemStock: [], systemFileName: '' });
+          ? { countedItems, systemStock, systemFileName, reviews: sessionReviews }
+          : { countedItems: [], systemStock: [], systemFileName: '', reviews: {} });
+      const mergedSys = mergeSessionSystemStocks(ds.systemStock, ds.userSystemStocks);
+      const sessReviews =
+        ds.reviews ?? (activeSession && sess.id === activeSession.id ? sessionReviews : {});
       const rows = computeSessionComparisonRows(
         sess,
         ds.countedItems,
-        ds.systemStock,
+        mergedSys,
         locale,
-        strings.quickCount.unnamedItem
+        strings.quickCount.unnamedItem,
+        sessReviews
       );
       allRows.push(...rows);
     }
@@ -434,6 +658,7 @@ export function ComparisonTab({
     countedItems,
     systemStock,
     systemFileName,
+    sessionReviews,
     locale,
     strings.quickCount.unnamedItem,
   ]);
@@ -461,22 +686,28 @@ export function ComparisonTab({
     let shortage = 0;
     let surplus = 0;
     let unlisted = 0;
+    let reconciled = 0;
     for (const r of comparisonRows) {
       if (r.status === 'matched') matched += 1;
       else if (r.status === 'shortage') shortage += 1;
       else if (r.status === 'surplus') surplus += 1;
       else unlisted += 1;
+      if (r.matched) reconciled += 1;
     }
-    return { total: comparisonRows.length, matched, shortage, surplus, unlisted };
+    return { total: comparisonRows.length, matched, shortage, surplus, unlisted, reconciled };
   }, [comparisonRows]);
 
   const filteredRows = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return comparisonRows.filter((row) => {
       if (statusFilter === 'variances' && row.status === 'matched') return false;
+      if (statusFilter === 'reconciledOnly' && !row.matched) return false;
+      if (statusFilter === 'unreconciledOnly' && row.matched) return false;
       if (
         statusFilter !== 'all' &&
         statusFilter !== 'variances' &&
+        statusFilter !== 'reconciledOnly' &&
+        statusFilter !== 'unreconciledOnly' &&
         row.status !== statusFilter
       ) {
         return false;
@@ -489,10 +720,52 @@ export function ComparisonTab({
         row.name.toLowerCase().includes(q) ||
         row.shelf.toLowerCase().includes(q) ||
         (row.storeName || '').toLowerCase().includes(q) ||
-        row.usersLabel.toLowerCase().includes(q)
+        row.usersLabel.toLowerCase().includes(q) ||
+        (row.notes || '').toLowerCase().includes(q)
       );
     });
   }, [comparisonRows, statusFilter, shelfFilter, userFilter, searchQuery]);
+
+  const handleToggleMatched = (r: ComparisonRow) => {
+    if (!isOwner || !onUpsertComparisonReview || !r.sessionId) return;
+    const rowKey = r.rowKey || r.key.slice(r.sessionId.length + 2);
+    const nextMatched = !r.matched;
+    const draftNotes = Object.prototype.hasOwnProperty.call(notesDraftByKey, r.key)
+      ? notesDraftByKey[r.key]
+      : r.notes || '';
+    onUpsertComparisonReview({
+      rowKey,
+      sessionId: r.sessionId,
+      matched: nextMatched,
+      matchedByName: nextMatched ? currentUserName : '',
+      matchedAt: nextMatched ? Date.now() : undefined,
+      notes: draftNotes.trim(),
+      updatedAt: Date.now(),
+    });
+  };
+
+  const commitNotes = (r: ComparisonRow) => {
+    if (!isOwner || !onUpsertComparisonReview || !r.sessionId) return;
+    if (!Object.prototype.hasOwnProperty.call(notesDraftByKey, r.key)) return;
+    const nextNotes = (notesDraftByKey[r.key] ?? '').trim();
+    const existingNotes = (r.notes ?? '').trim();
+    setNotesDraftByKey((prev) => {
+      const copy = { ...prev };
+      delete copy[r.key];
+      return copy;
+    });
+    if (nextNotes === existingNotes) return;
+    const rowKey = r.rowKey || r.key.slice(r.sessionId.length + 2);
+    onUpsertComparisonReview({
+      rowKey,
+      sessionId: r.sessionId,
+      matched: Boolean(r.matched),
+      matchedByName: r.matchedByName || '',
+      matchedAt: r.matchedAt,
+      notes: nextNotes,
+      updatedAt: Date.now(),
+    });
+  };
 
   const renderStatusBadge = (row: ComparisonRow) => {
     if (row.status === 'matched') {
@@ -527,7 +800,8 @@ export function ComparisonTab({
     );
   };
 
-  const targetHasSystem = targetDataset.systemStock.length > 0;
+  const targetHasSystem = targetMergedSystemStock.length > 0;
+  const targetHasBaseline = targetDataset.systemStock.length > 0;
   const isAllStoresScope = effectiveScope === 'ALL' && scopedSessions.length > 1;
 
   return (
@@ -563,12 +837,44 @@ export function ComparisonTab({
                 }`}
               >
                 {targetHasSystem
-                  ? cp.loadedSystemInfo(
-                      targetDataset.systemStock.length,
-                      targetDataset.systemFileName
-                    )
+                  ? targetUserFilesCount > 0 && !targetHasBaseline
+                    ? locale === 'ar'
+                      ? `تم دمج ${targetMergedSystemStock.length.toLocaleString('en-US')} سجل من ملفات ${targetUserFilesCount} مستخدم`
+                      : `Merged ${targetMergedSystemStock.length.toLocaleString('en-US')} rows from ${targetUserFilesCount} user Excel file(s)`
+                    : `${cp.loadedSystemInfo(
+                        targetMergedSystemStock.length,
+                        targetDataset.systemFileName
+                      )}${
+                        targetUserFilesCount > 0
+                          ? locale === 'ar'
+                            ? ` + (${targetUserFilesCount} ملفات مستخدمين)`
+                            : ` + (${targetUserFilesCount} user files)`
+                          : ''
+                      }`
                   : cp.noSystemInfo}
               </p>
+            )}
+            <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
+              {cp.reUploadHint}
+            </p>
+            {uploadSummaryBanner && (
+              <div
+                role="status"
+                className="mt-2 rounded-xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 px-3 py-2 flex items-start justify-between gap-2 text-xs font-bold text-emerald-900 dark:text-emerald-200"
+              >
+                <span className="flex items-start gap-1.5">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" aria-hidden="true" />
+                  <span>{uploadSummaryBanner}</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setUploadSummaryBanner(null)}
+                  className="text-emerald-700 dark:text-emerald-300 hover:opacity-75 cursor-pointer shrink-0"
+                  aria-label="Close"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
             )}
           </div>
 
@@ -607,7 +913,7 @@ export function ComparisonTab({
               <span>{cp.downloadSampleBtn}</span>
             </button>
 
-            {targetHasSystem && (
+            {targetHasBaseline && (
               <button
                 type="button"
                 onClick={handleClearTargetSystemStock}
@@ -696,7 +1002,7 @@ export function ComparisonTab({
       </section>
 
       {/* Summary Strip */}
-      <section className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+      <section className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
         <div className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-3.5">
           <p className="text-xs text-neutral-500">{cp.summary.total}</p>
           <p className="text-xl font-extrabold font-mono tabular-nums mt-0.5">{stats.total}</p>
@@ -719,10 +1025,19 @@ export function ComparisonTab({
             {stats.surplus}
           </p>
         </div>
-        <div className="rounded-2xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/50 dark:bg-amber-950/20 p-3.5 col-span-2 sm:col-span-1">
+        <div className="rounded-2xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/50 dark:bg-amber-950/20 p-3.5">
           <p className="text-xs text-amber-700 dark:text-amber-400">{cp.summary.unlisted}</p>
           <p className="text-xl font-extrabold font-mono tabular-nums text-amber-800 dark:text-amber-300 mt-0.5">
             {stats.unlisted}
+          </p>
+        </div>
+        <div className="rounded-2xl border border-teal-200 dark:border-teal-900/60 bg-teal-50/50 dark:bg-teal-950/20 p-3.5">
+          <p className="text-xs text-teal-700 dark:text-teal-400 flex items-center gap-1">
+            <CheckSquare className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span>{cp.summary.reconciled}</span>
+          </p>
+          <p className="text-xl font-extrabold font-mono tabular-nums text-teal-800 dark:text-teal-300 mt-0.5">
+            {stats.reconciled}
           </p>
         </div>
       </section>
@@ -738,6 +1053,8 @@ export function ComparisonTab({
               { id: 'surplus', label: cp.filters.surplus },
               { id: 'matched', label: cp.filters.matched },
               { id: 'unlisted', label: cp.filters.unlisted },
+              { id: 'reconciledOnly', label: cp.filters.reconciledOnly },
+              { id: 'unreconciledOnly', label: cp.filters.unreconciledOnly },
             ] as Array<{ id: FilterStatus; label: string }>
           ).map((f) => (
             <button
@@ -820,48 +1137,116 @@ export function ComparisonTab({
                     {locale === 'ar' ? 'اسم المحل / العميل' : 'Store / Client'}
                   </th>
                   <th className="py-3 px-3 text-start whitespace-nowrap">{cp.columns.status}</th>
+                  <th className="py-3 px-3 text-center whitespace-nowrap">
+                    <span className="inline-flex items-center gap-1">
+                      <Lock className="w-3 h-3 text-[#F75D08]" aria-hidden="true" />
+                      <span>{cp.columns.reconciled}</span>
+                    </span>
+                  </th>
+                  <th className="py-3 px-3 text-start whitespace-nowrap min-w-[180px]">
+                    {cp.columns.notes}
+                  </th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
-                {filteredRows.map((r) => (
-                  <tr key={r.key} className="hover:bg-neutral-50/70 dark:hover:bg-neutral-800/30">
-                    <td className="py-3 px-3 font-mono text-xs tabular-nums whitespace-nowrap">
-                      {r.barcode}
-                    </td>
-                    <td className="py-3 px-3">
-                      <p className="font-bold text-neutral-900 dark:text-white">{r.name}</p>
-                      <p className="text-[11px] text-neutral-500">
-                        {getCategoryLabel(r.category, categories, locale)}
-                      </p>
-                    </td>
-                    <td className="py-3 px-3 whitespace-nowrap">
-                      {r.shelf ? (
-                        <span className="inline-flex items-center gap-1 font-bold text-amber-800 dark:text-amber-300">
-                          <MapPin className="w-3.5 h-3.5 text-[#F75D08]" />
-                          {r.shelf}
-                        </span>
-                      ) : (
-                        '—'
-                      )}
-                    </td>
-                    <td className="py-3 px-3 text-center font-mono font-bold tabular-nums">
-                      {r.systemQty}
-                    </td>
-                    <td className="py-3 px-3 text-center font-mono font-extrabold tabular-nums">
-                      {r.countedQty}
-                    </td>
-                    <td className="py-3 px-3 text-center font-mono font-extrabold tabular-nums">
-                      {r.difference > 0 ? `+${r.difference}` : r.difference}
-                    </td>
-                    <td className="py-3 px-3 text-xs text-neutral-600 dark:text-neutral-300">
-                      {r.usersLabel || '—'}
-                    </td>
-                    <td className="py-3 px-3 text-xs font-bold text-neutral-700 dark:text-neutral-200 whitespace-nowrap">
-                      {r.storeName || targetSession?.clientName || '—'}
-                    </td>
-                    <td className="py-3 px-3 whitespace-nowrap">{renderStatusBadge(r)}</td>
-                  </tr>
-                ))}
+                {filteredRows.map((r) => {
+                  const draftNote = Object.prototype.hasOwnProperty.call(notesDraftByKey, r.key)
+                    ? notesDraftByKey[r.key]
+                    : r.notes || '';
+                  return (
+                    <tr
+                      key={r.key}
+                      className={`hover:bg-neutral-50/70 dark:hover:bg-neutral-800/30 ${
+                        r.matched ? 'bg-emerald-50/30 dark:bg-emerald-950/10' : ''
+                      }`}
+                    >
+                      <td className="py-3 px-3 font-mono text-xs tabular-nums whitespace-nowrap">
+                        {r.barcode}
+                      </td>
+                      <td className="py-3 px-3">
+                        <p className="font-bold text-neutral-900 dark:text-white">{r.name}</p>
+                        <p className="text-[11px] text-neutral-500">
+                          {getCategoryLabel(r.category, categories, locale)}
+                        </p>
+                      </td>
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        {r.shelf ? (
+                          <span className="inline-flex items-center gap-1 font-bold text-amber-800 dark:text-amber-300">
+                            <MapPin className="w-3.5 h-3.5 text-[#F75D08]" />
+                            {r.shelf}
+                          </span>
+                        ) : (
+                          '—'
+                        )}
+                      </td>
+                      <td className="py-3 px-3 text-center font-mono font-bold tabular-nums">
+                        {r.systemQty}
+                      </td>
+                      <td className="py-3 px-3 text-center font-mono font-extrabold tabular-nums">
+                        {r.countedQty}
+                      </td>
+                      <td className="py-3 px-3 text-center font-mono font-extrabold tabular-nums">
+                        {r.difference > 0 ? `+${r.difference}` : r.difference}
+                      </td>
+                      <td className="py-3 px-3 text-xs text-neutral-600 dark:text-neutral-300">
+                        {r.usersLabel || '—'}
+                      </td>
+                      <td className="py-3 px-3 text-xs font-bold text-neutral-700 dark:text-neutral-200 whitespace-nowrap">
+                        {r.storeName || targetSession?.clientName || '—'}
+                      </td>
+                      <td className="py-3 px-3 whitespace-nowrap">{renderStatusBadge(r)}</td>
+                      <td className="py-3 px-3 text-center whitespace-nowrap">
+                        <button
+                          type="button"
+                          disabled={!isOwner || !onUpsertComparisonReview}
+                          onClick={() => handleToggleMatched(r)}
+                          title={cp.ownerOnlyMatchHint}
+                          aria-pressed={Boolean(r.matched)}
+                          className={`min-h-[34px] px-2.5 inline-flex items-center gap-1.5 rounded-lg border text-xs font-extrabold transition ${
+                            r.matched
+                              ? 'bg-emerald-600 text-white border-emerald-600 hover:bg-emerald-700'
+                              : 'bg-neutral-50 dark:bg-neutral-950 text-neutral-700 dark:text-neutral-300 border-neutral-300 dark:border-neutral-700 hover:border-emerald-500'
+                          } disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer`}
+                        >
+                          {r.matched ? (
+                            <CheckSquare className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                          ) : (
+                            <Square className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                          )}
+                          <span>{r.matched ? cp.reconciledYes : cp.reconciledNo}</span>
+                        </button>
+                      </td>
+                      <td className="py-2.5 px-3 min-w-[180px]">
+                        <input
+                          type="text"
+                          maxLength={500}
+                          disabled={!isOwner || !onUpsertComparisonReview}
+                          value={draftNote}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setNotesDraftByKey((prev) => ({ ...prev, [r.key]: val }));
+                          }}
+                          onBlur={() => commitNotes(r)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.currentTarget.blur();
+                            } else if (e.key === 'Escape') {
+                              setNotesDraftByKey((prev) => {
+                                const copy = { ...prev };
+                                delete copy[r.key];
+                                return copy;
+                              });
+                              e.currentTarget.blur();
+                            }
+                          }}
+                          placeholder={cp.notesPlaceholder}
+                          aria-label={cp.columns.notes}
+                          className="w-full min-h-[34px] px-2.5 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-xs focus:outline-none focus:border-[#F75D08] disabled:opacity-60"
+                        />
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

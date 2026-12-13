@@ -2,13 +2,16 @@ import { BUILTIN_CATEGORIES } from '../data/categories';
 import {
   AppTab,
   AppUser,
+  ComparisonReview,
   CountedItem,
   Locale,
   OutboxMutation,
   ProductCategory,
+  StocktakeNotification,
   StocktakeSession,
   SystemStockItem,
   ThemeMode,
+  UserSystemStockDataset,
 } from '../types/stocktaking';
 
 const STORAGE_KEYS = {
@@ -23,6 +26,10 @@ const STORAGE_KEYS = {
   activeSessionId: 'elite_stock_active_session_id',
   countedItemsPrefix: 'elite_stock_items_',
   systemStockPrefix: 'elite_stock_system_',
+  userSystemStockPrefix: 'elite_stock_user_system_',
+  sessionReviewsPrefix: 'elite_stock_reviews_',
+  batchCompletedPrefix: 'elite_stock_batch_done_',
+  stocktakeNotifications: 'elite_stock_notifications',
   outbox: 'elite_stock_sync_outbox',
 } as const;
 
@@ -240,6 +247,45 @@ export function removeSessionStorage(sessionId: string): void {
   try {
     localStorage.removeItem(`${STORAGE_KEYS.countedItemsPrefix}${sessionId}`);
     localStorage.removeItem(`${STORAGE_KEYS.systemStockPrefix}${sessionId}`);
+    localStorage.removeItem(`${STORAGE_KEYS.userSystemStockPrefix}${sessionId}`);
+    localStorage.removeItem(`${STORAGE_KEYS.sessionReviewsPrefix}${sessionId}`);
+    const batchPrefix = `${STORAGE_KEYS.batchCompletedPrefix}${sessionId}_`;
+    for (let i = localStorage.length - 1; i >= 0; i -= 1) {
+      const key = localStorage.key(i);
+      if (key && key.startsWith(batchPrefix)) {
+        localStorage.removeItem(key);
+      }
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+export function loadBatchCompletedAt(sessionId: string, userId: string): number | null {
+  if (!sessionId || !userId) return null;
+  try {
+    const raw = localStorage.getItem(`${STORAGE_KEYS.batchCompletedPrefix}${sessionId}_${userId}`);
+    if (!raw) return null;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveBatchCompletedAt(
+  sessionId: string,
+  userId: string,
+  completedAtMs: number | null
+): void {
+  if (!sessionId || !userId) return;
+  const key = `${STORAGE_KEYS.batchCompletedPrefix}${sessionId}_${userId}`;
+  try {
+    if (completedAtMs && completedAtMs > 0) {
+      localStorage.setItem(key, String(completedAtMs));
+    } else {
+      localStorage.removeItem(key);
+    }
   } catch {
     // Ignore
   }
@@ -248,16 +294,22 @@ export function removeSessionStorage(sessionId: string): void {
 export function loadSessionSystemStock(sessionId: string): {
   fileName: string;
   items: SystemStockItem[];
+  uploadedAtMs?: number;
 } {
   if (!sessionId) return { fileName: '', items: [] };
   try {
-    const data = safeParseJson<{ fileName: string; items: SystemStockItem[] }>(
+    const data = safeParseJson<{
+      fileName: string;
+      items: SystemStockItem[];
+      uploadedAtMs?: number;
+    }>(
       localStorage.getItem(`${STORAGE_KEYS.systemStockPrefix}${sessionId}`),
       { fileName: '', items: [] }
     );
     return {
       fileName: data.fileName || '',
       items: Array.isArray(data.items) ? data.items : [],
+      ...(typeof data.uploadedAtMs === 'number' ? { uploadedAtMs: data.uploadedAtMs } : {}),
     };
   } catch {
     return { fileName: '', items: [] };
@@ -267,13 +319,88 @@ export function loadSessionSystemStock(sessionId: string): {
 export function saveSessionSystemStock(
   sessionId: string,
   fileName: string,
-  items: SystemStockItem[]
+  items: SystemStockItem[],
+  uploadedAtMs?: number
 ): void {
   if (!sessionId) return;
   safeSetJson(`${STORAGE_KEYS.systemStockPrefix}${sessionId}`, {
     fileName,
     items,
+    ...(typeof uploadedAtMs === 'number' ? { uploadedAtMs } : {}),
   });
+}
+
+export function loadSessionUserSystemStocks(
+  sessionId: string
+): Record<string, UserSystemStockDataset> {
+  if (!sessionId) return {};
+  try {
+    const raw = safeParseJson<Record<string, UserSystemStockDataset>>(
+      localStorage.getItem(`${STORAGE_KEYS.userSystemStockPrefix}${sessionId}`),
+      {}
+    );
+    if (!raw || typeof raw !== 'object') return {};
+    const out: Record<string, UserSystemStockDataset> = {};
+    for (const [uid, ds] of Object.entries(raw)) {
+      if (ds && Array.isArray(ds.items)) {
+        out[uid] = {
+          fileName: ds.fileName || '',
+          items: ds.items,
+          ...(typeof ds.uploadedAtMs === 'number' ? { uploadedAtMs: ds.uploadedAtMs } : {}),
+        };
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function saveSessionUserSystemStocks(
+  sessionId: string,
+  map: Record<string, UserSystemStockDataset>
+): void {
+  if (!sessionId) return;
+  safeSetJson(`${STORAGE_KEYS.userSystemStockPrefix}${sessionId}`, map);
+}
+
+export function loadSessionReviews(
+  sessionId: string
+): Record<string, ComparisonReview> {
+  if (!sessionId) return {};
+  try {
+    const raw = safeParseJson<Record<string, ComparisonReview>>(
+      localStorage.getItem(`${STORAGE_KEYS.sessionReviewsPrefix}${sessionId}`),
+      {}
+    );
+    return raw && typeof raw === 'object' ? raw : {};
+  } catch {
+    return {};
+  }
+}
+
+export function saveSessionReviews(
+  sessionId: string,
+  reviews: Record<string, ComparisonReview>
+): void {
+  if (!sessionId) return;
+  safeSetJson(`${STORAGE_KEYS.sessionReviewsPrefix}${sessionId}`, reviews);
+}
+
+export function loadStocktakeNotifications(): StocktakeNotification[] {
+  try {
+    const list = safeParseJson<StocktakeNotification[]>(
+      localStorage.getItem(STORAGE_KEYS.stocktakeNotifications),
+      []
+    );
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveStocktakeNotifications(list: StocktakeNotification[]): void {
+  safeSetJson(STORAGE_KEYS.stocktakeNotifications, list.slice(0, 120));
 }
 
 export function loadOutbox(): OutboxMutation[] {

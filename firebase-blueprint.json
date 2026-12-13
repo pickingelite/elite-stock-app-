@@ -135,6 +135,18 @@
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]*$"
         },
+        "locationMode": {
+          "type": "string",
+          "enum": ["unrestricted", "restricted"]
+        },
+        "assignedShelves": {
+          "type": "array",
+          "description": "Specific shelf/location names assigned to this user."
+        },
+        "canUploadExcel": {
+          "type": "boolean",
+          "description": "Whether this counter user is allowed to upload or replace their own Excel file."
+        },
         "clientCreatedAt": {
           "type": "number"
         },
@@ -260,6 +272,18 @@
           "type": "array",
           "description": "Display names of users assigned to this session."
         },
+        "userShelfMap": {
+          "type": "object",
+          "description": "Map of userId to array of assigned shelf/location names for this session."
+        },
+        "userFileMap": {
+          "type": "object",
+          "description": "Map of userId to dedicated uploaded Excel filename for this session."
+        },
+        "userUploadExcelMap": {
+          "type": "object",
+          "description": "Map of userId to boolean permission allowing that user to upload their own Excel file."
+        },
         "clientCreatedAt": {
           "type": "number"
         },
@@ -301,6 +325,11 @@
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
+        "targetUserId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]*$"
+        },
         "systemFileName": {
           "type": "string",
           "maxLength": 200
@@ -308,6 +337,9 @@
         "itemsJson": {
           "type": "string",
           "maxLength": 800000
+        },
+        "uploadedAtMs": {
+          "type": "number"
         },
         "updatedByUid": {
           "type": "string",
@@ -468,6 +500,138 @@
         }
       },
       "required": ["barcode", "nameAr", "nameEn", "source", "updatedByUid", "clientUpdatedAt", "updatedAt"]
+    },
+    "ComparisonReview": {
+      "title": "ComparisonReview",
+      "description": "Owner-controlled match confirmation and variance notes per comparison product row.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "rowKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "matched": {
+          "type": "boolean"
+        },
+        "matchedByName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "matchedAtMs": {
+          "type": ["number", "null"]
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "clientUpdatedAt": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "sessionId", "rowKey", "matched", "notes", "updatedByUid", "clientUpdatedAt", "updatedAt"]
+    },
+    "StocktakeNotification": {
+      "title": "StocktakeNotification",
+      "description": "Completion notification sent by a counter user to alert the Owner when their stocktake is finalized.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "storeName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "countedRowsCount": {
+          "type": "number"
+        },
+        "totalUnits": {
+          "type": "number"
+        },
+        "fileName": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "completedAtMs": {
+          "type": "number"
+        },
+        "readByOwner": {
+          "type": "boolean"
+        },
+        "submittedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "sessionId",
+        "storeName",
+        "userId",
+        "userName",
+        "countedRowsCount",
+        "totalUnits",
+        "fileName",
+        "completedAtMs",
+        "readByOwner",
+        "submittedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -511,13 +675,25 @@
       "schema": {
         "$ref": "#/entities/SessionSystemStock"
       },
-      "description": "System stock comparison dataset managed by the Owner."
+      "description": "System stock baseline (managed by Owner) and per-user Excel datasets uploaded by Owner or active session counters."
     },
     "/sessions/{sessionId}/items/{itemId}": {
       "schema": {
         "$ref": "#/entities/CountedItem"
       },
       "description": "Counted items belonging to a parent stocktake session."
+    },
+    "/sessions/{sessionId}/review/{reviewId}": {
+      "schema": {
+        "$ref": "#/entities/ComparisonReview"
+      },
+      "description": "Owner-exclusive match confirmations and notes per comparison item row."
+    },
+    "/stocktakeNotifications/{notifId}": {
+      "schema": {
+        "$ref": "#/entities/StocktakeNotification"
+      },
+      "description": "Completion alerts sent by counters to notify the Owner."
     },
     "/catalogItems/{itemId}": {
       "schema": {

@@ -33,7 +33,9 @@ import {
   StocktakeSession,
   SystemStockItem,
   UnknownItemMode,
+  UserLocationMode,
   UserRole,
+  UserSystemStockDataset,
 } from '../types/stocktaking';
 import {
   bulkUpdateCatalogShelf,
@@ -53,6 +55,11 @@ import {
   provisionEmailPasswordAccount,
   sendResetPassword,
 } from '../utils/firebase';
+import {
+  extractUniqueShelves,
+  mergeSessionSystemStocks,
+} from '../utils/sessionAccess';
+import { SessionComparisonDataset } from './ComparisonTab';
 
 interface OwnerDashboardProps {
   locale: Locale;
@@ -60,9 +67,11 @@ interface OwnerDashboardProps {
   currentUser: AppUser;
   sessions: StocktakeSession[];
   activeSession: StocktakeSession | null;
+  sessionDatasets?: Record<string, SessionComparisonDataset>;
   countedItems: CountedItem[];
   systemStock: SystemStockItem[];
   systemFileName: string;
+  userSystemStocks?: Record<string, UserSystemStockDataset>;
   teamAccounts: AppUser[];
   ownerInvites: OwnerInvite[];
   categories: ProductCategory[];
@@ -73,7 +82,18 @@ interface OwnerDashboardProps {
     defaultCategory: string;
     assignedUserIds: string[];
     assignedUserNames: string[];
-    newUsers: Array<{ name: string; pin: string; role: UserRole }>;
+    newUsers: Array<{
+      name: string;
+      pin: string;
+      role: UserRole;
+      locationMode: UserLocationMode;
+      assignedShelves: string[];
+      canUploadExcel: boolean;
+      dedicatedStock?: UserSystemStockDataset;
+    }>;
+    assignedUserStocks?: Record<string, UserSystemStockDataset>;
+    assignedUserUploadExcel?: Record<string, boolean>;
+    initialSystemStock?: { fileName: string; items: SystemStockItem[] };
   }) => void;
   onUpdateSession: (session: StocktakeSession) => void;
   onSelectSession: (sessionId: string) => void;
@@ -81,6 +101,17 @@ interface OwnerDashboardProps {
   onReopenSession: (session: StocktakeSession) => void;
   onDeleteSession: (sessionId: string) => void;
   onUploadSystemStock: (items: SystemStockItem[], fileName: string) => void;
+  onUploadSystemStockForSession?: (
+    sessionId: string,
+    items: SystemStockItem[],
+    fileName: string
+  ) => void;
+  onUploadUserSystemStockForSession?: (
+    sessionId: string,
+    userId: string,
+    items: SystemStockItem[],
+    fileName: string
+  ) => void;
   onClearSystemStock: () => void;
   onSaveTeamAccount: (account: AppUser) => void;
   onDeleteTeamAccount: (accountId: string) => void;
@@ -106,9 +137,11 @@ export function OwnerDashboard({
   strings,
   sessions,
   activeSession,
+  sessionDatasets = {},
   countedItems,
   systemStock,
   systemFileName,
+  userSystemStocks = {},
   teamAccounts,
   ownerInvites,
   categories,
@@ -119,6 +152,8 @@ export function OwnerDashboard({
   onReopenSession,
   onDeleteSession,
   onUploadSystemStock,
+  onUploadSystemStockForSession,
+  onUploadUserSystemStockForSession,
   onClearSystemStock,
   onSaveTeamAccount,
   onDeleteTeamAccount,
@@ -140,27 +175,56 @@ export function OwnerDashboard({
   const [unknownMode, setUnknownMode] = useState<UnknownItemMode>('skip-name');
   const [defaultCategory, setDefaultCategory] = useState('other');
   const [assignedUserIds, setAssignedUserIds] = useState<string[]>([]);
-  const [draftUsers, setDraftUsers] = useState<Array<{ tempId: string; name: string; pin: string }>>(
-    () => [
-      {
-        tempId: `draft_${Date.now().toString(36)}_0`,
-        name: '',
-        pin: '',
-      },
-    ]
-  );
+  const [createAssignedUserStocks, setCreateAssignedUserStocks] = useState<
+    Record<string, UserSystemStockDataset>
+  >({});
+  const [createAssignedUserUploadExcel, setCreateAssignedUserUploadExcel] = useState<
+    Record<string, boolean>
+  >({});
+  const [createPreStockItems, setCreatePreStockItems] = useState<SystemStockItem[]>([]);
+  const [createPreStockFileName, setCreatePreStockFileName] = useState('');
+  const [draftUsers, setDraftUsers] = useState<
+    Array<{
+      tempId: string;
+      name: string;
+      pin: string;
+      locationMode: UserLocationMode;
+      assignedShelves: string[];
+      canUploadExcel: boolean;
+      excelFileName?: string;
+      excelItems?: SystemStockItem[];
+    }>
+  >(() => [
+    {
+      tempId: `draft_${Date.now().toString(36)}_0`,
+      name: '',
+      pin: '',
+      locationMode: 'unrestricted',
+      assignedShelves: [],
+      canUploadExcel: false,
+    },
+  ]);
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
   const [editClientName, setEditClientName] = useState('');
   const [editAssignedIds, setEditAssignedIds] = useState<string[]>([]);
   const [editNewUserName, setEditNewUserName] = useState('');
   const [editNewUserPin, setEditNewUserPin] = useState('');
+  const [editNewLocationMode, setEditNewLocationMode] =
+    useState<UserLocationMode>('unrestricted');
+  const [editNewAssignedShelves, setEditNewAssignedShelves] = useState<string[]>([]);
+  const [editNewCanUploadExcel, setEditNewCanUploadExcel] = useState(false);
+  const [editNewUserStock, setEditNewUserStock] =
+    useState<UserSystemStockDataset | null>(null);
   const [confirmDeleteSessionId, setConfirmDeleteSessionId] = useState<string | null>(null);
   const preStockInputRef = useRef<HTMLInputElement | null>(null);
+  const createPreStockInputRef = useRef<HTMLInputElement | null>(null);
+  const editPreStockInputRef = useRef<HTMLInputElement | null>(null);
 
   // Team PIN accounts state
   const [memberName, setMemberName] = useState('');
   const [memberPin, setMemberPin] = useState('');
   const [memberRole, setMemberRole] = useState<UserRole>('counter');
+  const [memberCanUploadExcel, setMemberCanUploadExcel] = useState(false);
 
   // Owner Invites state (with Password Eye toggle + Password Reset!)
   const [inviteEmail, setInviteEmail] = useState('');
@@ -200,7 +264,7 @@ export function OwnerDashboard({
   }, [subTab, catalogVersion]);
 
   const filteredCatalog = useMemo(
-    () => searchCatalogInMemory(catalogItems, catalogSearch, 100),
+    () => searchCatalogInMemory(catalogItems, catalogSearch),
     [catalogItems, catalogSearch]
   );
 
@@ -279,6 +343,13 @@ export function OwnerDashboard({
     );
   };
 
+  const createExcelSourceItems = createPreStockItems;
+
+  const createAvailableShelves = useMemo(
+    () => extractUniqueShelves(createExcelSourceItems),
+    [createExcelSourceItems]
+  );
+
   const addDraftUserRow = () => {
     setDraftUsers((prev) => [
       ...prev,
@@ -286,23 +357,152 @@ export function OwnerDashboard({
         tempId: `draft_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
         name: '',
         pin: '',
+        locationMode: 'unrestricted',
+        assignedShelves: [],
+        canUploadExcel: false,
       },
     ]);
   };
 
-  const updateDraftUserRow = (tempId: string, patch: { name?: string; pin?: string }) => {
+  const updateDraftUserRow = (
+    tempId: string,
+    patch: {
+      name?: string;
+      pin?: string;
+      locationMode?: UserLocationMode;
+      assignedShelves?: string[];
+      canUploadExcel?: boolean;
+      excelFileName?: string;
+      excelItems?: SystemStockItem[];
+    }
+  ) => {
     setDraftUsers((prev) =>
       prev.map((row) => (row.tempId === tempId ? { ...row, ...patch } : row))
+    );
+  };
+
+  const toggleDraftUserShelf = (tempId: string, shelf: string) => {
+    setDraftUsers((prev) =>
+      prev.map((row) => {
+        if (row.tempId !== tempId) return row;
+        const exists = row.assignedShelves.includes(shelf);
+        return {
+          ...row,
+          assignedShelves: exists
+            ? row.assignedShelves.filter((s) => s !== shelf)
+            : [...row.assignedShelves, shelf],
+        };
+      })
     );
   };
 
   const removeDraftUserRow = (tempId: string) => {
     setDraftUsers((prev) => {
       if (prev.length <= 1) {
-        return [{ ...prev[0], name: '', pin: '' }];
+        return [
+          {
+            ...prev[0],
+            name: '',
+            pin: '',
+            locationMode: 'unrestricted',
+            assignedShelves: [],
+            canUploadExcel: false,
+            excelFileName: undefined,
+            excelItems: undefined,
+          },
+        ];
       }
       return prev.filter((row) => row.tempId !== tempId);
     });
+  };
+
+  const parseUserExcelFile = async (
+    e: ChangeEvent<HTMLInputElement>
+  ): Promise<UserSystemStockDataset | null> => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return null;
+    try {
+      const items = await parseSystemStockExcel(file);
+      if (items.length === 0) {
+        onNotify(
+          locale === 'ar' ? 'الملف فارغ أو لا يحتوي على بيانات صالحة.' : 'No valid rows found.',
+          'error'
+        );
+        return null;
+      }
+      const shelves = extractUniqueShelves(items);
+      onNotify(ow.userExcelAttachedBadge(items.length, file.name, shelves.length), 'success');
+      return { fileName: file.name, items };
+    } catch {
+      onNotify(
+        locale === 'ar' ? 'تعذر قراءة ملف Excel.' : 'Could not read Excel file.',
+        'error'
+      );
+      return null;
+    }
+  };
+
+  const handleUploadCreatePreStock = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const items = await parseSystemStockExcel(file);
+      if (items.length === 0) {
+        onNotify(
+          locale === 'ar' ? 'الملف فارغ أو لا يحتوي على بيانات صالحة.' : 'No valid rows found.',
+          'error'
+        );
+        return;
+      }
+      setCreatePreStockItems(items);
+      setCreatePreStockFileName(file.name);
+      const shelves = extractUniqueShelves(items);
+      onNotify(
+        ow.excelAttachedForSession(items.length, file.name, shelves.length),
+        'success'
+      );
+    } catch {
+      onNotify(
+        locale === 'ar' ? 'تعذر قراءة ملف Excel.' : 'Could not read Excel file.',
+        'error'
+      );
+    }
+  };
+
+  const handleUploadEditSessionPreStock = async (
+    sessId: string,
+    e: ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const items = await parseSystemStockExcel(file);
+      if (items.length === 0) {
+        onNotify(
+          locale === 'ar' ? 'الملف فارغ أو لا يحتوي على بيانات صالحة.' : 'No valid rows found.',
+          'error'
+        );
+        return;
+      }
+      if (onUploadSystemStockForSession) {
+        onUploadSystemStockForSession(sessId, items, file.name);
+      } else if (activeSession?.id === sessId) {
+        onUploadSystemStock(items, file.name);
+      }
+      const shelves = extractUniqueShelves(items);
+      onNotify(
+        ow.excelAttachedForSession(items.length, file.name, shelves.length),
+        'success'
+      );
+    } catch {
+      onNotify(
+        locale === 'ar' ? 'تعذر قراءة ملف Excel.' : 'Could not read Excel file.',
+        'error'
+      );
+    }
   };
 
   const hasExactNamePinCollision = (
@@ -334,7 +534,15 @@ export function OwnerDashboard({
       }
     }
 
-    const newUsers: Array<{ name: string; pin: string; role: UserRole }> = [];
+    const newUsers: Array<{
+      name: string;
+      pin: string;
+      role: UserRole;
+      locationMode: UserLocationMode;
+      assignedShelves: string[];
+      canUploadExcel: boolean;
+      dedicatedStock?: UserSystemStockDataset;
+    }> = [];
     for (const row of nonEmptyDrafts) {
       const cleanName = row.name.trim();
       const cleanPin = row.pin.trim();
@@ -342,12 +550,37 @@ export function OwnerDashboard({
         onNotify(ow.duplicateUserError, 'error');
         return;
       }
-      newUsers.push({ name: cleanName, pin: cleanPin, role: 'counter' });
+      newUsers.push({
+        name: cleanName,
+        pin: cleanPin,
+        role: 'counter',
+        locationMode: row.locationMode,
+        assignedShelves: row.locationMode === 'restricted' ? row.assignedShelves : [],
+        canUploadExcel: row.canUploadExcel,
+        ...(row.excelItems && row.excelItems.length > 0
+          ? {
+              dedicatedStock: {
+                fileName: row.excelFileName || 'Excel',
+                items: row.excelItems,
+              },
+            }
+          : {}),
+      });
     }
 
     const assignedNames = assignedUserIds
       .map((id) => assignableGlobalUsers.find((u) => u.id === id)?.name || '')
       .filter(Boolean);
+
+    const filteredAssignedStocks: Record<string, UserSystemStockDataset> = {};
+    const filteredAssignedUploadExcel: Record<string, boolean> = {};
+    for (const uid of assignedUserIds) {
+      const ds = createAssignedUserStocks[uid];
+      if (ds && ds.items.length > 0) {
+        filteredAssignedStocks[uid] = ds;
+      }
+      filteredAssignedUploadExcel[uid] = Boolean(createAssignedUserUploadExcel[uid]);
+    }
 
     onCreateSession({
       clientName: clientName.trim(),
@@ -357,14 +590,35 @@ export function OwnerDashboard({
       assignedUserIds,
       assignedUserNames: assignedNames,
       newUsers,
+      ...(Object.keys(filteredAssignedStocks).length > 0
+        ? { assignedUserStocks: filteredAssignedStocks }
+        : {}),
+      ...(Object.keys(filteredAssignedUploadExcel).length > 0
+        ? { assignedUserUploadExcel: filteredAssignedUploadExcel }
+        : {}),
+      ...(createPreStockItems.length > 0
+        ? {
+            initialSystemStock: {
+              fileName: createPreStockFileName,
+              items: createPreStockItems,
+            },
+          }
+        : {}),
     });
     setClientName('');
     setAssignedUserIds([]);
+    setCreateAssignedUserStocks({});
+    setCreateAssignedUserUploadExcel({});
+    setCreatePreStockItems([]);
+    setCreatePreStockFileName('');
     setDraftUsers([
       {
         tempId: `draft_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
         name: '',
         pin: '',
+        locationMode: 'unrestricted',
+        assignedShelves: [],
+        canUploadExcel: false,
       },
     ]);
   };
@@ -374,6 +628,10 @@ export function OwnerDashboard({
     setEditClientName(sess.clientName);
     setEditNewUserName('');
     setEditNewUserPin('');
+    setEditNewLocationMode('unrestricted');
+    setEditNewAssignedShelves([]);
+    setEditNewCanUploadExcel(false);
+    setEditNewUserStock(null);
     const matchedIds = new Set<string>(sess.assignedUserIds || []);
     for (const acc of teamAccounts) {
       if (acc.sessionId === sess.id) matchedIds.add(acc.id);
@@ -399,6 +657,8 @@ export function OwnerDashboard({
       return;
     }
     const newId = `team_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    const shelvesToBind =
+      editNewLocationMode === 'restricted' ? editNewAssignedShelves : [];
     const newAccount: AppUser = {
       id: newId,
       name: cleanName,
@@ -406,6 +666,9 @@ export function OwnerDashboard({
       role: 'counter',
       isActive: true,
       sessionId: sess.id,
+      locationMode: editNewLocationMode,
+      assignedShelves: shelvesToBind,
+      canUploadExcel: editNewCanUploadExcel,
       createdAt: Date.now(),
     };
     onSaveTeamAccount(newAccount);
@@ -419,15 +682,116 @@ export function OwnerDashboard({
         cleanName,
       ])
     );
+    const nextShelfMap = { ...(sess.userShelfMap || {}) };
+    if (editNewLocationMode === 'restricted' && shelvesToBind.length > 0) {
+      nextShelfMap[newId] = shelvesToBind;
+    } else {
+      delete nextShelfMap[newId];
+    }
+
+    const nextFileMap = { ...(sess.userFileMap || {}) };
+    if (editNewUserStock && editNewUserStock.items.length > 0) {
+      nextFileMap[newId] = editNewUserStock.fileName;
+    }
+
+    const nextUploadMap = { ...(sess.userUploadExcelMap || {}), [newId]: editNewCanUploadExcel };
+
     onUpdateSession({
       ...sess,
       clientName: editClientName.trim() || sess.clientName,
       assignedUserIds: nextIds,
       assignedUserNames: nextNames,
+      userShelfMap: nextShelfMap,
+      userUploadExcelMap: nextUploadMap,
+      ...(Object.keys(nextFileMap).length > 0 ? { userFileMap: nextFileMap } : {}),
       updatedAt: Date.now(),
     });
+
+    if (editNewUserStock && editNewUserStock.items.length > 0) {
+      onUploadUserSystemStockForSession?.(
+        sess.id,
+        newId,
+        editNewUserStock.items,
+        editNewUserStock.fileName
+      );
+    }
+
     setEditNewUserName('');
     setEditNewUserPin('');
+    setEditNewLocationMode('unrestricted');
+    setEditNewAssignedShelves([]);
+    setEditNewCanUploadExcel(false);
+    setEditNewUserStock(null);
+  };
+
+  const handleToggleSessionUserExcelPermission = (
+    sess: StocktakeSession,
+    userId: string,
+    nextAllowed: boolean,
+    ownedAccount?: AppUser
+  ) => {
+    if (ownedAccount) {
+      onSaveTeamAccount({ ...ownedAccount, canUploadExcel: nextAllowed });
+    }
+    onUpdateSession({
+      ...sess,
+      userUploadExcelMap: {
+        ...(sess.userUploadExcelMap || {}),
+        [userId]: nextAllowed,
+      },
+      updatedAt: Date.now(),
+    });
+  };
+
+  const handleToggleExistingUserLocationMode = (
+    sess: StocktakeSession,
+    acc: AppUser,
+    nextMode: UserLocationMode
+  ) => {
+    const nextShelves = nextMode === 'restricted' ? acc.assignedShelves || [] : [];
+    onSaveTeamAccount({
+      ...acc,
+      locationMode: nextMode,
+      assignedShelves: nextShelves,
+    });
+    const nextMap = { ...(sess.userShelfMap || {}) };
+    if (nextMode === 'restricted' && nextShelves.length > 0) {
+      nextMap[acc.id] = nextShelves;
+    } else {
+      delete nextMap[acc.id];
+    }
+    onUpdateSession({
+      ...sess,
+      userShelfMap: nextMap,
+      updatedAt: Date.now(),
+    });
+  };
+
+  const handleToggleExistingUserShelf = (
+    sess: StocktakeSession,
+    acc: AppUser,
+    shelf: string
+  ) => {
+    const current = acc.assignedShelves || [];
+    const nextShelves = current.includes(shelf)
+      ? current.filter((s) => s !== shelf)
+      : [...current, shelf];
+    onSaveTeamAccount({
+      ...acc,
+      locationMode: 'restricted',
+      assignedShelves: nextShelves,
+    });
+    const nextMap = { ...(sess.userShelfMap || {}) };
+    if (nextShelves.length > 0) {
+      nextMap[acc.id] = nextShelves;
+    } else {
+      delete nextMap[acc.id];
+    }
+    onUpdateSession({
+      ...sess,
+      userShelfMap: nextMap,
+      updatedAt: Date.now(),
+    });
   };
 
   const handleSaveSessionEdit = (sess: StocktakeSession) => {
@@ -441,11 +805,18 @@ export function OwnerDashboard({
           ''
       )
       .filter(Boolean);
+    const nextShelfMap: Record<string, string[]> = {};
+    for (const acc of sessionOwnedAccounts) {
+      if (acc.locationMode === 'restricted' && acc.assignedShelves?.length) {
+        nextShelfMap[acc.id] = acc.assignedShelves;
+      }
+    }
     onUpdateSession({
       ...sess,
       clientName: cleanName,
       assignedUserIds: editAssignedIds,
       assignedUserNames: Array.from(new Set(names)),
+      userShelfMap: nextShelfMap,
       updatedAt: Date.now(),
     });
     setEditingSessionId(null);
@@ -483,10 +854,12 @@ export function OwnerDashboard({
       pin: memberPin.trim(),
       role: memberRole,
       isActive: true,
+      canUploadExcel: memberRole === 'owner' ? true : memberCanUploadExcel,
       createdAt: Date.now(),
     });
     setMemberName('');
     setMemberPin('');
+    setMemberCanUploadExcel(false);
   };
 
   const handleAddInviteSubmit = async (e: FormEvent) => {
@@ -853,17 +1226,58 @@ export function OwnerDashboard({
                     </p>
                     <p className="text-[11px] text-neutral-500">{ow.sessionUsersCreateHint}</p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={addDraftUserRow}
-                    className="min-h-[34px] px-3 inline-flex items-center gap-1 rounded-xl border border-[#F75D08]/50 bg-[#F75D08]/10 hover:bg-[#F75D08] text-[#F75D08] hover:text-white text-xs font-extrabold transition-colors cursor-pointer"
-                  >
-                    <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>{ow.addSessionUserRowBtn.replace(/^\+\s*/, '')}</span>
-                  </button>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      ref={createPreStockInputRef}
+                      type="file"
+                      accept=".xlsx,.xls,.csv"
+                      onChange={handleUploadCreatePreStock}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => createPreStockInputRef.current?.click()}
+                      className="min-h-[34px] px-3 inline-flex items-center gap-1.5 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 hover:border-[#F75D08] text-xs font-bold cursor-pointer"
+                    >
+                      <FileSpreadsheet className="w-3.5 h-3.5 text-[#F75D08]" aria-hidden="true" />
+                      <span>{ow.uploadExcelForShelvesBtn}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={addDraftUserRow}
+                      className="min-h-[34px] px-3 inline-flex items-center gap-1 rounded-xl border border-[#F75D08]/50 bg-[#F75D08]/10 hover:bg-[#F75D08] text-[#F75D08] hover:text-white text-xs font-extrabold transition-colors cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>{ow.addSessionUserRowBtn.replace(/^\+\s*/, '')}</span>
+                    </button>
+                  </div>
                 </div>
 
-                <div className="space-y-2">
+                {createPreStockItems.length > 0 && (
+                  <div className="rounded-xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs font-bold text-emerald-800 dark:text-emerald-300">
+                    <span>
+                      {ow.excelAttachedForSession(
+                        createPreStockItems.length,
+                        createPreStockFileName,
+                        createAvailableShelves.length
+                      )}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCreatePreStockItems([]);
+                        setCreatePreStockFileName('');
+                      }}
+                      className="text-rose-600 dark:text-rose-400 hover:underline cursor-pointer"
+                    >
+                      {ow.cancelAction}
+                    </button>
+                  </div>
+                )}
+
+                <div className="space-y-2.5">
                   {draftUsers.map((row, idx) => {
                     const cleanPin = row.pin.trim();
                     const cleanName = row.name.trim().toLowerCase();
@@ -879,9 +1293,20 @@ export function OwnerDashboard({
                             other.tempId !== row.tempId && other.pin.trim() === cleanPin
                         ));
 
+                    const rowHasExcel = Boolean(row.excelItems && row.excelItems.length > 0);
+                    const rowExcelShelves = rowHasExcel
+                      ? extractUniqueShelves(row.excelItems || [])
+                      : createAvailableShelves;
+                    const rowExcelSourceCount = rowHasExcel
+                      ? (row.excelItems || []).length
+                      : createExcelSourceItems.length;
+
                     return (
-                      <div key={row.tempId} className="space-y-1">
-                        <div className="grid grid-cols-1 sm:grid-cols-[1fr_1fr_auto] gap-2 items-center">
+                      <div
+                        key={row.tempId}
+                        className="rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-3 space-y-2.5"
+                      >
+                        <div className="grid grid-cols-1 lg:grid-cols-[1fr_1fr_auto_auto] gap-2 items-center">
                           <input
                             type="text"
                             value={row.name}
@@ -889,7 +1314,7 @@ export function OwnerDashboard({
                               updateDraftUserRow(row.tempId, { name: e.target.value })
                             }
                             placeholder={`${ow.sessionUserNamePlaceholder} (${idx + 1})`}
-                            className="min-h-[42px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-xs sm:text-sm focus:outline-none focus:border-[#F75D08]"
+                            className="min-h-[42px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-xs sm:text-sm focus:outline-none focus:border-[#F75D08]"
                           />
                           <input
                             type="text"
@@ -899,8 +1324,44 @@ export function OwnerDashboard({
                               updateDraftUserRow(row.tempId, { pin: e.target.value })
                             }
                             placeholder={ow.sessionUserPinPlaceholder}
-                            className="min-h-[42px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-xs sm:text-sm font-mono focus:outline-none focus:border-[#F75D08]"
+                            className="min-h-[42px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-xs sm:text-sm font-mono focus:outline-none focus:border-[#F75D08]"
                           />
+
+                          {/* Location Mode Toggle: Unrestricted vs Specific Location */}
+                          <div className="grid grid-cols-2 gap-1 p-1 rounded-xl border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updateDraftUserRow(row.tempId, {
+                                  locationMode: 'unrestricted',
+                                })
+                              }
+                              className={`min-h-[34px] px-2.5 rounded-lg text-[11px] sm:text-xs font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                                row.locationMode === 'unrestricted'
+                                  ? 'bg-neutral-900 text-white dark:bg-white dark:text-neutral-950'
+                                  : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900'
+                              }`}
+                            >
+                              {ow.locationUnrestricted}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updateDraftUserRow(row.tempId, {
+                                  locationMode: 'restricted',
+                                })
+                              }
+                              className={`min-h-[34px] px-2.5 inline-flex items-center justify-center gap-1 rounded-lg text-[11px] sm:text-xs font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                                row.locationMode === 'restricted'
+                                  ? 'bg-[#F75D08] text-white'
+                                  : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900'
+                              }`}
+                            >
+                              <MapPin className="w-3 h-3 shrink-0" aria-hidden="true" />
+                              <span>{ow.locationRestricted}</span>
+                            </button>
+                          </div>
+
                           <button
                             type="button"
                             onClick={() => removeDraftUserRow(row.tempId)}
@@ -910,12 +1371,161 @@ export function OwnerDashboard({
                             <Trash2 className="w-4 h-4" aria-hidden="true" />
                           </button>
                         </div>
+
+                        {/* Dedicated Per-User Excel File Picker + Upload Permission Toggle */}
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <label className="min-h-[32px] px-2.5 inline-flex items-center gap-1.5 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 hover:border-[#F75D08] text-[11px] font-bold text-neutral-800 dark:text-neutral-200 cursor-pointer">
+                              <FileSpreadsheet
+                                className="w-3.5 h-3.5 text-[#F75D08]"
+                                aria-hidden="true"
+                              />
+                              <span>
+                                {rowHasExcel ? ow.replaceUserExcelBtn : ow.uploadUserExcelBtn}
+                              </span>
+                              <input
+                                type="file"
+                                accept=".xlsx,.xls,.csv"
+                                className="hidden"
+                                onChange={async (e) => {
+                                  const ds = await parseUserExcelFile(e);
+                                  if (ds) {
+                                    updateDraftUserRow(row.tempId, {
+                                      excelFileName: ds.fileName,
+                                      excelItems: ds.items,
+                                    });
+                                  }
+                                }}
+                              />
+                            </label>
+
+                            {rowHasExcel && (
+                              <>
+                                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-300 dark:border-emerald-800 text-[11px] font-bold text-emerald-800 dark:text-emerald-300">
+                                  {ow.userExcelAttachedBadge(
+                                    row.excelItems!.length,
+                                    row.excelFileName || '',
+                                    extractUniqueShelves(row.excelItems!).length
+                                  )}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    updateDraftUserRow(row.tempId, {
+                                      excelFileName: undefined,
+                                      excelItems: undefined,
+                                    })
+                                  }
+                                  className="text-[11px] font-bold text-rose-600 dark:text-rose-400 hover:underline cursor-pointer"
+                                >
+                                  {ow.removeUserExcelBtn}
+                                </button>
+                              </>
+                            )}
+                          </div>
+
+                          <div className="inline-flex items-center gap-2">
+                            <span className="text-[11px] font-bold text-neutral-600 dark:text-neutral-300">
+                              {ow.canUploadExcelLabel}:
+                            </span>
+                            <div className="grid grid-cols-2 gap-0.5 p-0.5 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updateDraftUserRow(row.tempId, { canUploadExcel: false })
+                                }
+                                className={`min-h-[26px] px-2.5 rounded-md text-[11px] font-extrabold cursor-pointer ${
+                                  !row.canUploadExcel
+                                    ? 'bg-neutral-900 text-white dark:bg-white dark:text-neutral-950'
+                                    : 'text-neutral-500'
+                                }`}
+                              >
+                                {ow.noLabel}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updateDraftUserRow(row.tempId, { canUploadExcel: true })
+                                }
+                                className={`min-h-[26px] px-2.5 rounded-md text-[11px] font-extrabold cursor-pointer ${
+                                  row.canUploadExcel
+                                    ? 'bg-emerald-600 text-white'
+                                    : 'text-neutral-500'
+                                }`}
+                              >
+                                {ow.yesLabel}
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+
                         {pinSharedWithOther && (
                           <p className="text-[11px] text-amber-600 dark:text-amber-400 font-semibold">
                             {locale === 'ar'
                               ? 'تنبيه: هذا الرمز مستخدم لحساب آخر — سيحتاج الجارد إدخال الاسم مع الرمز عند الدخول.'
                               : 'Note: PIN is shared with another account — counter must enter username + PIN to sign in.'}
                           </p>
+                        )}
+
+                        {row.locationMode === 'restricted' && (
+                          <div className="rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/60 dark:bg-amber-950/20 p-2.5 space-y-2">
+                            {rowExcelSourceCount === 0 ? (
+                              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900 dark:text-amber-200 font-semibold">
+                                <span>{ow.noExcelShelvesNotice}</span>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => createPreStockInputRef.current?.click()}
+                                    className="min-h-[30px] px-2.5 rounded-lg bg-[#F75D08] text-white text-[11px] font-bold cursor-pointer"
+                                  >
+                                    {ow.uploadExcelForShelvesBtn}
+                                  </button>
+                                  {systemStock.length > 0 && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setCreatePreStockItems(systemStock);
+                                        setCreatePreStockFileName(systemFileName);
+                                      }}
+                                      className="min-h-[30px] px-2.5 rounded-lg border border-amber-400 bg-white dark:bg-neutral-900 text-amber-900 dark:text-amber-200 text-[11px] font-bold hover:border-[#F75D08] cursor-pointer"
+                                    >
+                                      {ow.copyActiveExcelBtn(systemStock.length, systemFileName)}
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            ) : rowExcelShelves.length === 0 ? (
+                              <p className="text-xs text-amber-800 dark:text-amber-300 font-semibold">
+                                {ow.noShelvesInExcelNotice}
+                              </p>
+                            ) : (
+                              <>
+                                <p className="text-[11px] font-bold text-neutral-700 dark:text-neutral-300">
+                                  {ow.selectUserShelvesHint}
+                                </p>
+                                <div className="flex flex-wrap gap-1.5">
+                                  {rowExcelShelves.map((shelf) => {
+                                    const picked = row.assignedShelves.includes(shelf);
+                                    return (
+                                      <button
+                                        key={shelf}
+                                        type="button"
+                                        onClick={() => toggleDraftUserShelf(row.tempId, shelf)}
+                                        className={`min-h-[32px] px-2.5 inline-flex items-center gap-1 rounded-lg border text-xs font-bold transition-colors cursor-pointer ${
+                                          picked
+                                            ? 'bg-[#F75D08] text-white border-[#F75D08]'
+                                            : 'bg-white dark:bg-neutral-900 text-neutral-700 dark:text-neutral-300 border-neutral-300 dark:border-neutral-700 hover:border-[#F75D08]'
+                                        }`}
+                                      >
+                                        <MapPin className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                        <span>{shelf}</span>
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              </>
+                            )}
+                          </div>
                         )}
                       </div>
                     );
@@ -952,28 +1562,110 @@ export function OwnerDashboard({
                     <div className="flex flex-wrap gap-2">
                       {assignableGlobalUsers.map((u) => {
                         const checked = assignedUserIds.includes(u.id);
+                        const globalExcel = createAssignedUserStocks[u.id];
+                        const globalCanUpload = Boolean(createAssignedUserUploadExcel[u.id]);
                         return (
-                          <label
+                          <div
                             key={u.id}
-                            className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs font-bold cursor-pointer select-none transition-colors ${
+                            className={`inline-flex flex-wrap items-center gap-2 px-3 py-1.5 rounded-xl border text-xs font-bold transition-colors ${
                               checked
                                 ? 'bg-[#F75D08]/10 border-[#F75D08] text-[#F75D08]'
                                 : 'bg-white dark:bg-neutral-900 border-neutral-200 dark:border-neutral-700 text-neutral-700 dark:text-neutral-300'
                             }`}
                           >
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={() => toggleCreateUserId(u.id)}
-                              className="w-3.5 h-3.5 accent-[#F75D08]"
-                            />
-                            <span>{u.name}</span>
-                            {u.pin && (
-                              <span className="text-[10px] font-mono opacity-75">
-                                ({u.pin})
-                              </span>
+                            <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => toggleCreateUserId(u.id)}
+                                className="w-3.5 h-3.5 accent-[#F75D08]"
+                              />
+                              <span>{u.name}</span>
+                              {u.pin && (
+                                <span className="text-[10px] font-mono opacity-75">
+                                  ({u.pin})
+                                </span>
+                              )}
+                            </label>
+
+                            {checked && (
+                              <div className="inline-flex flex-wrap items-center gap-2 text-[11px] border-s border-neutral-300 dark:border-neutral-700 ps-2">
+                                <label className="inline-flex items-center gap-1 text-neutral-800 dark:text-neutral-200 hover:text-[#F75D08] cursor-pointer">
+                                  <FileSpreadsheet className="w-3 h-3 text-[#F75D08]" aria-hidden="true" />
+                                  <span>
+                                    {globalExcel ? globalExcel.fileName : ow.uploadUserExcelBtn}
+                                  </span>
+                                  <input
+                                    type="file"
+                                    accept=".xlsx,.xls,.csv"
+                                    className="hidden"
+                                    onChange={async (e) => {
+                                      const ds = await parseUserExcelFile(e);
+                                      if (ds) {
+                                        setCreateAssignedUserStocks((prev) => ({
+                                          ...prev,
+                                          [u.id]: ds,
+                                        }));
+                                      }
+                                    }}
+                                  />
+                                </label>
+                                {globalExcel && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setCreateAssignedUserStocks((prev) => {
+                                        const next = { ...prev };
+                                        delete next[u.id];
+                                        return next;
+                                      })
+                                    }
+                                    className="text-rose-600 hover:underline cursor-pointer"
+                                  >
+                                    ×
+                                  </button>
+                                )}
+
+                                <span className="text-[10px] font-bold text-neutral-600 dark:text-neutral-300">
+                                  {ow.canUploadExcelLabel}:
+                                </span>
+                                <div className="inline-grid grid-cols-2 gap-0.5 p-0.5 rounded-md border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setCreateAssignedUserUploadExcel((prev) => ({
+                                        ...prev,
+                                        [u.id]: false,
+                                      }))
+                                    }
+                                    className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold cursor-pointer ${
+                                      !globalCanUpload
+                                        ? 'bg-neutral-900 text-white dark:bg-white dark:text-neutral-950'
+                                        : 'text-neutral-500'
+                                    }`}
+                                  >
+                                    {ow.noLabel}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setCreateAssignedUserUploadExcel((prev) => ({
+                                        ...prev,
+                                        [u.id]: true,
+                                      }))
+                                    }
+                                    className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold cursor-pointer ${
+                                      globalCanUpload
+                                        ? 'bg-emerald-600 text-white'
+                                        : 'text-neutral-500'
+                                    }`}
+                                  >
+                                    {ow.yesLabel}
+                                  </button>
+                                </div>
+                              </div>
                             )}
-                          </label>
+                          </div>
                         );
                       })}
                     </div>
@@ -1051,28 +1743,66 @@ export function OwnerDashboard({
                           ) : (
                             <>
                               <span className="text-neutral-500">{ow.assignedToPrefix}:</span>
-                              {activeSessionOwned.map((u) => (
-                                <span
-                                  key={u.id}
-                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border border-[#F75D08]/35 bg-[#F75D08]/10 text-neutral-900 dark:text-white text-[11px] font-bold"
-                                >
-                                  <span>{u.name}</span>
-                                  <span className="font-mono text-[#F75D08]">PIN:{u.pin}</span>
-                                </span>
-                              ))}
-                              {assignedGlobalChips.map((u) => (
-                                <span
-                                  key={u.id}
-                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-[11px] font-bold"
-                                >
-                                  <span>{u.name}</span>
-                                  {u.pin && (
-                                    <span className="font-mono text-neutral-500">
-                                      PIN:{u.pin}
-                                    </span>
-                                  )}
-                                </span>
-                              ))}
+                              {activeSessionOwned.map((u) => {
+                                const boundShelves =
+                                  u.locationMode === 'restricted'
+                                    ? u.assignedShelves || sess.userShelfMap?.[u.id] || []
+                                    : [];
+                                const userFileLabel =
+                                  sess.userFileMap?.[u.id] ||
+                                  (sess.id === activeSession?.id
+                                    ? userSystemStocks[u.id]?.fileName
+                                    : sessionDatasets[sess.id]?.userSystemStocks?.[u.id]?.fileName) ||
+                                  '';
+                                return (
+                                  <span
+                                    key={u.id}
+                                    className="inline-flex flex-wrap items-center gap-1 px-2 py-0.5 rounded-lg border border-[#F75D08]/35 bg-[#F75D08]/10 text-neutral-900 dark:text-white text-[11px] font-bold"
+                                  >
+                                    <span>{u.name}</span>
+                                    <span className="font-mono text-[#F75D08]">PIN:{u.pin}</span>
+                                    {boundShelves.length > 0 && (
+                                      <span className="inline-flex items-center gap-0.5 text-[10px] text-emerald-700 dark:text-emerald-400">
+                                        <MapPin className="w-3 h-3" aria-hidden="true" />
+                                        {boundShelves.join('، ')}
+                                      </span>
+                                    )}
+                                    {userFileLabel && (
+                                      <span className="inline-flex items-center gap-0.5 text-[10px] text-emerald-700 dark:text-emerald-400">
+                                        <FileSpreadsheet className="w-3 h-3" aria-hidden="true" />
+                                        {userFileLabel}
+                                      </span>
+                                    )}
+                                  </span>
+                                );
+                              })}
+                              {assignedGlobalChips.map((u) => {
+                                const userFileLabel =
+                                  sess.userFileMap?.[u.id] ||
+                                  (sess.id === activeSession?.id
+                                    ? userSystemStocks[u.id]?.fileName
+                                    : sessionDatasets[sess.id]?.userSystemStocks?.[u.id]?.fileName) ||
+                                  '';
+                                return (
+                                  <span
+                                    key={u.id}
+                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-[11px] font-bold"
+                                  >
+                                    <span>{u.name}</span>
+                                    {u.pin && (
+                                      <span className="font-mono text-neutral-500">
+                                        PIN:{u.pin}
+                                      </span>
+                                    )}
+                                    {userFileLabel && (
+                                      <span className="inline-flex items-center gap-0.5 text-[10px] text-emerald-700 dark:text-emerald-400">
+                                        <FileSpreadsheet className="w-3 h-3" aria-hidden="true" />
+                                        {userFileLabel}
+                                      </span>
+                                    )}
+                                  </span>
+                                );
+                              })}
                               {legacyNamedOnly.map((name) => (
                                 <span
                                   key={name}
@@ -1113,7 +1843,7 @@ export function OwnerDashboard({
                               exportQuickCountExcel({
                                 storeName: sess.clientName,
                                 items: countedItems,
-                                systemStock,
+                                systemStock: mergeSessionSystemStocks(systemStock, userSystemStocks),
                                 categories,
                                 locale,
                               })
@@ -1165,7 +1895,29 @@ export function OwnerDashboard({
                       </div>
                     </div>
 
-                    {isEditing && (
+                    {isEditing && (() => {
+                      const editSessSystemItems =
+                        sess.id === activeSession?.id
+                          ? systemStock
+                          : sessionDatasets[sess.id]?.systemStock ?? [];
+                      const editSessUserStocks =
+                        sess.id === activeSession?.id
+                          ? userSystemStocks
+                          : sessionDatasets[sess.id]?.userSystemStocks ?? {};
+                      const editSessMergedSystemItems = mergeSessionSystemStocks(
+                        editSessSystemItems,
+                        editSessUserStocks
+                      );
+                      const editSessShelves = extractUniqueShelves(editSessMergedSystemItems);
+                      const editNewUserShelves =
+                        editNewUserStock && editNewUserStock.items.length > 0
+                          ? extractUniqueShelves(editNewUserStock.items)
+                          : editSessShelves;
+                      const editNewUserHasSource =
+                        (editNewUserStock && editNewUserStock.items.length > 0) ||
+                        editSessMergedSystemItems.length > 0;
+
+                      return (
                       <div className="pt-3 border-t border-neutral-200 dark:border-neutral-800 space-y-3">
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                           <div>
@@ -1181,92 +1933,454 @@ export function OwnerDashboard({
                           </div>
                         </div>
 
-                        {/* Session-owned Users + Inline Creation inside Edit */}
+                        {/* Session-owned Users + Location Bindings + Inline Creation inside Edit */}
                         <div className="rounded-xl border border-neutral-200 dark:border-neutral-800 bg-neutral-50/70 dark:bg-neutral-950/50 p-3 space-y-2.5">
-                          <p className="text-xs font-extrabold flex items-center gap-1.5">
-                            <Users className="w-3.5 h-3.5 text-[#F75D08]" aria-hidden="true" />
-                            <span>{ow.sessionUsersCreateTitle}</span>
-                          </p>
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <p className="text-xs font-extrabold flex items-center gap-1.5">
+                              <Users className="w-3.5 h-3.5 text-[#F75D08]" aria-hidden="true" />
+                              <span>{ow.sessionUsersCreateTitle}</span>
+                            </p>
+                            <div>
+                              <input
+                                ref={editPreStockInputRef}
+                                type="file"
+                                accept=".xlsx,.xls,.csv"
+                                onChange={(e) => void handleUploadEditSessionPreStock(sess.id, e)}
+                                className="hidden"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => editPreStockInputRef.current?.click()}
+                                className="min-h-[30px] px-2.5 inline-flex items-center gap-1 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 hover:border-[#F75D08] text-[11px] font-bold cursor-pointer"
+                              >
+                                <Upload className="w-3 h-3 text-[#F75D08]" aria-hidden="true" />
+                                <span>{ow.uploadExcelForShelvesBtn}</span>
+                              </button>
+                            </div>
+                          </div>
 
                           {sessionOwnedUsers.length > 0 && (
-                            <div className="space-y-1.5">
-                              {sessionOwnedUsers.map((acc) => (
-                                <div
-                                  key={acc.id}
-                                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 px-3 py-2"
-                                >
-                                  <div className="flex items-center gap-2 text-xs">
-                                    <span className="font-bold">{acc.name}</span>
-                                    <span className="font-mono px-1.5 py-0.5 rounded bg-neutral-100 dark:bg-neutral-800">
-                                      PIN: {acc.pin}
-                                    </span>
-                                    <span className="text-[10px] font-bold text-[#F75D08]">
-                                      {ow.sessionScopedUserBadge}
-                                    </span>
-                                  </div>
-                                  <div className="flex items-center gap-1.5">
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        onSaveTeamAccount({ ...acc, isActive: !acc.isActive })
-                                      }
-                                      className={`min-h-[30px] px-2.5 text-[11px] font-bold rounded-lg border cursor-pointer ${
-                                        acc.isActive
-                                          ? 'border-emerald-300 text-emerald-700 dark:text-emerald-400'
-                                          : 'border-neutral-300 text-neutral-500'
-                                      }`}
-                                    >
-                                      {acc.isActive
-                                        ? locale === 'ar'
-                                          ? 'نشط'
-                                          : 'Active'
-                                        : locale === 'ar'
-                                          ? 'معطّل'
-                                          : 'Disabled'}
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        onDeleteTeamAccount(acc.id);
-                                        setEditAssignedIds((prev) =>
-                                          prev.filter((id) => id !== acc.id)
+                            <div className="space-y-2">
+                              {sessionOwnedUsers.map((acc) => {
+                                const accMode: UserLocationMode =
+                                  acc.locationMode === 'restricted'
+                                    ? 'restricted'
+                                    : 'unrestricted';
+                                const accShelves = acc.assignedShelves || [];
+                                const accExcel = editSessUserStocks[acc.id];
+                                const accHasExcel = Boolean(accExcel && accExcel.items.length > 0);
+                                const accAvailableShelves = accHasExcel
+                                  ? extractUniqueShelves(accExcel.items)
+                                  : editSessShelves;
+                                const accHasSource =
+                                  accHasExcel || editSessMergedSystemItems.length > 0;
+                                return (
+                                  <div
+                                    key={acc.id}
+                                    className="rounded-lg border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-2.5 space-y-2"
+                                  >
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                                        <span className="font-bold">{acc.name}</span>
+                                        <span className="font-mono px-1.5 py-0.5 rounded bg-neutral-100 dark:bg-neutral-800">
+                                          PIN: {acc.pin}
+                                        </span>
+                                        <span className="text-[10px] font-bold text-[#F75D08]">
+                                          {ow.sessionScopedUserBadge}
+                                        </span>
+                                      </div>
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        <div className="grid grid-cols-2 gap-0.5 p-0.5 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950">
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              handleToggleExistingUserLocationMode(
+                                                sess,
+                                                acc,
+                                                'unrestricted'
+                                              )
+                                            }
+                                            className={`px-2 py-1 rounded text-[10px] font-bold cursor-pointer ${
+                                              accMode === 'unrestricted'
+                                                ? 'bg-neutral-900 text-white dark:bg-white dark:text-neutral-950'
+                                                : 'text-neutral-500'
+                                            }`}
+                                          >
+                                            {ow.locationUnrestricted}
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              handleToggleExistingUserLocationMode(
+                                                sess,
+                                                acc,
+                                                'restricted'
+                                              )
+                                            }
+                                            className={`px-2 py-1 rounded text-[10px] font-bold cursor-pointer ${
+                                              accMode === 'restricted'
+                                                ? 'bg-[#F75D08] text-white'
+                                                : 'text-neutral-500'
+                                            }`}
+                                          >
+                                            {ow.locationRestricted}
+                                          </button>
+                                        </div>
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            onSaveTeamAccount({ ...acc, isActive: !acc.isActive })
+                                          }
+                                          className={`min-h-[28px] px-2 text-[11px] font-bold rounded-lg border cursor-pointer ${
+                                            acc.isActive
+                                              ? 'border-emerald-300 text-emerald-700 dark:text-emerald-400'
+                                              : 'border-neutral-300 text-neutral-500'
+                                          }`}
+                                        >
+                                          {acc.isActive
+                                            ? locale === 'ar'
+                                              ? 'نشط'
+                                              : 'Active'
+                                            : locale === 'ar'
+                                              ? 'معطّل'
+                                              : 'Disabled'}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            onDeleteTeamAccount(acc.id);
+                                            setEditAssignedIds((prev) =>
+                                              prev.filter((id) => id !== acc.id)
+                                            );
+                                          }}
+                                          aria-label={ow.deleteSessionBtn}
+                                          className="w-7 h-7 rounded-lg border border-rose-200 text-rose-600 inline-flex items-center justify-center cursor-pointer"
+                                        >
+                                          <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                                        </button>
+                                      </div>
+                                    </div>
+
+                                    {/* Per-User Excel File Picker + Permission in Edit Session */}
+                                    <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                                      <div className="flex flex-wrap items-center gap-2">
+                                        <label className="min-h-[28px] px-2.5 inline-flex items-center gap-1.5 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 hover:border-[#F75D08] text-[11px] font-bold cursor-pointer">
+                                          <FileSpreadsheet
+                                            className="w-3 h-3 text-[#F75D08]"
+                                            aria-hidden="true"
+                                          />
+                                          <span>
+                                            {accHasExcel
+                                              ? ow.replaceUserExcelBtn
+                                              : ow.uploadUserExcelBtn}
+                                          </span>
+                                          <input
+                                            type="file"
+                                            accept=".xlsx,.xls,.csv"
+                                            className="hidden"
+                                            onChange={async (e) => {
+                                              const ds = await parseUserExcelFile(e);
+                                              if (ds) {
+                                                onUploadUserSystemStockForSession?.(
+                                                  sess.id,
+                                                  acc.id,
+                                                  ds.items,
+                                                  ds.fileName
+                                                );
+                                              }
+                                            }}
+                                          />
+                                        </label>
+
+                                        {accHasExcel && (
+                                          <>
+                                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-300 dark:border-emerald-800 text-[10px] font-bold text-emerald-800 dark:text-emerald-300">
+                                              {ow.userExcelAttachedBadge(
+                                                accExcel.items.length,
+                                                accExcel.fileName,
+                                                extractUniqueShelves(accExcel.items).length
+                                              )}
+                                            </span>
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                onUploadUserSystemStockForSession?.(
+                                                  sess.id,
+                                                  acc.id,
+                                                  [],
+                                                  ''
+                                                )
+                                              }
+                                              className="text-[11px] font-bold text-rose-600 hover:underline cursor-pointer"
+                                            >
+                                              {ow.removeUserExcelBtn}
+                                            </button>
+                                          </>
+                                        )}
+                                      </div>
+
+                                      {(() => {
+                                        const accAllowed = Boolean(
+                                          sess.userUploadExcelMap?.[acc.id] ?? acc.canUploadExcel
                                         );
-                                      }}
-                                      aria-label={ow.deleteSessionBtn}
-                                      className="w-7 h-7 rounded-lg border border-rose-200 text-rose-600 inline-flex items-center justify-center cursor-pointer"
-                                    >
-                                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                                    </button>
+                                        return (
+                                          <div className="inline-flex items-center gap-1.5">
+                                            <span className="text-[10px] font-bold text-neutral-600 dark:text-neutral-300">
+                                              {ow.canUploadExcelLabel}:
+                                            </span>
+                                            <div className="grid grid-cols-2 gap-0.5 p-0.5 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950">
+                                              <button
+                                                type="button"
+                                                onClick={() =>
+                                                  handleToggleSessionUserExcelPermission(
+                                                    sess,
+                                                    acc.id,
+                                                    false,
+                                                    acc
+                                                  )
+                                                }
+                                                className={`px-2 py-0.5 rounded text-[10px] font-extrabold cursor-pointer ${
+                                                  !accAllowed
+                                                    ? 'bg-neutral-900 text-white dark:bg-white dark:text-neutral-950'
+                                                    : 'text-neutral-500'
+                                                }`}
+                                              >
+                                                {ow.noLabel}
+                                              </button>
+                                              <button
+                                                type="button"
+                                                onClick={() =>
+                                                  handleToggleSessionUserExcelPermission(
+                                                    sess,
+                                                    acc.id,
+                                                    true,
+                                                    acc
+                                                  )
+                                                }
+                                                className={`px-2 py-0.5 rounded text-[10px] font-extrabold cursor-pointer ${
+                                                  accAllowed
+                                                    ? 'bg-emerald-600 text-white'
+                                                    : 'text-neutral-500'
+                                                }`}
+                                              >
+                                                {ow.yesLabel}
+                                              </button>
+                                            </div>
+                                          </div>
+                                        );
+                                      })()}
+                                    </div>
+
+                                    {accMode === 'restricted' && (
+                                      <div className="rounded-lg border border-amber-200 dark:border-amber-800/60 bg-amber-50/50 dark:bg-amber-950/20 p-2 space-y-1.5">
+                                        {!accHasSource ? (
+                                          <p className="text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                                            {ow.noExcelShelvesNotice}
+                                          </p>
+                                        ) : accAvailableShelves.length === 0 ? (
+                                          <p className="text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                                            {ow.noShelvesInExcelNotice}
+                                          </p>
+                                        ) : (
+                                          <div className="flex flex-wrap gap-1.5">
+                                            {accAvailableShelves.map((shelf) => {
+                                              const picked = accShelves.includes(shelf);
+                                              return (
+                                                <button
+                                                  key={shelf}
+                                                  type="button"
+                                                  onClick={() =>
+                                                    handleToggleExistingUserShelf(
+                                                      sess,
+                                                      acc,
+                                                      shelf
+                                                    )
+                                                  }
+                                                  className={`min-h-[28px] px-2 inline-flex items-center gap-1 rounded-md border text-[11px] font-bold cursor-pointer ${
+                                                    picked
+                                                      ? 'bg-[#F75D08] text-white border-[#F75D08]'
+                                                      : 'bg-white dark:bg-neutral-900 border-neutral-300 dark:border-neutral-700'
+                                                  }`}
+                                                >
+                                                  <MapPin className="w-3 h-3" aria-hidden="true" />
+                                                  <span>{shelf}</span>
+                                                </button>
+                                              );
+                                            })}
+                                          </div>
+                                        )}
+                                      </div>
+                                    )}
                                   </div>
-                                </div>
-                              ))}
+                                );
+                              })}
                             </div>
                           )}
 
-                          <div className="grid grid-cols-1 sm:grid-cols-[1fr_1fr_auto] gap-2 items-center pt-1">
-                            <input
-                              type="text"
-                              value={editNewUserName}
-                              onChange={(e) => setEditNewUserName(e.target.value)}
-                              placeholder={ow.sessionUserNamePlaceholder}
-                              className="min-h-[38px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-xs focus:outline-none focus:border-[#F75D08]"
-                            />
-                            <input
-                              type="text"
-                              dir="ltr"
-                              value={editNewUserPin}
-                              onChange={(e) => setEditNewUserPin(e.target.value)}
-                              placeholder={ow.sessionUserPinPlaceholder}
-                              className="min-h-[38px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-xs font-mono focus:outline-none focus:border-[#F75D08]"
-                            />
-                            <button
-                              type="button"
-                              onClick={() => handleAddInlineUserToSession(sess)}
-                              className="min-h-[38px] px-3 inline-flex items-center justify-center gap-1 rounded-xl bg-[#F75D08] hover:bg-[#e15306] text-white text-xs font-extrabold cursor-pointer"
-                            >
-                              <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-                              <span>{ow.addAndLinkUserBtn}</span>
-                            </button>
+                          <div className="space-y-2 pt-1">
+                            <div className="grid grid-cols-1 lg:grid-cols-[1fr_1fr_auto_auto] gap-2 items-center">
+                              <input
+                                type="text"
+                                value={editNewUserName}
+                                onChange={(e) => setEditNewUserName(e.target.value)}
+                                placeholder={ow.sessionUserNamePlaceholder}
+                                className="min-h-[38px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-xs focus:outline-none focus:border-[#F75D08]"
+                              />
+                              <input
+                                type="text"
+                                dir="ltr"
+                                value={editNewUserPin}
+                                onChange={(e) => setEditNewUserPin(e.target.value)}
+                                placeholder={ow.sessionUserPinPlaceholder}
+                                className="min-h-[38px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-xs font-mono focus:outline-none focus:border-[#F75D08]"
+                              />
+                              <div className="grid grid-cols-2 gap-0.5 p-0.5 rounded-xl border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900">
+                                <button
+                                  type="button"
+                                  onClick={() => setEditNewLocationMode('unrestricted')}
+                                  className={`min-h-[30px] px-2 rounded-lg text-[10px] font-bold cursor-pointer ${
+                                    editNewLocationMode === 'unrestricted'
+                                      ? 'bg-neutral-900 text-white dark:bg-white dark:text-neutral-950'
+                                      : 'text-neutral-500'
+                                  }`}
+                                >
+                                  {ow.locationUnrestricted}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setEditNewLocationMode('restricted')}
+                                  className={`min-h-[30px] px-2 rounded-lg text-[10px] font-bold cursor-pointer ${
+                                    editNewLocationMode === 'restricted'
+                                      ? 'bg-[#F75D08] text-white'
+                                      : 'text-neutral-500'
+                                  }`}
+                                >
+                                  {ow.locationRestricted}
+                                </button>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => handleAddInlineUserToSession(sess)}
+                                className="min-h-[38px] px-3 inline-flex items-center justify-center gap-1 rounded-xl bg-[#F75D08] hover:bg-[#e15306] text-white text-xs font-extrabold cursor-pointer"
+                              >
+                                <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                                <span>{ow.addAndLinkUserBtn}</span>
+                              </button>
+                            </div>
+
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <label className="min-h-[30px] px-2.5 inline-flex items-center gap-1.5 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 hover:border-[#F75D08] text-[11px] font-bold cursor-pointer">
+                                  <FileSpreadsheet
+                                    className="w-3.5 h-3.5 text-[#F75D08]"
+                                    aria-hidden="true"
+                                  />
+                                  <span>
+                                    {editNewUserStock
+                                      ? ow.replaceUserExcelBtn
+                                      : ow.uploadUserExcelBtn}
+                                  </span>
+                                  <input
+                                    type="file"
+                                    accept=".xlsx,.xls,.csv"
+                                    className="hidden"
+                                    onChange={async (e) => {
+                                      const ds = await parseUserExcelFile(e);
+                                      if (ds) setEditNewUserStock(ds);
+                                    }}
+                                  />
+                                </label>
+                                {editNewUserStock && (
+                                  <>
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-300 dark:border-emerald-800 text-[10px] font-bold text-emerald-800 dark:text-emerald-300">
+                                      {ow.userExcelAttachedBadge(
+                                        editNewUserStock.items.length,
+                                        editNewUserStock.fileName,
+                                        extractUniqueShelves(editNewUserStock.items).length
+                                      )}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => setEditNewUserStock(null)}
+                                      className="text-[11px] font-bold text-rose-600 hover:underline cursor-pointer"
+                                    >
+                                      {ow.removeUserExcelBtn}
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+
+                              <div className="inline-flex items-center gap-1.5">
+                                <span className="text-[11px] font-bold text-neutral-600 dark:text-neutral-300">
+                                  {ow.canUploadExcelLabel}:
+                                </span>
+                                <div className="grid grid-cols-2 gap-0.5 p-0.5 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900">
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditNewCanUploadExcel(false)}
+                                    className={`px-2 py-0.5 rounded text-[10px] font-extrabold cursor-pointer ${
+                                      !editNewCanUploadExcel
+                                        ? 'bg-neutral-900 text-white dark:bg-white dark:text-neutral-950'
+                                        : 'text-neutral-500'
+                                    }`}
+                                  >
+                                    {ow.noLabel}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditNewCanUploadExcel(true)}
+                                    className={`px-2 py-0.5 rounded text-[10px] font-extrabold cursor-pointer ${
+                                      editNewCanUploadExcel
+                                        ? 'bg-emerald-600 text-white'
+                                        : 'text-neutral-500'
+                                    }`}
+                                  >
+                                    {ow.yesLabel}
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+
+                            {editNewLocationMode === 'restricted' && (
+                              <div className="rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/50 dark:bg-amber-950/20 p-2.5 space-y-1.5">
+                                {!editNewUserHasSource ? (
+                                  <p className="text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                                    {ow.noExcelShelvesNotice}
+                                  </p>
+                                ) : editNewUserShelves.length === 0 ? (
+                                  <p className="text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                                    {ow.noShelvesInExcelNotice}
+                                  </p>
+                                ) : (
+                                  <div className="flex flex-wrap gap-1.5">
+                                    {editNewUserShelves.map((shelf) => {
+                                      const picked = editNewAssignedShelves.includes(shelf);
+                                      return (
+                                        <button
+                                          key={shelf}
+                                          type="button"
+                                          onClick={() =>
+                                            setEditNewAssignedShelves((prev) =>
+                                              prev.includes(shelf)
+                                                ? prev.filter((s) => s !== shelf)
+                                                : [...prev, shelf]
+                                            )
+                                          }
+                                          className={`min-h-[30px] px-2.5 inline-flex items-center gap-1 rounded-lg border text-xs font-bold cursor-pointer ${
+                                            picked
+                                              ? 'bg-[#F75D08] text-white border-[#F75D08]'
+                                              : 'bg-white dark:bg-neutral-900 border-neutral-300 dark:border-neutral-700'
+                                          }`}
+                                        >
+                                          <MapPin className="w-3 h-3" aria-hidden="true" />
+                                          <span>{shelf}</span>
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+                              </div>
+                            )}
                           </div>
 
                           {assignableGlobalUsers.length > 0 && (
@@ -1277,28 +2391,122 @@ export function OwnerDashboard({
                               <div className="flex flex-wrap gap-2">
                                 {assignableGlobalUsers.map((u) => {
                                   const checked = editAssignedIds.includes(u.id);
+                                  const globalExcel = editSessUserStocks[u.id];
+                                  const globalAcc = teamAccounts.find((a) => a.id === u.id);
+                                  const globalAllowed = Boolean(
+                                    sess.userUploadExcelMap?.[u.id] ?? globalAcc?.canUploadExcel
+                                  );
                                   return (
-                                    <label
+                                    <div
                                       key={u.id}
-                                      className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs font-bold cursor-pointer select-none ${
+                                      className={`inline-flex flex-wrap items-center gap-2 px-3 py-1.5 rounded-xl border text-xs font-bold ${
                                         checked
                                           ? 'bg-[#F75D08]/10 border-[#F75D08] text-[#F75D08]'
                                           : 'bg-white dark:bg-neutral-900 border-neutral-200 dark:border-neutral-700'
                                       }`}
                                     >
-                                      <input
-                                        type="checkbox"
-                                        checked={checked}
-                                        onChange={() => toggleEditUserId(u.id)}
-                                        className="w-3.5 h-3.5 accent-[#F75D08]"
-                                      />
-                                      <span>{u.name}</span>
-                                      {u.pin && (
-                                        <span className="text-[10px] font-mono opacity-75">
-                                          ({u.pin})
-                                        </span>
+                                      <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+                                        <input
+                                          type="checkbox"
+                                          checked={checked}
+                                          onChange={() => toggleEditUserId(u.id)}
+                                          className="w-3.5 h-3.5 accent-[#F75D08]"
+                                        />
+                                        <span>{u.name}</span>
+                                        {u.pin && (
+                                          <span className="text-[10px] font-mono opacity-75">
+                                            ({u.pin})
+                                          </span>
+                                        )}
+                                      </label>
+                                      {checked && (
+                                        <div className="inline-flex flex-wrap items-center gap-2 text-[11px] border-s border-neutral-300 dark:border-neutral-700 ps-2">
+                                          <label className="inline-flex items-center gap-1 text-neutral-800 dark:text-neutral-200 hover:text-[#F75D08] cursor-pointer">
+                                            <FileSpreadsheet
+                                              className="w-3 h-3 text-[#F75D08]"
+                                              aria-hidden="true"
+                                            />
+                                            <span>
+                                              {globalExcel && globalExcel.items.length > 0
+                                                ? globalExcel.fileName
+                                                : ow.uploadUserExcelBtn}
+                                            </span>
+                                            <input
+                                              type="file"
+                                              accept=".xlsx,.xls,.csv"
+                                              className="hidden"
+                                              onChange={async (e) => {
+                                                const ds = await parseUserExcelFile(e);
+                                                if (ds) {
+                                                  onUploadUserSystemStockForSession?.(
+                                                    sess.id,
+                                                    u.id,
+                                                    ds.items,
+                                                    ds.fileName
+                                                  );
+                                                }
+                                              }}
+                                            />
+                                          </label>
+                                          {globalExcel && globalExcel.items.length > 0 && (
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                onUploadUserSystemStockForSession?.(
+                                                  sess.id,
+                                                  u.id,
+                                                  [],
+                                                  ''
+                                                )
+                                              }
+                                              className="text-rose-600 hover:underline cursor-pointer"
+                                            >
+                                              ×
+                                            </button>
+                                          )}
+
+                                          <span className="text-[10px] font-bold text-neutral-600 dark:text-neutral-300">
+                                            {ow.canUploadExcelLabel}:
+                                          </span>
+                                          <div className="inline-grid grid-cols-2 gap-0.5 p-0.5 rounded-md border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900">
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                handleToggleSessionUserExcelPermission(
+                                                  sess,
+                                                  u.id,
+                                                  false
+                                                )
+                                              }
+                                              className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold cursor-pointer ${
+                                                !globalAllowed
+                                                  ? 'bg-neutral-900 text-white dark:bg-white dark:text-neutral-950'
+                                                  : 'text-neutral-500'
+                                              }`}
+                                            >
+                                              {ow.noLabel}
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                handleToggleSessionUserExcelPermission(
+                                                  sess,
+                                                  u.id,
+                                                  true
+                                                )
+                                              }
+                                              className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold cursor-pointer ${
+                                                globalAllowed
+                                                  ? 'bg-emerald-600 text-white'
+                                                  : 'text-neutral-500'
+                                              }`}
+                                            >
+                                              {ow.yesLabel}
+                                            </button>
+                                          </div>
+                                        </div>
                                       )}
-                                    </label>
+                                    </div>
                                   );
                                 })}
                               </div>
@@ -1324,7 +2532,8 @@ export function OwnerDashboard({
                           </button>
                         </div>
                       </div>
-                    )}
+                      );
+                    })()}
                   </div>
                 );
               })}
@@ -1376,38 +2585,71 @@ export function OwnerDashboard({
               <p className="text-xs text-neutral-500">{ow.teamPinSubtitle}</p>
             </div>
 
-            <form onSubmit={handleAddTeamMember} className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
-              <input
-                type="text"
-                value={memberName}
-                onChange={(e) => setMemberName(e.target.value)}
-                placeholder={ow.memberNamePlaceholder}
-                required
-                className="min-h-[44px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-sm"
-              />
-              <input
-                type="text"
-                dir="ltr"
-                value={memberPin}
-                onChange={(e) => setMemberPin(e.target.value)}
-                placeholder={ow.memberPinPlaceholder}
-                required
-                className="min-h-[44px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-sm font-mono"
-              />
-              <select
-                value={memberRole}
-                onChange={(e) => setMemberRole(e.target.value as UserRole)}
-                className="min-h-[44px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-sm"
-              >
-                <option value="counter">{strings.roles.counter}</option>
-                <option value="owner">{strings.roles.owner}</option>
-              </select>
-              <button
-                type="submit"
-                className="min-h-[44px] px-4 rounded-xl bg-[#F75D08] text-white font-bold text-sm cursor-pointer"
-              >
-                {ow.addMemberBtn}
-              </button>
+            <form onSubmit={handleAddTeamMember} className="space-y-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
+                <input
+                  type="text"
+                  value={memberName}
+                  onChange={(e) => setMemberName(e.target.value)}
+                  placeholder={ow.memberNamePlaceholder}
+                  required
+                  className="min-h-[44px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-sm"
+                />
+                <input
+                  type="text"
+                  dir="ltr"
+                  value={memberPin}
+                  onChange={(e) => setMemberPin(e.target.value)}
+                  placeholder={ow.memberPinPlaceholder}
+                  required
+                  className="min-h-[44px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-sm font-mono"
+                />
+                <select
+                  value={memberRole}
+                  onChange={(e) => setMemberRole(e.target.value as UserRole)}
+                  className="min-h-[44px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-sm"
+                >
+                  <option value="counter">{strings.roles.counter}</option>
+                  <option value="owner">{strings.roles.owner}</option>
+                </select>
+                <button
+                  type="submit"
+                  className="min-h-[44px] px-4 rounded-xl bg-[#F75D08] text-white font-bold text-sm cursor-pointer"
+                >
+                  {ow.addMemberBtn}
+                </button>
+              </div>
+              {memberRole === 'counter' && (
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="font-bold text-neutral-600 dark:text-neutral-300">
+                    {ow.canUploadExcelLabel}:
+                  </span>
+                  <div className="inline-grid grid-cols-2 gap-0.5 p-0.5 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950">
+                    <button
+                      type="button"
+                      onClick={() => setMemberCanUploadExcel(false)}
+                      className={`px-3 py-1 rounded-md text-xs font-extrabold cursor-pointer ${
+                        !memberCanUploadExcel
+                          ? 'bg-neutral-900 text-white dark:bg-white dark:text-neutral-950'
+                          : 'text-neutral-500'
+                      }`}
+                    >
+                      {ow.noLabel}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMemberCanUploadExcel(true)}
+                      className={`px-3 py-1 rounded-md text-xs font-extrabold cursor-pointer ${
+                        memberCanUploadExcel
+                          ? 'bg-emerald-600 text-white'
+                          : 'text-neutral-500'
+                      }`}
+                    >
+                      {ow.yesLabel}
+                    </button>
+                  </div>
+                </div>
+              )}
             </form>
 
             <div className="space-y-2">
@@ -1434,7 +2676,42 @@ export function OwnerDashboard({
                       </span>
                     )}
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {acc.role === 'counter' && (
+                      <div className="inline-flex items-center gap-1.5">
+                        <span className="text-[11px] font-bold text-neutral-500">
+                          {ow.canUploadExcelLabel}:
+                        </span>
+                        <div className="inline-grid grid-cols-2 gap-0.5 p-0.5 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onSaveTeamAccount({ ...acc, canUploadExcel: false })
+                            }
+                            className={`px-2 py-0.5 rounded text-[11px] font-extrabold cursor-pointer ${
+                              !acc.canUploadExcel
+                                ? 'bg-neutral-900 text-white dark:bg-white dark:text-neutral-950'
+                                : 'text-neutral-500'
+                            }`}
+                          >
+                            {ow.noLabel}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onSaveTeamAccount({ ...acc, canUploadExcel: true })
+                            }
+                            className={`px-2 py-0.5 rounded text-[11px] font-extrabold cursor-pointer ${
+                              acc.canUploadExcel
+                                ? 'bg-emerald-600 text-white'
+                                : 'text-neutral-500'
+                            }`}
+                          >
+                            {ow.yesLabel}
+                          </button>
+                        </div>
+                      </div>
+                    )}
                     <button
                       type="button"
                       onClick={() => onSaveTeamAccount({ ...acc, isActive: !acc.isActive })}
@@ -1761,11 +3038,7 @@ export function OwnerDashboard({
                     className="w-4 h-4 accent-[#F75D08] cursor-pointer"
                   />
                   <span>
-                    {ow.selectAllLabel} (
-                    {catalogItems.length > filteredCatalog.length && !catalogSearch.trim()
-                      ? `${filteredCatalog.length} / ${catalogItems.length}`
-                      : filteredCatalog.length}
-                    )
+                    {ow.selectAllLabel} ({filteredCatalog.length})
                   </span>
                 </label>
 
@@ -1784,7 +3057,7 @@ export function OwnerDashboard({
 
             <div className="space-y-2 max-h-[420px] overflow-y-auto">
               {filteredCatalog.map((item) => {
-                const checked = selectedBarcodes.includes(item.barcode);
+                const checked = selectedSet.has(item.barcode);
                 return (
                   <div
                     key={item.barcode}

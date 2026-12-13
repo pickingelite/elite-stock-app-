@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged } from 'firebase/auth';
-import { AlertCircle, CheckCircle2, Info, X } from 'lucide-react';
+import { AlertCircle, Bell, CheckCircle2, Info, X } from 'lucide-react';
 import { AppHeader } from './components/AppHeader';
 import { ComparisonTab, SessionComparisonDataset } from './components/ComparisonTab';
 import { LoginScreen } from './components/LoginScreen';
@@ -13,16 +13,20 @@ import {
   AppTab,
   AppUser,
   CatalogItem,
+  ComparisonReview,
   CountedItem,
   Locale,
   OwnerInvite,
   ProductCategory,
+  StocktakeNotification,
   StocktakeSession,
   SyncStatus,
   SystemStockItem,
   ThemeMode,
   UnknownItemMode,
+  UserLocationMode,
   UserRole,
+  UserSystemStockDataset,
 } from './types/stocktaking';
 import {
   deleteCatalogItemsByBarcodes,
@@ -32,6 +36,7 @@ import {
 } from './utils/catalogDb';
 import {
   batchDeleteCatalogFromCloud,
+  batchDeleteCountedItemsCloud,
   batchWriteCatalogToCloud,
   deleteOwnerInviteCloud,
   fetchSessionDataFromCloud,
@@ -43,8 +48,10 @@ import {
   subscribeToCategories,
   subscribeToOwnerInvites,
   subscribeToSessionItems,
+  subscribeToSessionReviews,
   subscribeToSessions,
-  subscribeToSessionSystemStock,
+  subscribeToSessionSystemAll,
+  subscribeToStocktakeNotifications,
   subscribeToTeamAccounts,
   syncOrQueueMutation,
   upsertOwnerInviteCloud,
@@ -63,8 +70,11 @@ import {
   loadCurrentUser,
   loadLocale,
   loadSessionItems,
+  loadSessionReviews,
   loadSessions,
   loadSessionSystemStock,
+  loadSessionUserSystemStocks,
+  loadStocktakeNotifications,
   loadTeamAccounts,
   loadTheme,
   removeSessionStorage,
@@ -74,8 +84,11 @@ import {
   saveCurrentUser,
   saveLocale,
   saveSessionItems,
+  saveSessionReviews,
   saveSessions,
   saveSessionSystemStock,
+  saveSessionUserSystemStocks,
+  saveStocktakeNotifications,
   saveTeamAccounts,
   saveTheme,
 } from './utils/storage';
@@ -110,6 +123,18 @@ export default function App() {
   const [systemFileName, setSystemFileName] = useState<string>(
     () => loadSessionSystemStock(loadActiveSessionId()).fileName
   );
+  const [systemUploadedAtMs, setSystemUploadedAtMs] = useState<number | undefined>(
+    () => loadSessionSystemStock(loadActiveSessionId()).uploadedAtMs
+  );
+  const [userSystemStocks, setUserSystemStocks] = useState<
+    Record<string, UserSystemStockDataset>
+  >(() => loadSessionUserSystemStocks(loadActiveSessionId()));
+  const [sessionReviews, setSessionReviews] = useState<Record<string, ComparisonReview>>(
+    () => loadSessionReviews(loadActiveSessionId())
+  );
+  const [notifications, setNotifications] = useState<StocktakeNotification[]>(() =>
+    loadStocktakeNotifications()
+  );
 
   const [isOnline, setIsOnline] = useState<boolean>(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true
@@ -127,6 +152,16 @@ export default function App() {
   const toastTimer = useRef<number | null>(null);
   const inFlightCatalogUpsertsRef = useRef<Map<string, CatalogItem>>(new Map());
   const inFlightCatalogDeletesRef = useRef<Set<string>>(new Set());
+  const inFlightBaselineStockRef = useRef<
+    Map<string, { fileName: string; items: SystemStockItem[]; uploadedAtMs?: number }>
+  >(new Map());
+  const inFlightUserStockRef = useRef<
+    Map<string, Record<string, UserSystemStockDataset | null>>
+  >(new Map());
+  const seenNotifIdsRef = useRef<Set<string>>(
+    new Set(loadStocktakeNotifications().map((n) => n.id))
+  );
+  const hasNotifSnapshotRef = useRef<boolean>(false);
 
   const strings = STOCKTAKING_STRINGS[locale];
 
@@ -163,6 +198,7 @@ export default function App() {
   useEffect(() => saveCategories(categories), [categories]);
   useEffect(() => saveSessions(sessions), [sessions]);
   useEffect(() => saveActiveSessionId(activeSessionId), [activeSessionId]);
+  useEffect(() => saveStocktakeNotifications(notifications), [notifications]);
 
   // Network & Firebase Auth readiness (ensure anonymous session on login screen too for live store preview)
   useEffect(() => {
@@ -251,12 +287,18 @@ export default function App() {
       setCountedItems([]);
       setSystemStock([]);
       setSystemFileName('');
+      setSystemUploadedAtMs(undefined);
+      setUserSystemStocks({});
+      setSessionReviews({});
       return;
     }
     setCountedItems(loadSessionItems(effectiveActiveSessionId));
     const localSys = loadSessionSystemStock(effectiveActiveSessionId);
     setSystemStock(localSys.items);
     setSystemFileName(localSys.fileName);
+    setSystemUploadedAtMs(localSys.uploadedAtMs);
+    setUserSystemStocks(loadSessionUserSystemStocks(effectiveActiveSessionId));
+    setSessionReviews(loadSessionReviews(effectiveActiveSessionId));
   }, [effectiveActiveSessionId]);
 
   // Subscribe to global Firestore collections when signed in
@@ -301,6 +343,7 @@ export default function App() {
     let unsubCats: (() => void) | undefined;
     let unsubCatalog: (() => void) | undefined;
     let unsubInvites: (() => void) | undefined;
+    let unsubNotifications: (() => void) | undefined;
 
     if (currentUser) {
       unsubCats = subscribeToCategories((cloudCats) => {
@@ -349,6 +392,45 @@ export default function App() {
           auth.currentUser?.emailVerified
       );
       unsubInvites = subscribeToOwnerInvites(isVerifiedOwner, setOwnerInvites);
+
+      if (currentUser.role === 'owner') {
+        unsubNotifications = subscribeToStocktakeNotifications(true, (cloudNotifs) => {
+          const pending = getPendingOutbox();
+          const map = new Map<string, StocktakeNotification>();
+          if (!auth.currentUser?.emailVerified) {
+            for (const localN of loadStocktakeNotifications()) {
+              map.set(localN.id, localN);
+            }
+          }
+          for (const n of cloudNotifs) map.set(n.id, n);
+          for (const mut of pending) {
+            if (mut.type === 'upsert-notification') {
+              const n = mut.payload as StocktakeNotification;
+              map.set(n.id, n);
+            } else if (mut.type === 'mark-notification-read') {
+              const existing = map.get(mut.docId);
+              if (existing) map.set(mut.docId, { ...existing, readByOwner: true });
+            }
+          }
+          const merged = Array.from(map.values())
+            .sort((a, b) => b.completedAtMs - a.completedAtMs)
+            .slice(0, 120);
+
+          const newlyArrived = merged.filter(
+            (n) => !n.readByOwner && !seenNotifIdsRef.current.has(n.id)
+          );
+          for (const n of merged) seenNotifIdsRef.current.add(n.id);
+          if (newlyArrived.length > 0 && (hasNotifSnapshotRef.current || Date.now() - newlyArrived[0].completedAtMs < 120000)) {
+            const latest = newlyArrived[0];
+            notify(
+              strings.header.completedBannerText(latest.userName, latest.storeName),
+              'success'
+            );
+          }
+          hasNotifSnapshotRef.current = true;
+          setNotifications(merged);
+        });
+      }
     }
 
     return () => {
@@ -357,8 +439,9 @@ export default function App() {
       unsubCats?.();
       unsubCatalog?.();
       unsubInvites?.();
+      unsubNotifications?.();
     };
-  }, [authUid, currentUser]);
+  }, [authUid, currentUser, notify, strings.header]);
 
   // Subscribe to effective active session's counted items & pre-stocktake system stock
   useEffect(() => {
@@ -383,19 +466,122 @@ export default function App() {
       saveSessionItems(effectiveActiveSessionId, merged);
     });
 
-    const unsubSys = subscribeToSessionSystemStock(effectiveActiveSessionId, (data) => {
-      if (data.items.length > 0 || data.fileName) {
-        setSystemStock(data.items);
-        setSystemFileName(data.fileName);
-        saveSessionSystemStock(effectiveActiveSessionId, data.fileName, data.items);
+    const unsubSys = subscribeToSessionSystemAll(effectiveActiveSessionId, (data) => {
+      const pending = getPendingOutbox().filter(
+        (m) => m.sessionId === effectiveActiveSessionId
+      );
+      const inFlightBase = inFlightBaselineStockRef.current.get(effectiveActiveSessionId);
+      const inFlightUsers = inFlightUserStockRef.current.get(effectiveActiveSessionId);
+
+      let nextSysItems = data.items;
+      let nextSysFile = data.fileName;
+      let nextSysUploadedAtMs = data.baselineUploadedAtMs;
+      let hasAuthoritativeBaseOverride = false;
+
+      if (inFlightBase) {
+        nextSysItems = inFlightBase.items;
+        nextSysFile = inFlightBase.fileName;
+        nextSysUploadedAtMs = inFlightBase.uploadedAtMs;
+        hasAuthoritativeBaseOverride = true;
       }
+
+      const pendingBase = pending.filter((m) => m.type === 'upsert-system-stock').pop();
+      if (pendingBase) {
+        const p = pendingBase.payload as {
+          fileName: string;
+          items: SystemStockItem[];
+          uploadedAtMs?: number;
+        };
+        nextSysItems = p.items;
+        nextSysFile = p.fileName;
+        nextSysUploadedAtMs = p.uploadedAtMs;
+        hasAuthoritativeBaseOverride = true;
+      }
+
+      if (nextSysItems.length > 0 || nextSysFile) {
+        setSystemStock(nextSysItems);
+        setSystemFileName(nextSysFile);
+        setSystemUploadedAtMs(nextSysUploadedAtMs);
+        saveSessionSystemStock(
+          effectiveActiveSessionId,
+          nextSysFile,
+          nextSysItems,
+          nextSysUploadedAtMs
+        );
+      } else if (!data.fromCache || hasAuthoritativeBaseOverride) {
+        setSystemStock([]);
+        setSystemFileName('');
+        setSystemUploadedAtMs(undefined);
+        saveSessionSystemStock(effectiveActiveSessionId, '', []);
+      }
+
+      const localUserStocks = loadSessionUserSystemStocks(effectiveActiveSessionId);
+      const nextUserStocks: Record<string, UserSystemStockDataset> =
+        data.fromCache && Object.keys(data.userSystemStocks).length === 0
+          ? { ...localUserStocks }
+          : { ...data.userSystemStocks };
+
+      if (inFlightUsers) {
+        for (const [uidKey, ds] of Object.entries(inFlightUsers)) {
+          if (ds && (ds.items.length > 0 || ds.fileName)) {
+            nextUserStocks[uidKey] = ds;
+          } else {
+            delete nextUserStocks[uidKey];
+          }
+        }
+      }
+
+      for (const mut of pending) {
+        if (mut.type === 'upsert-user-system-stock') {
+          const p = mut.payload as {
+            targetUserId?: string;
+            userId?: string;
+            fileName: string;
+            items: SystemStockItem[];
+            uploadedAtMs?: number;
+          };
+          const targetUid = p.targetUserId || p.userId || '';
+          if (targetUid) {
+            if (p.items.length > 0) {
+              nextUserStocks[targetUid] = {
+                fileName: p.fileName,
+                items: p.items,
+                ...(typeof p.uploadedAtMs === 'number' ? { uploadedAtMs: p.uploadedAtMs } : {}),
+              };
+            } else {
+              delete nextUserStocks[targetUid];
+            }
+          }
+        }
+      }
+      setUserSystemStocks(nextUserStocks);
+      saveSessionUserSystemStocks(effectiveActiveSessionId, nextUserStocks);
     });
+
+    let unsubReviews: (() => void) | undefined;
+    if (currentUser?.role === 'owner') {
+      unsubReviews = subscribeToSessionReviews(effectiveActiveSessionId, (cloudReviews) => {
+        const pending = getPendingOutbox().filter(
+          (m) =>
+            m.sessionId === effectiveActiveSessionId &&
+            m.type === 'upsert-comparison-review'
+        );
+        const merged: Record<string, ComparisonReview> = { ...cloudReviews };
+        for (const mut of pending) {
+          const rev = mut.payload as ComparisonReview;
+          if (rev?.rowKey) merged[rev.rowKey] = rev;
+        }
+        setSessionReviews(merged);
+        saveSessionReviews(effectiveActiveSessionId, merged);
+      });
+    }
 
     return () => {
       unsubItems();
       unsubSys();
+      unsubReviews?.();
     };
-  }, [authUid, effectiveActiveSessionId]);
+  }, [authUid, effectiveActiveSessionId, currentUser?.role]);
 
   const loadAllSessionsForComparison = useCallback(async () => {
     const scopeSessions =
@@ -414,10 +600,13 @@ export default function App() {
       if (s.id === effectiveActiveSessionId) continue;
       const localItems = loadSessionItems(s.id);
       const localSys = loadSessionSystemStock(s.id);
+      const localUserSys = loadSessionUserSystemStocks(s.id);
       localSnapshot[s.id] = {
         countedItems: localItems,
         systemStock: localSys.items,
         systemFileName: localSys.fileName || s.systemFileName || '',
+        userSystemStocks: localUserSys,
+        reviews: currentUser.role === 'owner' ? loadSessionReviews(s.id) : {},
       };
     }
     setOtherSessionsData(localSnapshot);
@@ -426,12 +615,13 @@ export default function App() {
 
     setIsLoadingAllStores(true);
     try {
+      const includeReviews = currentUser.role === 'owner';
       const results = await Promise.all(
         scopeSessions
           .filter((s) => s.id !== effectiveActiveSessionId)
           .map(async (s) => {
             try {
-              const cloud = await fetchSessionDataFromCloud(s.id);
+              const cloud = await fetchSessionDataFromCloud(s.id, includeReviews);
               const pending = pendingAll.filter((m) => m.sessionId === s.id);
               const itemMap = new Map<string, CountedItem>();
               for (const it of cloud.items) itemMap.set(it.id, it);
@@ -471,12 +661,51 @@ export default function App() {
                 }
               }
 
+              const mergedUserStocks: Record<string, UserSystemStockDataset> = {
+                ...cloud.userSystemStocks,
+              };
+              for (const mut of pending) {
+                if (mut.type === 'upsert-user-system-stock') {
+                  const p = mut.payload as {
+                    targetUserId: string;
+                    fileName: string;
+                    items: SystemStockItem[];
+                  };
+                  if (p.targetUserId) {
+                    if (p.items.length > 0) {
+                      mergedUserStocks[p.targetUserId] = {
+                        fileName: p.fileName,
+                        items: p.items,
+                      };
+                    } else {
+                      delete mergedUserStocks[p.targetUserId];
+                    }
+                  }
+                }
+              }
+              saveSessionUserSystemStocks(s.id, mergedUserStocks);
+
+              const mergedReviews: Record<string, ComparisonReview> = includeReviews
+                ? { ...cloud.reviews }
+                : {};
+              if (includeReviews) {
+                for (const mut of pending) {
+                  if (mut.type === 'upsert-comparison-review') {
+                    const rev = mut.payload as ComparisonReview;
+                    if (rev?.rowKey) mergedReviews[rev.rowKey] = rev;
+                  }
+                }
+                saveSessionReviews(s.id, mergedReviews);
+              }
+
               return [
                 s.id,
                 {
                   countedItems: mergedItems,
                   systemStock: sysStock,
                   systemFileName: sysFile,
+                  userSystemStocks: mergedUserStocks,
+                  reviews: mergedReviews,
                 },
               ] as const;
             } catch {
@@ -487,6 +716,8 @@ export default function App() {
                   countedItems: loadSessionItems(s.id),
                   systemStock: fallbackLocal.items,
                   systemFileName: fallbackLocal.fileName || s.systemFileName || '',
+                  userSystemStocks: loadSessionUserSystemStocks(s.id),
+                  reviews: includeReviews ? loadSessionReviews(s.id) : {},
                 },
               ] as const;
             }
@@ -507,7 +738,9 @@ export default function App() {
     if (!currentUser) return;
     if (
       (currentUser.role === 'owner' &&
-        (activeTab === 'comparison' || activeTab === 'quick-count')) ||
+        (activeTab === 'comparison' ||
+          activeTab === 'quick-count' ||
+          activeTab === 'owner')) ||
       (currentUser.role === 'counter' &&
         activeTab === 'quick-count' &&
         visibleSessions.length > 1)
@@ -530,6 +763,8 @@ export default function App() {
         countedItems,
         systemStock,
         systemFileName,
+        userSystemStocks,
+        reviews: sessionReviews,
       };
     }
     return merged;
@@ -539,6 +774,8 @@ export default function App() {
     countedItems,
     systemStock,
     systemFileName,
+    userSystemStocks,
+    sessionReviews,
   ]);
 
   // Handlers
@@ -553,28 +790,80 @@ export default function App() {
     }
   };
 
-  const handleCreateSession = (payload: {
+  const handleCreateSession = async (payload: {
     clientName: string;
     requireExpiryDate: boolean;
     unknownItemMode: UnknownItemMode;
     defaultCategory: string;
     assignedUserIds: string[];
     assignedUserNames: string[];
-    newUsers: Array<{ name: string; pin: string; role: UserRole }>;
+    newUsers: Array<{
+      name: string;
+      pin: string;
+      role: UserRole;
+      locationMode: UserLocationMode;
+      assignedShelves: string[];
+      canUploadExcel: boolean;
+      dedicatedStock?: UserSystemStockDataset;
+    }>;
+    assignedUserStocks?: Record<string, UserSystemStockDataset>;
+    assignedUserUploadExcel?: Record<string, boolean>;
+    initialSystemStock?: { fileName: string; items: SystemStockItem[] };
   }) => {
     if (!currentUser) return;
     const now = Date.now();
     const sessionId = `sess_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
 
-    const createdUsers: AppUser[] = payload.newUsers.map((u, idx) => ({
-      id: `team_${now.toString(36)}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
-      name: u.name.trim(),
-      pin: u.pin.trim(),
-      role: u.role || 'counter',
-      isActive: true,
-      sessionId,
-      createdAt: now + idx,
-    }));
+    const userStocksMap: Record<string, UserSystemStockDataset> = {};
+    const userFileMap: Record<string, string> = {};
+    const userUploadExcelMap: Record<string, boolean> = {};
+
+    const createdUsers: AppUser[] = payload.newUsers.map((u, idx) => {
+      const cleanedShelves =
+        u.locationMode === 'restricted'
+          ? Array.from(new Set(u.assignedShelves.map((s) => s.trim()).filter(Boolean)))
+          : [];
+      const userId = `team_${now.toString(36)}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
+      if (u.dedicatedStock && u.dedicatedStock.items.length > 0) {
+        userStocksMap[userId] = { ...u.dedicatedStock, uploadedAtMs: now };
+        userFileMap[userId] = u.dedicatedStock.fileName;
+      }
+      userUploadExcelMap[userId] = Boolean(u.canUploadExcel);
+      return {
+        id: userId,
+        name: u.name.trim(),
+        pin: u.pin.trim(),
+        role: u.role || 'counter',
+        isActive: true,
+        sessionId,
+        locationMode: u.locationMode || 'unrestricted',
+        assignedShelves: cleanedShelves,
+        canUploadExcel: Boolean(u.canUploadExcel),
+        createdAt: now + idx,
+      };
+    });
+
+    if (payload.assignedUserStocks) {
+      for (const [uid, ds] of Object.entries(payload.assignedUserStocks)) {
+        if (ds && ds.items.length > 0) {
+          userStocksMap[uid] = { ...ds, uploadedAtMs: now };
+          userFileMap[uid] = ds.fileName;
+        }
+      }
+    }
+
+    if (payload.assignedUserUploadExcel) {
+      for (const [uid, allowed] of Object.entries(payload.assignedUserUploadExcel)) {
+        userUploadExcelMap[uid] = Boolean(allowed);
+      }
+    }
+
+    const userShelfMap: Record<string, string[]> = {};
+    for (const acc of createdUsers) {
+      if (acc.locationMode === 'restricted' && (acc.assignedShelves?.length || 0) > 0) {
+        userShelfMap[acc.id] = acc.assignedShelves!;
+      }
+    }
 
     const combinedIds = Array.from(
       new Set([...payload.assignedUserIds, ...createdUsers.map((u) => u.id)])
@@ -582,6 +871,10 @@ export default function App() {
     const combinedNames = Array.from(
       new Set([...payload.assignedUserNames, ...createdUsers.map((u) => u.name)])
     );
+
+    const attachedItems = payload.initialSystemStock?.items ?? [];
+    const attachedFileName =
+      attachedItems.length > 0 ? payload.initialSystemStock?.fileName || '' : '';
 
     const newSession: StocktakeSession = {
       id: sessionId,
@@ -595,30 +888,39 @@ export default function App() {
       expiresAt: null,
       ownerId: auth.currentUser?.uid || currentUser.id,
       createdByName: currentUser.name,
-      systemFileName: '',
+      systemFileName: attachedFileName,
       assignedUserIds: combinedIds,
       assignedUserNames: combinedNames,
+      ...(Object.keys(userShelfMap).length > 0 ? { userShelfMap } : {}),
+      ...(Object.keys(userFileMap).length > 0 ? { userFileMap } : {}),
+      ...(Object.keys(userUploadExcelMap).length > 0 ? { userUploadExcelMap } : {}),
       updatedAt: now,
     };
 
     if (createdUsers.length > 0) {
       setTeamAccounts((prev) => [...prev, ...createdUsers]);
-      for (const acc of createdUsers) {
-        void syncOrQueueMutation({
-          type: 'upsert-team-account',
-          docId: acc.id,
-          payload: acc,
-        });
-      }
+    }
+
+    if (attachedItems.length > 0) {
+      inFlightBaselineStockRef.current.set(sessionId, {
+        fileName: attachedFileName,
+        items: attachedItems,
+        uploadedAtMs: now,
+      });
+      saveSessionSystemStock(sessionId, attachedFileName, attachedItems, now);
+      setSystemStock(attachedItems);
+      setSystemFileName(attachedFileName);
+      setSystemUploadedAtMs(now);
+    }
+
+    if (Object.keys(userStocksMap).length > 0) {
+      inFlightUserStockRef.current.set(sessionId, { ...userStocksMap });
+      saveSessionUserSystemStocks(sessionId, userStocksMap);
+      setUserSystemStocks(userStocksMap);
     }
 
     setSessions((prev) => [newSession, ...prev]);
     setActiveSessionId(newSession.id);
-    void syncOrQueueMutation({
-      type: 'upsert-session',
-      docId: newSession.id,
-      payload: newSession,
-    }).then(() => void runFlush());
     notify(
       createdUsers.length > 0
         ? locale === 'ar'
@@ -629,6 +931,62 @@ export default function App() {
           : `Created session: ${newSession.clientName}`,
       'success'
     );
+
+    try {
+      // Ensure parent session doc exists in Firestore before subcollection writes (rules check exists(session))
+      await syncOrQueueMutation({
+        type: 'upsert-session',
+        docId: newSession.id,
+        payload: newSession,
+      });
+
+      const followUpWrites: Promise<boolean>[] = [];
+      for (const acc of createdUsers) {
+        followUpWrites.push(
+          syncOrQueueMutation({
+            type: 'upsert-team-account',
+            docId: acc.id,
+            payload: acc,
+          })
+        );
+      }
+      if (attachedItems.length > 0) {
+        followUpWrites.push(
+          syncOrQueueMutation({
+            type: 'upsert-system-stock',
+            sessionId,
+            docId: 'baseline',
+            payload: {
+              sessionId,
+              fileName: attachedFileName,
+              items: attachedItems,
+              uploadedAtMs: now,
+            },
+          })
+        );
+      }
+      for (const [targetUid, ds] of Object.entries(userStocksMap)) {
+        followUpWrites.push(
+          syncOrQueueMutation({
+            type: 'upsert-user-system-stock',
+            sessionId,
+            docId: `user_${targetUid}`,
+            payload: {
+              sessionId,
+              targetUserId: targetUid,
+              fileName: ds.fileName,
+              items: ds.items,
+              uploadedAtMs: ds.uploadedAtMs ?? now,
+            },
+          })
+        );
+      }
+      await Promise.all(followUpWrites);
+      await runFlush();
+    } finally {
+      inFlightBaselineStockRef.current.delete(sessionId);
+      inFlightUserStockRef.current.delete(sessionId);
+    }
   };
 
   const handleUpdateSession = (updatedSession: StocktakeSession) => {
@@ -712,17 +1070,24 @@ export default function App() {
     }).then(() => void runFlush());
   };
 
-  const handleUploadSystemStockForSession = (
+  const handleUploadSystemStockForSession = async (
     targetSessionId: string,
     items: SystemStockItem[],
     fileName: string
   ) => {
     if (!targetSessionId) return;
-    saveSessionSystemStock(targetSessionId, fileName, items);
+    const uploadedAt = Date.now();
+    inFlightBaselineStockRef.current.set(targetSessionId, {
+      fileName,
+      items,
+      uploadedAtMs: uploadedAt,
+    });
+    saveSessionSystemStock(targetSessionId, fileName, items, uploadedAt);
 
     if (targetSessionId === effectiveActiveSessionId) {
       setSystemStock(items);
       setSystemFileName(fileName);
+      setSystemUploadedAtMs(uploadedAt);
     }
     setOtherSessionsData((prev) => {
       const existing = prev[targetSessionId] || {
@@ -740,35 +1105,44 @@ export default function App() {
       };
     });
 
-    const targetSess = sessions.find((s) => s.id === targetSessionId);
-    if (targetSess) {
-      const updatedSession: StocktakeSession = {
-        ...targetSess,
-        systemFileName: fileName,
-        updatedAt: Date.now(),
-      };
-      setSessions((prev) => prev.map((s) => (s.id === updatedSession.id ? updatedSession : s)));
-      void syncOrQueueMutation({
-        type: 'upsert-session',
-        docId: updatedSession.id,
-        payload: updatedSession,
-      });
-    }
+    try {
+      const targetSess = sessions.find((s) => s.id === targetSessionId);
+      if (targetSess) {
+        const updatedSession: StocktakeSession = {
+          ...targetSess,
+          systemFileName: fileName,
+          updatedAt: uploadedAt,
+        };
+        setSessions((prev) =>
+          prev.map((s) => (s.id === updatedSession.id ? updatedSession : s))
+        );
+        await syncOrQueueMutation({
+          type: 'upsert-session',
+          docId: updatedSession.id,
+          payload: updatedSession,
+        });
+      }
 
-    void syncOrQueueMutation({
-      type: 'upsert-system-stock',
-      sessionId: targetSessionId,
-      docId: 'baseline',
-      payload: { sessionId: targetSessionId, fileName, items },
-    }).then(() => void runFlush());
+      await syncOrQueueMutation({
+        type: 'upsert-system-stock',
+        sessionId: targetSessionId,
+        docId: 'baseline',
+        payload: { sessionId: targetSessionId, fileName, items, uploadedAtMs: uploadedAt },
+      });
+      await runFlush();
+    } finally {
+      inFlightBaselineStockRef.current.delete(targetSessionId);
+    }
   };
 
-  const handleClearSystemStockForSession = (targetSessionId: string) => {
+  const handleClearSystemStockForSession = async (targetSessionId: string) => {
     if (!targetSessionId) return;
+    inFlightBaselineStockRef.current.set(targetSessionId, { fileName: '', items: [] });
     saveSessionSystemStock(targetSessionId, '', []);
     if (targetSessionId === effectiveActiveSessionId) {
       setSystemStock([]);
       setSystemFileName('');
+      setSystemUploadedAtMs(undefined);
     }
     setOtherSessionsData((prev) => {
       const existing = prev[targetSessionId];
@@ -783,27 +1157,128 @@ export default function App() {
       };
     });
 
-    const targetSess = sessions.find((s) => s.id === targetSessionId);
-    if (targetSess) {
-      const updatedSession: StocktakeSession = {
-        ...targetSess,
-        systemFileName: '',
-        updatedAt: Date.now(),
-      };
-      setSessions((prev) => prev.map((s) => (s.id === updatedSession.id ? updatedSession : s)));
-      void syncOrQueueMutation({
-        type: 'upsert-session',
-        docId: updatedSession.id,
-        payload: updatedSession,
-      });
-    }
+    try {
+      const targetSess = sessions.find((s) => s.id === targetSessionId);
+      if (targetSess) {
+        const updatedSession: StocktakeSession = {
+          ...targetSess,
+          systemFileName: '',
+          updatedAt: Date.now(),
+        };
+        setSessions((prev) =>
+          prev.map((s) => (s.id === updatedSession.id ? updatedSession : s))
+        );
+        await syncOrQueueMutation({
+          type: 'upsert-session',
+          docId: updatedSession.id,
+          payload: updatedSession,
+        });
+      }
 
-    void syncOrQueueMutation({
-      type: 'upsert-system-stock',
-      sessionId: targetSessionId,
-      docId: 'baseline',
-      payload: { sessionId: targetSessionId, fileName: '', items: [] },
-    }).then(() => void runFlush());
+      await syncOrQueueMutation({
+        type: 'upsert-system-stock',
+        sessionId: targetSessionId,
+        docId: 'baseline',
+        payload: { sessionId: targetSessionId, fileName: '', items: [] },
+      });
+      await runFlush();
+    } finally {
+      inFlightBaselineStockRef.current.delete(targetSessionId);
+    }
+  };
+
+  const handleUploadUserSystemStockForSession = async (
+    targetSessionId: string,
+    targetUserId: string,
+    items: SystemStockItem[],
+    fileName: string
+  ) => {
+    if (!targetSessionId || !targetUserId) return;
+    const uploadedAt = Date.now();
+    const prevInFlight = inFlightUserStockRef.current.get(targetSessionId) || {};
+    inFlightUserStockRef.current.set(targetSessionId, {
+      ...prevInFlight,
+      [targetUserId]: items.length > 0 ? { fileName, items, uploadedAtMs: uploadedAt } : null,
+    });
+
+    const currentMap = loadSessionUserSystemStocks(targetSessionId);
+    const nextMap: Record<string, UserSystemStockDataset> = { ...currentMap };
+    if (items.length > 0) {
+      nextMap[targetUserId] = { fileName, items, uploadedAtMs: uploadedAt };
+    } else {
+      delete nextMap[targetUserId];
+    }
+    saveSessionUserSystemStocks(targetSessionId, nextMap);
+
+    if (targetSessionId === effectiveActiveSessionId) {
+      setUserSystemStocks(nextMap);
+    }
+    setOtherSessionsData((prev) => {
+      const existing = prev[targetSessionId] || {
+        countedItems: loadSessionItems(targetSessionId),
+        systemStock: loadSessionSystemStock(targetSessionId).items,
+        systemFileName: loadSessionSystemStock(targetSessionId).fileName,
+      };
+      return {
+        ...prev,
+        [targetSessionId]: {
+          ...existing,
+          userSystemStocks: nextMap,
+        },
+      };
+    });
+
+    try {
+      const targetSess = sessions.find((s) => s.id === targetSessionId);
+      if (targetSess) {
+        const nextFileMap = { ...(targetSess.userFileMap || {}) };
+        if (items.length > 0 && fileName) {
+          nextFileMap[targetUserId] = fileName;
+        } else {
+          delete nextFileMap[targetUserId];
+        }
+        const updatedSession: StocktakeSession = {
+          ...targetSess,
+          userFileMap: nextFileMap,
+          updatedAt: uploadedAt,
+        };
+        setSessions((prev) =>
+          prev.map((s) => (s.id === updatedSession.id ? updatedSession : s))
+        );
+        const canMutateSessionDoc =
+          currentUser?.role === 'owner' ||
+          (auth.currentUser?.uid && targetSess.ownerId === auth.currentUser.uid);
+        if (canMutateSessionDoc) {
+          await syncOrQueueMutation({
+            type: 'upsert-session',
+            docId: updatedSession.id,
+            payload: updatedSession,
+          });
+        }
+      }
+
+      await syncOrQueueMutation({
+        type: 'upsert-user-system-stock',
+        sessionId: targetSessionId,
+        docId: `user_${targetUserId}`,
+        payload: {
+          sessionId: targetSessionId,
+          targetUserId,
+          fileName,
+          items,
+          ...(items.length > 0 ? { uploadedAtMs: uploadedAt } : {}),
+        },
+      });
+      await runFlush();
+    } finally {
+      const cur = inFlightUserStockRef.current.get(targetSessionId);
+      if (cur) {
+        delete cur[targetUserId];
+        if (Object.keys(cur).length === 0) {
+          inFlightUserStockRef.current.delete(targetSessionId);
+        }
+      }
+    }
   };
 
   const handleUploadSystemStock = (items: SystemStockItem[], fileName: string) => {
@@ -898,6 +1373,80 @@ export default function App() {
       docId: itemId,
       payload: null,
     }).then(() => void runFlush());
+  };
+
+  const handleDeleteCountedItemsBatch = async (
+    targets: Array<{ id: string; sessionId: string }>
+  ) => {
+    if (targets.length === 0) return;
+    const idsBySession = new Map<string, Set<string>>();
+    for (const t of targets) {
+      const sId = t.sessionId || effectiveActiveSessionId;
+      if (!sId || !t.id) continue;
+      let set = idsBySession.get(sId);
+      if (!set) {
+        set = new Set<string>();
+        idsBySession.set(sId, set);
+      }
+      set.add(t.id);
+    }
+    if (idsBySession.size === 0) return;
+
+    const activeIdsToRemove = idsBySession.get(effectiveActiveSessionId);
+    if (activeIdsToRemove && activeIdsToRemove.size > 0) {
+      setCountedItems((prev) => {
+        const next = prev.filter((i) => !activeIdsToRemove.has(i.id));
+        saveSessionItems(effectiveActiveSessionId, next);
+        return next;
+      });
+    }
+
+    const otherEntries = Array.from(idsBySession.entries()).filter(
+      ([sId]) => sId !== effectiveActiveSessionId
+    );
+    if (otherEntries.length > 0) {
+      setOtherSessionsData((prev) => {
+        const next = { ...prev };
+        for (const [sId, idSet] of otherEntries) {
+          const existingDs = next[sId];
+          const baseItems = existingDs
+            ? existingDs.countedItems
+            : loadSessionItems(sId);
+          const filtered = baseItems.filter((i) => !idSet.has(i.id));
+          saveSessionItems(sId, filtered);
+          if (existingDs) {
+            next[sId] = { ...existingDs, countedItems: filtered };
+          }
+        }
+        return next;
+      });
+    }
+
+    const cloudTargets: Array<{ sessionId: string; itemId: string }> = [];
+    for (const [sId, idSet] of idsBySession.entries()) {
+      for (const itemId of idSet) {
+        cloudTargets.push({ sessionId: sId, itemId });
+      }
+    }
+
+    if (navigator.onLine && auth.currentUser) {
+      try {
+        await batchDeleteCountedItemsCloud(cloudTargets);
+        return;
+      } catch {
+        // Fall through to queued individual deletes
+      }
+    }
+
+    for (const entry of cloudTargets) {
+      void syncOrQueueMutation({
+        type: 'delete-item',
+        sessionId: entry.sessionId,
+        docId: entry.itemId,
+        payload: null,
+      });
+    }
+    void runFlush();
   };
 
   const handleSaveTeamAccount = (account: AppUser) => {
@@ -1031,6 +1580,117 @@ export default function App() {
     }).then(() => void runFlush());
   };
 
+  const handleUpsertComparisonReview = (review: ComparisonReview) => {
+    if (!currentUser || currentUser.role !== 'owner') return;
+    if (review.sessionId === effectiveActiveSessionId) {
+      setSessionReviews((prev) => {
+        const next = { ...prev, [review.rowKey]: review };
+        saveSessionReviews(review.sessionId, next);
+        return next;
+      });
+    } else {
+      setOtherSessionsData((prev) => {
+        const existingDs = prev[review.sessionId] || {
+          countedItems: loadSessionItems(review.sessionId),
+          systemStock: loadSessionSystemStock(review.sessionId).items,
+          systemFileName: loadSessionSystemStock(review.sessionId).fileName,
+          userSystemStocks: loadSessionUserSystemStocks(review.sessionId),
+          reviews: loadSessionReviews(review.sessionId),
+        };
+        const nextReviews = { ...(existingDs.reviews || {}), [review.rowKey]: review };
+        saveSessionReviews(review.sessionId, nextReviews);
+        return {
+          ...prev,
+          [review.sessionId]: {
+            ...existingDs,
+            reviews: nextReviews,
+          },
+        };
+      });
+    }
+    void syncOrQueueMutation({
+      type: 'upsert-comparison-review',
+      sessionId: review.sessionId,
+      docId: review.rowKey,
+      payload: review,
+    }).then(() => void runFlush());
+  };
+
+  const handleCompleteUserStocktake = async (summary: {
+    sessionId: string;
+    storeName: string;
+    countedRowsCount: number;
+    totalUnits: number;
+    fileName: string;
+  }) => {
+    if (!currentUser) return;
+    const now = Date.now();
+    const notif: StocktakeNotification = {
+      id: `notif_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      sessionId: summary.sessionId,
+      storeName: summary.storeName || 'Store',
+      userId: currentUser.id,
+      userName: currentUser.name,
+      countedRowsCount: summary.countedRowsCount,
+      totalUnits: summary.totalUnits,
+      fileName: summary.fileName,
+      completedAtMs: now,
+      readByOwner: false,
+      submittedByUid: auth.currentUser?.uid || currentUser.id,
+    };
+
+    setNotifications((prev) => {
+      const next = [notif, ...prev.filter((n) => n.id !== notif.id)].slice(0, 120);
+      saveStocktakeNotifications(next);
+      return next;
+    });
+
+    await syncOrQueueMutation({
+      type: 'upsert-notification',
+      sessionId: notif.sessionId,
+      docId: notif.id,
+      payload: notif,
+    });
+    await runFlush();
+
+    notify(
+      strings.quickCount.completeStocktakeDoneMsg(currentUser.name, notif.storeName),
+      'success'
+    );
+  };
+
+  const handleMarkNotificationRead = (notifId: string) => {
+    setNotifications((prev) =>
+      prev.map((n) => (n.id === notifId ? { ...n, readByOwner: true } : n))
+    );
+    void syncOrQueueMutation({
+      type: 'mark-notification-read',
+      docId: notifId,
+      payload: { id: notifId },
+    }).then(() => void runFlush());
+  };
+
+  const handleMarkAllNotificationsRead = () => {
+    const unreadIds = notifications.filter((n) => !n.readByOwner).map((n) => n.id);
+    if (unreadIds.length === 0) return;
+    setNotifications((prev) => prev.map((n) => ({ ...n, readByOwner: true })));
+    for (const id of unreadIds) {
+      void syncOrQueueMutation({
+        type: 'mark-notification-read',
+        docId: id,
+        payload: { id },
+      });
+    }
+    void runFlush();
+  };
+
+  const handleOpenNotificationSession = (sessionId: string) => {
+    if (sessionId && sessions.some((s) => s.id === sessionId)) {
+      setActiveSessionId(sessionId);
+    }
+    setActiveTab('comparison');
+  };
+
   if (!currentUser) {
     return (
       <LoginScreen
@@ -1054,6 +1714,8 @@ export default function App() {
 
   const effectiveTab: AppTab =
     currentUser.role === 'owner' ? activeTab : 'quick-count';
+  const unreadOwnerNotifications =
+    currentUser.role === 'owner' ? notifications.filter((n) => !n.readByOwner) : [];
 
   return (
     <div className="min-h-screen bg-neutral-100/80 dark:bg-neutral-950 text-neutral-900 dark:text-white flex flex-col">
@@ -1067,11 +1729,60 @@ export default function App() {
         isOnline={isOnline}
         syncStatus={syncStatus}
         pendingCount={pendingCount}
+        notifications={notifications}
+        onMarkNotificationRead={handleMarkNotificationRead}
+        onMarkAllNotificationsRead={handleMarkAllNotificationsRead}
+        onOpenNotificationSession={handleOpenNotificationSession}
         onToggleLocale={() => setLocale((l) => (l === 'ar' ? 'en' : 'ar'))}
         onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
         onSelectTab={setActiveTab}
         onSignOut={handleSignOut}
       />
+
+      {currentUser.role === 'owner' && unreadOwnerNotifications.length > 0 && (
+        <div className="max-w-7xl w-full mx-auto px-3 sm:px-6 pt-3">
+          <div className="rounded-2xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50/90 dark:bg-emerald-950/40 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 shadow-xs">
+            <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+              <Bell className="w-5 h-5 text-emerald-700 dark:text-emerald-400 shrink-0 mt-0.5 sm:mt-0" aria-hidden="true" />
+              <div className="min-w-0 space-y-0.5">
+                <p className="text-xs sm:text-sm font-extrabold text-emerald-950 dark:text-emerald-100">
+                  {strings.header.completedBannerText(
+                    unreadOwnerNotifications[0].userName,
+                    unreadOwnerNotifications[0].storeName
+                  )}
+                </p>
+                {unreadOwnerNotifications.length > 1 && (
+                  <p className="text-[11px] font-bold text-emerald-800 dark:text-emerald-300">
+                    {locale === 'ar'
+                      ? `يوجد ${unreadOwnerNotifications.length} إشعارات جرد جديدة بانتظار المراجعة`
+                      : `${unreadOwnerNotifications.length} unread completion alerts`}
+                  </p>
+                )}
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  const latest = unreadOwnerNotifications[0];
+                  handleMarkNotificationRead(latest.id);
+                  handleOpenNotificationSession(latest.sessionId);
+                }}
+                className="min-h-[34px] px-3 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-extrabold cursor-pointer"
+              >
+                {strings.tabs.comparison}
+              </button>
+              <button
+                type="button"
+                onClick={handleMarkAllNotificationsRead}
+                className="min-h-[34px] px-3 rounded-xl border border-emerald-400 dark:border-emerald-700 text-emerald-900 dark:text-emerald-200 text-xs font-bold hover:bg-emerald-100 dark:hover:bg-emerald-900/40 cursor-pointer"
+              >
+                {strings.header.markAllRead}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {toast && (
         <div
@@ -1126,9 +1837,22 @@ export default function App() {
             countedItems={countedItems}
             systemStock={systemStock}
             systemFileName={systemFileName}
+            systemUploadedAtMs={systemUploadedAtMs}
+            userSystemStocks={userSystemStocks}
             onUploadSystemStock={handleUploadSystemStock}
+            onUploadMySystemStock={(items, fileName) => {
+              if (!effectiveActiveSessionId || !currentUser) return;
+              void handleUploadUserSystemStockForSession(
+                effectiveActiveSessionId,
+                currentUser.id,
+                items,
+                fileName
+              );
+            }}
             onUpsertCountedItem={handleUpsertCountedItem}
             onDeleteCountedItem={handleDeleteCountedItem}
+            onDeleteCountedItemsBatch={handleDeleteCountedItemsBatch}
+            onCompleteStocktake={handleCompleteUserStocktake}
             onNotify={notify}
           />
         )}
@@ -1137,6 +1861,8 @@ export default function App() {
           <ComparisonTab
             locale={locale}
             strings={strings}
+            isOwner={currentUser.role === 'owner'}
+            currentUserName={currentUser.name}
             activeSession={effectiveActiveSession}
             allSessions={sessions}
             sessionDatasets={sessionDatasets}
@@ -1146,6 +1872,8 @@ export default function App() {
             countedItems={countedItems}
             systemStock={systemStock}
             systemFileName={systemFileName}
+            sessionReviews={sessionReviews}
+            onUpsertComparisonReview={handleUpsertComparisonReview}
             onUploadSystemStock={handleUploadSystemStock}
             onClearSystemStock={handleClearSystemStock}
             onUploadSystemStockForSession={handleUploadSystemStockForSession}
@@ -1161,9 +1889,11 @@ export default function App() {
             currentUser={currentUser}
             sessions={sessions}
             activeSession={effectiveActiveSession}
+            sessionDatasets={sessionDatasets}
             countedItems={countedItems}
             systemStock={systemStock}
             systemFileName={systemFileName}
+            userSystemStocks={userSystemStocks}
             teamAccounts={teamAccounts}
             ownerInvites={ownerInvites}
             categories={categories}
@@ -1174,6 +1904,8 @@ export default function App() {
             onReopenSession={handleReopenSession}
             onDeleteSession={handleDeleteSession}
             onUploadSystemStock={handleUploadSystemStock}
+            onUploadSystemStockForSession={handleUploadSystemStockForSession}
+            onUploadUserSystemStockForSession={handleUploadUserSystemStockForSession}
             onClearSystemStock={handleClearSystemStock}
             onSaveTeamAccount={handleSaveTeamAccount}
             onDeleteTeamAccount={handleDeleteTeamAccount}

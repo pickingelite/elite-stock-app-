@@ -27,6 +27,10 @@ export interface StocktakingStrings {
     synced: string;
     syncing: string;
     pendingSync: (count: number) => string;
+    notificationsTitle: string;
+    noNotifications: string;
+    markAllRead: string;
+    completedBannerText: (userName: string, storeName: string) => string;
   };
   login: {
     title: string;
@@ -124,6 +128,45 @@ export interface StocktakingStrings {
     unnamedItem: string;
     noShelf: string;
     deleteAria: string;
+    assignedShelvesBanner: string;
+    assignedShelfActiveHint: string;
+    dedicatedListTitle: string;
+    dedicatedListSubtitle: (count: number, fileName: string) => string;
+    dedicatedFilterAllShelves: string;
+    dedicatedFilterAllStatus: string;
+    dedicatedFilterPending: string;
+    dedicatedFilterCounted: string;
+    dedicatedNotInFileWarning: string;
+    dedicatedCountedBadge: string;
+    dedicatedPendingBadge: string;
+    dedicatedSaveQtyBtn: string;
+    dedicatedZeroStockBtn: string;
+    sessionExcelListTitle: string;
+    sessionExcelListSubtitle: (count: number, fileName: string, shelfScope?: string) => string;
+    sessionExcelEmptyFiltered: string;
+    ownerSystemQtyBadge: string;
+    ownerTeamCountedBadge: string;
+    myExcelLoadedTitle: (count: number, fileName: string) => string;
+    myExcelEmptyTitle: string;
+    uploadMyExcelBtn: string;
+    replaceMyExcelBtn: string;
+    addChecklistItemBtn: string;
+    addChecklistItemTitle: string;
+    addChecklistSaveBtn: string;
+    addedItemBadge: string;
+    deleteChecklistAria: string;
+    completeStocktakeBtn: string;
+    completingStocktakeBtn: string;
+    completeStocktakeHint: string;
+    completeStocktakeDoneMsg: (userName: string, storeName: string) => string;
+    excelPermissionDisabledHint: string;
+    awaitingNewExcelTitle: string;
+    awaitingNewExcelBody: string;
+    clearAllBtn: string;
+    clearFilteredBtn: string;
+    clearRecordsConfirm: (count: number, isFiltered: boolean) => string;
+    resetFiltersBtn: string;
+    clearedRecordsToast: (count: number) => string;
   };
   duplicateModal: {
     title: string;
@@ -147,6 +190,17 @@ export interface StocktakingStrings {
     clearSystemBtn: string;
     exportComparisonBtn: string;
     exportAllComparisonBtn: string;
+    reUploadHint: string;
+    reUploadSuccessToast: (count: number, fileName: string) => string;
+    uploadSummaryWithCounted: (params: {
+      fileName: string;
+      totalRows: number;
+      updatedCounted: number;
+      matchedCount: number;
+      varianceCount: number;
+      storesCount: number;
+    }) => string;
+    uploadSummaryNoCounted: (fileName: string, totalRows: number, storesCount: number) => string;
     loadedSystemInfo: (count: number, fileName: string) => string;
     noSystemInfo: string;
     summary: {
@@ -155,6 +209,7 @@ export interface StocktakingStrings {
       shortage: string;
       surplus: string;
       unlisted: string;
+      reconciled: string;
     };
     filters: {
       all: string;
@@ -163,6 +218,8 @@ export interface StocktakingStrings {
       surplus: string;
       matched: string;
       unlisted: string;
+      reconciledOnly: string;
+      unreconciledOnly: string;
     };
     shelfFilterAll: string;
     userFilterAll: string;
@@ -177,6 +234,8 @@ export interface StocktakingStrings {
       difference: string;
       status: string;
       users: string;
+      reconciled: string;
+      notes: string;
     };
     statusLabels: {
       matched: string;
@@ -184,6 +243,10 @@ export interface StocktakingStrings {
       surplus: string;
       unlisted: string;
     };
+    reconciledYes: string;
+    reconciledNo: string;
+    ownerOnlyMatchHint: string;
+    notesPlaceholder: string;
     emptyTitle: string;
     emptyBody: string;
   };
@@ -213,6 +276,23 @@ export interface StocktakingStrings {
     addAndLinkUserBtn: string;
     duplicateUserError: string;
     incompleteUserRowError: string;
+    locationModeLabel: string;
+    locationUnrestricted: string;
+    locationRestricted: string;
+    selectUserShelvesHint: string;
+    noExcelShelvesNotice: string;
+    noShelvesInExcelNotice: string;
+    uploadExcelForShelvesBtn: string;
+    copyActiveExcelBtn: (count: number, fileName: string) => string;
+    excelAttachedForSession: (count: number, fileName: string, shelvesCount: number) => string;
+    shelvesSelectedBadge: (shelves: string[]) => string;
+    uploadUserExcelBtn: string;
+    replaceUserExcelBtn: string;
+    removeUserExcelBtn: string;
+    userExcelAttachedBadge: (count: number, fileName: string, shelvesCount: number) => string;
+    canUploadExcelLabel: string;
+    yesLabel: string;
+    noLabel: string;
     noTeamCountersHint: string;
     unassignedBadge: string;
     assignedToPrefix: string;
@@ -302,6 +382,11 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
       synced: 'متزامن مع السحابة',
       syncing: 'جارٍ المزامنة...',
       pendingSync: (count) => `بانتظار الرفع (${count})`,
+      notificationsTitle: 'إشعارات إتمام الجرد',
+      noNotifications: 'لا توجد إشعارات جرد جديدة بعد.',
+      markAllRead: 'تحديد الكل كمقروء',
+      completedBannerText: (userName, storeName) =>
+        `تم الجرد من قبل المستخدم ${userName} — ${storeName}`,
     },
     login: {
       title: 'تسجيل الدخول إلى إيليت ستوك',
@@ -407,6 +492,60 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
       unnamedItem: 'صنف غير مسمى',
       noShelf: 'غير محدد',
       deleteAria: 'حذف الصنف',
+      assignedShelvesBanner: 'موقع الجرد المخصص لك',
+      assignedShelfActiveHint: 'محدد مسبقاً لحسابك في هذه الجلسة',
+      dedicatedListTitle: 'قائمة الأصناف والمواقع المخصصة لك',
+      dedicatedListSubtitle: (count, fileName) =>
+        `معروض لك فقط ${count.toLocaleString('en-US')} صنف/موقع من ملفك (${fileName}) — أدخل الكمية المجردة الفعلية لكل صنف`,
+      dedicatedFilterAllShelves: 'كل المواقع المخصصة',
+      dedicatedFilterAllStatus: 'الكل',
+      dedicatedFilterPending: 'لم يُجرد بعد',
+      dedicatedFilterCounted: 'تم جرده',
+      dedicatedNotInFileWarning: 'هذا الباركود غير مدرج في ملف Excel المخصص لك في هذه الجلسة.',
+      dedicatedCountedBadge: 'تم الجرد',
+      dedicatedPendingBadge: 'بانتظار الجرد',
+      dedicatedSaveQtyBtn: 'حفظ الكمية',
+      dedicatedZeroStockBtn: 'غير متوفر (0)',
+      sessionExcelListTitle: 'أصناف ملف الإكسل المرفوعة في هذه الجلسة',
+      sessionExcelListSubtitle: (count, fileName, shelfScope) =>
+        `معروض ${count.toLocaleString('en-US')} صنف/موقع${
+          shelfScope ? ` في (${shelfScope})` : ''
+        }${fileName ? ` من ملف (${fileName})` : ''} — أدخل الكمية المجردة الفعلية لكل صنف`,
+      sessionExcelEmptyFiltered: 'لا توجد أصناف مطابقة للبحث أو الفلتر الحالي.',
+      ownerSystemQtyBadge: 'كمية النظام',
+      ownerTeamCountedBadge: 'مجرود بالجلسة',
+      myExcelLoadedTitle: (count, fileName) =>
+        `ملف Excel الخاص بك محمّل (${count.toLocaleString('en-US')} صنف/موقع${
+          fileName ? ` — ${fileName}` : ''
+        })`,
+      myExcelEmptyTitle:
+        'ارفع ملف Excel الخاص بك لتظهر لك جميع المواد والمواقع وتُدخل الكميات المتوفرة',
+      uploadMyExcelBtn: 'رفع ملف Excel الخاص بي',
+      replaceMyExcelBtn: 'تحديث / استبدال ملف Excel',
+      addChecklistItemBtn: 'إضافة صنف جديد',
+      addChecklistItemTitle: 'إضافة صنف جديد (غير موجود بالملف أو على أرض الواقع)',
+      addChecklistSaveBtn: 'إضافة وحفظ الصنف',
+      addedItemBadge: 'صنف مضاف',
+      deleteChecklistAria: 'حذف الصنف من قائمتي',
+      completeStocktakeBtn: 'تم الجرد',
+      completingStocktakeBtn: 'جارٍ الإرسال...',
+      completeStocktakeHint:
+        'بعد مراجعة الأصناف وإدخال الكميات الفعلية، اضغط «تم الجرد» لإرسال النتيجة وإشعار المالك.',
+      completeStocktakeDoneMsg: (userName, storeName) =>
+        `تم الجرد بنجاح وإرسال إشعار للمالك باسم ${userName} (${storeName}).`,
+      excelPermissionDisabledHint:
+        'رفع ملف Excel يتم من قِبل المالك فقط — بانتظار ملف الجرد المرسل لحسابك.',
+      awaitingNewExcelTitle: 'تم إرسال الجرد بنجاح، بانتظار ملف Excel جديد من المالك',
+      awaitingNewExcelBody:
+        'تم إغلاق دفعة الجرد الحالية وإشعار المالك بالنتائج. ستظهر القائمة الجديدة تلقائياً فور رفع ملف Excel جديد.',
+      clearAllBtn: 'مسح الكل',
+      clearFilteredBtn: 'مسح حسب الفلتر',
+      clearRecordsConfirm: (count, isFiltered) =>
+        isFiltered
+          ? `تأكيد مسح (${count}) حسب الفلتر`
+          : `تأكيد مسح الكل (${count})`,
+      resetFiltersBtn: 'إلغاء الفلتر',
+      clearedRecordsToast: (count) => `تم مسح ${count} سجل من قائمة الجرد بنجاح.`,
     },
     duplicateModal: {
       title: 'تنبيه: صنف مجرود مسبقاً',
@@ -431,6 +570,21 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
       clearSystemBtn: 'مسح ملف النظام',
       exportComparisonBtn: 'تحميل المقارنة (Excel .xlsx)',
       exportAllComparisonBtn: 'تحميل المقارنة النهائية الشاملة (كل المحلات)',
+      reUploadHint:
+        'يمكنك رفع ملف النظام أكثر من مرة (كمية أولية ثم الكمية الصحيحة) — تتحدث كمية النظام ويُعاد حساب الفرق تلقائياً دون مسح الكميات المجردة.',
+      reUploadSuccessToast: (count, fileName) =>
+        `تم تحديث كمية النظام (${count.toLocaleString('en-US')} سجل من ${fileName}) وإعادة حساب الفروقات مع الحفاظ على الكميات المجردة.`,
+      uploadSummaryWithCounted: ({
+        fileName,
+        totalRows,
+        updatedCounted,
+        matchedCount,
+        varianceCount,
+        storesCount,
+      }) =>
+        `تم تحديث «كمية النظام» وإعادة حساب الفروقات لـ ${updatedCounted.toLocaleString('en-US')} صنفاً مجروداً مسبقاً (${matchedCount.toLocaleString('en-US')} مطابق، ${varianceCount.toLocaleString('en-US')} بها فرق) من إجمالي ${totalRows.toLocaleString('en-US')} سجل في ملف (${fileName})${storesCount > 1 ? ` عبر ${storesCount} محلات` : ''}.`,
+      uploadSummaryNoCounted: (fileName, totalRows, storesCount) =>
+        `تم رفع ${totalRows.toLocaleString('en-US')} سجل من ملف (${fileName})${storesCount > 1 ? ` عبر ${storesCount} محلات` : ''} وتحديث «كمية النظام» وحساب الفروقات تلقائياً.`,
       loadedSystemInfo: (count, fileName) =>
         `تم ربط ${count.toLocaleString('en-US')} سجل من ملف (${fileName || 'النظام'})`,
       noSystemInfo: 'ارفع ملف Excel بالأصناف السابقة والمواقع للبدء بالمقارنة الدقيقة.',
@@ -440,6 +594,7 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
         shortage: 'نقص',
         surplus: 'زيادة',
         unlisted: 'غير مسجل بالنظام',
+        reconciled: 'تمت المطابقة',
       },
       filters: {
         all: 'الكل',
@@ -448,10 +603,12 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
         surplus: 'الزيادة',
         matched: 'المطابق',
         unlisted: 'غير مسجل',
+        reconciledOnly: 'تمت المطابقة',
+        unreconciledOnly: 'لم تتم المطابقة',
       },
       shelfFilterAll: 'كل الرفوف / المواقع',
       userFilterAll: 'كل المستخدمين',
-      searchPlaceholder: 'ابحث بالباركود أو الاسم أو الرف أو المستخدم...',
+      searchPlaceholder: 'ابحث بالباركود أو الاسم أو الرف أو المستخدم أو الملاحظات...',
       columns: {
         barcode: 'الباركود',
         name: 'اسم الصنف',
@@ -462,6 +619,8 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
         difference: 'الفرق',
         status: 'الحالة',
         users: 'المستخدم',
+        reconciled: 'تم المطابقة',
+        notes: 'ملاحظات',
       },
       statusLabels: {
         matched: 'مطابق',
@@ -469,6 +628,10 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
         surplus: 'زيادة',
         unlisted: 'غير مسجل في النظام',
       },
+      reconciledYes: 'تم المطابقة',
+      reconciledNo: 'بانتظار المطابقة',
+      ownerOnlyMatchHint: 'حصري للمالك',
+      notesPlaceholder: 'أضف ملاحظة...',
       emptyTitle: 'لا توجد بيانات مقارنة بعد',
       emptyBody: 'ارفع ملف الأصناف السابقة (Excel) أو قم بجرد أصناف في الجلسة لعرض المقارنة.',
     },
@@ -500,6 +663,29 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
       addAndLinkUserBtn: 'إنشاء وربط بالجلسة',
       duplicateUserError: 'يوجد مستخدم بنفس الاسم ورمز PIN بالفعل.',
       incompleteUserRowError: 'يرجى إدخال الاسم ورمز PIN معاً لكل مستخدم مُضاف.',
+      locationModeLabel: 'تحديد الموقع',
+      locationUnrestricted: 'بدون تحديد موقع',
+      locationRestricted: 'مع تحديد الموقع',
+      selectUserShelvesHint: 'اختر الموقع / الأرفف المخصصة لهذا المستخدم من ملف الإكسل:',
+      noExcelShelvesNotice:
+        'لم يُرفع ملف إكسل بعد — ستظهر المواقع والأرفف تلقائياً فور رفع ملف الإكسل.',
+      noShelvesInExcelNotice:
+        'ملف الإكسل المرفوع لا يحتوي على عمود «الموقع / الرف» بعد.',
+      uploadExcelForShelvesBtn: 'رفع ملف الإكسل الآن',
+      copyActiveExcelBtn: (count, fileName) =>
+        `نسخ ملف الجلسة الحالية (${count} صنف${fileName ? ` — ${fileName}` : ''})`,
+      excelAttachedForSession: (count, fileName, shelvesCount) =>
+        `ملف مرفق للجلسة: ${fileName} (${count} صنف، ${shelvesCount} موقع)`,
+      shelvesSelectedBadge: (shelves) =>
+        shelves.length > 0 ? `المواقع: ${shelves.join('، ')}` : 'لم يُختر موقع بعد',
+      uploadUserExcelBtn: 'رفع ملف Excel خاص',
+      replaceUserExcelBtn: 'تغيير ملف Excel',
+      removeUserExcelBtn: 'إزالة الملف',
+      userExcelAttachedBadge: (count, fileName, shelvesCount) =>
+        `ملف خاص: ${fileName} (${count} صنف، ${shelvesCount} موقع)`,
+      canUploadExcelLabel: 'السماح برفع ملف Excel',
+      yesLabel: 'نعم',
+      noLabel: 'لا',
       noTeamCountersHint: 'أنشئ مستخدمي الجلسة أعلاه أو أضف مستخدمين عامّين من «الفريق والصلاحيات».',
       unassignedBadge: 'لم يُعيَّن مستخدمون بعد',
       assignedToPrefix: 'المعيّنون',
@@ -591,6 +777,11 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
       synced: 'Cloud Synced',
       syncing: 'Syncing...',
       pendingSync: (count) => `Pending upload (${count})`,
+      notificationsTitle: 'Stocktake Completion Alerts',
+      noNotifications: 'No stocktake completion alerts yet.',
+      markAllRead: 'Mark All Read',
+      completedBannerText: (userName, storeName) =>
+        `Stocktake completed by ${userName} — ${storeName}`,
     },
     login: {
       title: 'Sign in to Elite Stock',
@@ -695,6 +886,61 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
       unnamedItem: 'Unnamed Item',
       noShelf: 'Unspecified',
       deleteAria: 'Delete item',
+      assignedShelvesBanner: 'Your Assigned Location / Shelf',
+      assignedShelfActiveHint: 'Pre-selected for your account in this session',
+      dedicatedListTitle: 'Your Assigned Excel Items & Locations',
+      dedicatedListSubtitle: (count, fileName) =>
+        `Showing only your ${count.toLocaleString('en-US')} assigned row(s) from (${fileName}) — enter actual counted quantities`,
+      dedicatedFilterAllShelves: 'All Assigned Locations',
+      dedicatedFilterAllStatus: 'All',
+      dedicatedFilterPending: 'Not Counted',
+      dedicatedFilterCounted: 'Counted',
+      dedicatedNotInFileWarning: 'This barcode is not listed in your assigned Excel file for this session.',
+      dedicatedCountedBadge: 'Counted',
+      dedicatedPendingBadge: 'Pending',
+      dedicatedSaveQtyBtn: 'Save Qty',
+      dedicatedZeroStockBtn: 'Out of Stock (0)',
+      sessionExcelListTitle: 'Uploaded Excel Items in This Session',
+      sessionExcelListSubtitle: (count, fileName, shelfScope) =>
+        `Showing ${count.toLocaleString('en-US')} item(s)${
+          shelfScope ? ` in (${shelfScope})` : ''
+        }${fileName ? ` from (${fileName})` : ''} — enter actual counted quantities`,
+      sessionExcelEmptyFiltered: 'No items match the current search or filter.',
+      ownerSystemQtyBadge: 'System Qty',
+      ownerTeamCountedBadge: 'Session Counted',
+      myExcelLoadedTitle: (count, fileName) =>
+        `Your Excel file is loaded (${count.toLocaleString('en-US')} item(s)${
+          fileName ? ` — ${fileName}` : ''
+        })`,
+      myExcelEmptyTitle:
+        'Upload your Excel file to view all items & locations and enter available quantities',
+      uploadMyExcelBtn: 'Upload My Excel',
+      replaceMyExcelBtn: 'Replace My Excel',
+      addChecklistItemBtn: 'Add New Item',
+      addChecklistItemTitle: 'Add New Item (Found on Floor / Not in File)',
+      addChecklistSaveBtn: 'Add & Save Item',
+      addedItemBadge: 'Added Item',
+      deleteChecklistAria: 'Delete item from my list',
+      completeStocktakeBtn: 'Stocktake Completed',
+      completingStocktakeBtn: 'Submitting...',
+      completeStocktakeHint:
+        'After reviewing items and entering actual counts, tap "Stocktake Completed" to notify the Owner.',
+      completeStocktakeDoneMsg: (userName, storeName) =>
+        `Stocktake submitted and Owner notified for ${userName} (${storeName}).`,
+      excelPermissionDisabledHint:
+        'Excel upload is managed by the Owner only — waiting for your assigned stock file.',
+      awaitingNewExcelTitle:
+        'Stocktake submitted successfully — waiting for a new Excel file from the Owner',
+      awaitingNewExcelBody:
+        'Your completed batch has been sent to the Owner. New items will appear automatically as soon as a new Excel file is uploaded.',
+      clearAllBtn: 'Clear All',
+      clearFilteredBtn: 'Clear Filtered',
+      clearRecordsConfirm: (count, isFiltered) =>
+        isFiltered
+          ? `Confirm Clear Filtered (${count})`
+          : `Confirm Clear All (${count})`,
+      resetFiltersBtn: 'Reset Filters',
+      clearedRecordsToast: (count) => `Cleared ${count} counted record(s).`,
     },
     duplicateModal: {
       title: 'Already Counted Item',
@@ -720,6 +966,21 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
       clearSystemBtn: 'Clear System File',
       exportComparisonBtn: 'Download Comparison (Excel .xlsx)',
       exportAllComparisonBtn: 'Download Final Comparison (All Stores .xlsx)',
+      reUploadHint:
+        'You can re-upload the system Excel multiple times (initial then corrected) — system quantities & variances recalculate automatically without clearing counted quantities.',
+      reUploadSuccessToast: (count, fileName) =>
+        `Updated system quantities (${count.toLocaleString('en-US')} rows from ${fileName}) and recalculated variances while keeping counted quantities.`,
+      uploadSummaryWithCounted: ({
+        fileName,
+        totalRows,
+        updatedCounted,
+        matchedCount,
+        varianceCount,
+        storesCount,
+      }) =>
+        `Updated System Qty & recalculated variances for ${updatedCounted.toLocaleString('en-US')} previously counted item(s) (${matchedCount.toLocaleString('en-US')} matched, ${varianceCount.toLocaleString('en-US')} with variance) out of ${totalRows.toLocaleString('en-US')} row(s) in (${fileName})${storesCount > 1 ? ` across ${storesCount} stores` : ''}.`,
+      uploadSummaryNoCounted: (fileName, totalRows, storesCount) =>
+        `Uploaded ${totalRows.toLocaleString('en-US')} system row(s) from (${fileName})${storesCount > 1 ? ` across ${storesCount} stores` : ''} and recalculated variances automatically.`,
       loadedSystemInfo: (count, fileName) =>
         `Linked ${count.toLocaleString('en-US')} rows from (${fileName || 'System'})`,
       noSystemInfo: 'Upload an Excel file with previous items & locations to compare.',
@@ -729,6 +990,7 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
         shortage: 'Shortage',
         surplus: 'Surplus',
         unlisted: 'Unlisted',
+        reconciled: 'Reconciled',
       },
       filters: {
         all: 'All',
@@ -737,10 +999,12 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
         surplus: 'Surplus',
         matched: 'Matched',
         unlisted: 'Unlisted',
+        reconciledOnly: 'Reconciled',
+        unreconciledOnly: 'Not Reconciled',
       },
       shelfFilterAll: 'All Locations / Shelves',
       userFilterAll: 'All Counters',
-      searchPlaceholder: 'Search barcode, name, location, or counter...',
+      searchPlaceholder: 'Search barcode, name, location, counter, or notes...',
       columns: {
         barcode: 'Barcode',
         name: 'Item Name',
@@ -751,6 +1015,8 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
         difference: 'Difference',
         status: 'Status',
         users: 'User',
+        reconciled: 'Reconciled',
+        notes: 'Notes',
       },
       statusLabels: {
         matched: 'Matched',
@@ -758,6 +1024,10 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
         surplus: 'Surplus',
         unlisted: 'Unlisted in System',
       },
+      reconciledYes: 'Reconciled',
+      reconciledNo: 'Pending',
+      ownerOnlyMatchHint: 'Owner only',
+      notesPlaceholder: 'Add note...',
       emptyTitle: 'No comparison rows yet',
       emptyBody: 'Upload a pre-stocktake Excel file or count items in the session.',
     },
@@ -789,6 +1059,29 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
       addAndLinkUserBtn: 'Create & Link to Session',
       duplicateUserError: 'A user with the same name and PIN already exists.',
       incompleteUserRowError: 'Please enter both Name and PIN for every added user.',
+      locationModeLabel: 'Location Mode',
+      locationUnrestricted: 'Without Location Restriction',
+      locationRestricted: 'With Specific Location',
+      selectUserShelvesHint: 'Select the shelf/locations from the Excel file for this user:',
+      noExcelShelvesNotice:
+        'No Excel file uploaded yet — locations/shelves will appear automatically once an Excel file is uploaded.',
+      noShelvesInExcelNotice:
+        'The uploaded Excel file has no Location / Shelf values yet.',
+      uploadExcelForShelvesBtn: 'Upload Excel Now',
+      copyActiveExcelBtn: (count, fileName) =>
+        `Use Active Session Excel (${count} items${fileName ? ` — ${fileName}` : ''})`,
+      excelAttachedForSession: (count, fileName, shelvesCount) =>
+        `Session Excel attached: ${fileName} (${count} items, ${shelvesCount} shelves)`,
+      shelvesSelectedBadge: (shelves) =>
+        shelves.length > 0 ? `Locations: ${shelves.join(', ')}` : 'No location selected yet',
+      uploadUserExcelBtn: 'Upload User Excel',
+      replaceUserExcelBtn: 'Replace User Excel',
+      removeUserExcelBtn: 'Remove File',
+      userExcelAttachedBadge: (count, fileName, shelvesCount) =>
+        `User Excel: ${fileName} (${count} items, ${shelvesCount} shelves)`,
+      canUploadExcelLabel: 'Allow Excel Upload',
+      yesLabel: 'Yes',
+      noLabel: 'No',
       noTeamCountersHint: 'Create session users above or add general users in Team & Access.',
       unassignedBadge: 'No users assigned yet',
       assignedToPrefix: 'Assigned',

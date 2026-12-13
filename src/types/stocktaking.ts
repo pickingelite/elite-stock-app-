@@ -5,6 +5,8 @@ export type AppTab = 'quick-count' | 'comparison' | 'owner';
 export type UnknownItemMode = 'skip-name' | 'prompt-name';
 export type SessionStatus = 'active' | 'archived';
 
+export type UserLocationMode = 'unrestricted' | 'restricted';
+
 export interface AppUser {
   id: string;
   name: string;
@@ -13,6 +15,9 @@ export interface AppUser {
   isActive: boolean;
   createdAt: number;
   sessionId?: string;
+  locationMode?: UserLocationMode;
+  assignedShelves?: string[];
+  canUploadExcel?: boolean;
   email?: string;
   authUid?: string;
   isBootstrappedOwner?: boolean;
@@ -63,6 +68,9 @@ export interface StocktakeSession {
   systemFileName?: string;
   assignedUserIds?: string[];
   assignedUserNames?: string[];
+  userShelfMap?: Record<string, string[]>;
+  userFileMap?: Record<string, string>;
+  userUploadExcelMap?: Record<string, boolean>;
   updatedAt?: number;
 }
 
@@ -92,10 +100,41 @@ export interface SystemStockItem {
   systemQty: number;
 }
 
+export interface UserSystemStockDataset {
+  fileName: string;
+  items: SystemStockItem[];
+  uploadedAtMs?: number;
+}
+
+export interface ComparisonReview {
+  rowKey: string;
+  sessionId: string;
+  matched: boolean;
+  matchedByName?: string;
+  matchedAt?: number;
+  notes: string;
+  updatedAt: number;
+}
+
+export interface StocktakeNotification {
+  id: string;
+  sessionId: string;
+  storeName: string;
+  userId: string;
+  userName: string;
+  countedRowsCount: number;
+  totalUnits: number;
+  fileName: string;
+  completedAtMs: number;
+  readByOwner: boolean;
+  submittedByUid?: string;
+}
+
 export type ComparisonStatus = 'matched' | 'shortage' | 'surplus' | 'unlisted';
 
 export interface ComparisonRow {
   key: string;
+  rowKey?: string;
   sessionId?: string;
   storeName?: string;
   barcode: string;
@@ -108,6 +147,10 @@ export interface ComparisonRow {
   status: ComparisonStatus;
   userBreakdown: Record<string, number>;
   usersLabel: string;
+  matched?: boolean;
+  matchedByName?: string;
+  matchedAt?: number;
+  notes?: string;
   updatedAt: number;
 }
 
@@ -121,6 +164,10 @@ export interface OutboxMutation {
     | 'upsert-session'
     | 'delete-session'
     | 'upsert-system-stock'
+    | 'upsert-user-system-stock'
+    | 'upsert-comparison-review'
+    | 'upsert-notification'
+    | 'mark-notification-read'
     | 'upsert-catalog'
     | 'delete-catalog'
     | 'upsert-team-account'

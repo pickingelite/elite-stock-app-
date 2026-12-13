@@ -104,7 +104,7 @@ service cloud.firestore {
           'id', 'name', 'role', 'pin', 'isActive', 'clientCreatedAt', 'clientUpdatedAt', 'updatedByUid', 'createdAt', 'updatedAt'
         ]) &&
         data.keys().hasOnly([
-          'id', 'name', 'role', 'pin', 'isActive', 'sessionId', 'clientCreatedAt', 'clientUpdatedAt', 'updatedByUid', 'createdAt', 'updatedAt'
+          'id', 'name', 'role', 'pin', 'isActive', 'sessionId', 'locationMode', 'assignedShelves', 'canUploadExcel', 'clientCreatedAt', 'clientUpdatedAt', 'updatedByUid', 'createdAt', 'updatedAt'
         ]) &&
         data.id is string && data.id == accountId && isValidId(data.id) &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
@@ -112,6 +112,9 @@ service cloud.firestore {
         data.pin is string && data.pin.size() >= 1 && data.pin.size() <= 64 &&
         data.isActive is bool &&
         (!('sessionId' in data) || (data.sessionId is string && data.sessionId.size() <= 128 && (data.sessionId.size() == 0 || isValidId(data.sessionId)))) &&
+        (!('locationMode' in data) || data.locationMode in ['unrestricted', 'restricted']) &&
+        (!('assignedShelves' in data) || (data.assignedShelves is list && data.assignedShelves.size() <= 100 && (data.assignedShelves.size() == 0 || (data.assignedShelves[0] is string && data.assignedShelves[0].size() <= 80)))) &&
+        (!('canUploadExcel' in data) || data.canUploadExcel is bool) &&
         data.clientCreatedAt is number &&
         data.clientUpdatedAt is number &&
         data.updatedByUid is string && isValidId(data.updatedByUid) &&
@@ -143,7 +146,7 @@ service cloud.firestore {
         data.keys().hasOnly([
           'id', 'clientName', 'requireExpiryDate', 'unknownItemMode', 'defaultCategory',
           'status', 'finishedAtMs', 'expiresAtMs', 'ownerId', 'createdByName',
-          'systemFileName', 'assignedUserIds', 'assignedUserNames', 'clientCreatedAt', 'clientUpdatedAt', 'createdAt', 'updatedAt'
+          'systemFileName', 'assignedUserIds', 'assignedUserNames', 'userShelfMap', 'userFileMap', 'userUploadExcelMap', 'clientCreatedAt', 'clientUpdatedAt', 'createdAt', 'updatedAt'
         ]) &&
         data.id is string && data.id == sessionId && isValidId(data.id) &&
         data.clientName is string && data.clientName.size() >= 1 && data.clientName.size() <= 140 &&
@@ -158,6 +161,9 @@ service cloud.firestore {
         (!('systemFileName' in data) || (data.systemFileName is string && data.systemFileName.size() <= 200)) &&
         (!('assignedUserIds' in data) || (data.assignedUserIds is list && data.assignedUserIds.size() <= 100 && (data.assignedUserIds.size() == 0 || data.assignedUserIds[0] is string))) &&
         (!('assignedUserNames' in data) || (data.assignedUserNames is list && data.assignedUserNames.size() <= 100 && (data.assignedUserNames.size() == 0 || data.assignedUserNames[0] is string))) &&
+        (!('userShelfMap' in data) || (data.userShelfMap is map && data.userShelfMap.size() <= 100)) &&
+        (!('userFileMap' in data) || (data.userFileMap is map && data.userFileMap.size() <= 100)) &&
+        (!('userUploadExcelMap' in data) || (data.userUploadExcelMap is map && data.userUploadExcelMap.size() <= 100)) &&
         data.clientCreatedAt is number &&
         data.clientUpdatedAt is number &&
         data.createdAt is timestamp &&
@@ -166,10 +172,12 @@ service cloud.firestore {
 
     function isValidSessionSystemStock(data, sessionId) {
       return data.keys().hasAll(['sessionId', 'systemFileName', 'itemsJson', 'updatedByUid', 'updatedAt']) &&
-        data.keys().hasOnly(['sessionId', 'systemFileName', 'itemsJson', 'updatedByUid', 'updatedAt']) &&
+        data.keys().hasOnly(['sessionId', 'targetUserId', 'systemFileName', 'itemsJson', 'uploadedAtMs', 'updatedByUid', 'updatedAt']) &&
         data.sessionId is string && data.sessionId == sessionId && isValidId(data.sessionId) &&
+        (!('targetUserId' in data) || (data.targetUserId is string && data.targetUserId.size() <= 128 && (data.targetUserId.size() == 0 || isValidId(data.targetUserId)))) &&
         data.systemFileName is string && data.systemFileName.size() <= 200 &&
         data.itemsJson is string && data.itemsJson.size() <= 800000 &&
+        (!('uploadedAtMs' in data) || data.uploadedAtMs is number) &&
         data.updatedByUid is string && isValidId(data.updatedByUid) &&
         data.updatedAt is timestamp;
     }
@@ -194,12 +202,55 @@ service cloud.firestore {
         (!('shelf' in data) || (data.shelf is string && data.shelf.size() <= 80)) &&
         data.expiryDate is string && data.expiryDate.size() <= 20 &&
         (!('batchNumber' in data) || (data.batchNumber is string && data.batchNumber.size() <= 80)) &&
-        data.quantity is number && data.quantity >= 1 && data.quantity <= 1000000 &&
+        data.quantity is number && data.quantity >= 0 && data.quantity <= 1000000 &&
         data.countedById is string && data.countedById.size() >= 1 && data.countedById.size() <= 128 &&
         data.countedByName is string && data.countedByName.size() >= 1 && data.countedByName.size() <= 100 &&
         data.deviceUid is string && isValidId(data.deviceUid) &&
         data.userBreakdown is map && data.userBreakdown.size() <= 50 &&
         data.clientUpdatedAt is number &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidComparisonReview(data, sessionId, reviewId) {
+      return data.keys().hasAll([
+          'id', 'sessionId', 'rowKey', 'matched', 'notes', 'updatedByUid', 'clientUpdatedAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'sessionId', 'rowKey', 'matched', 'matchedByName', 'matchedAtMs', 'notes', 'updatedByUid', 'clientUpdatedAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == reviewId && isValidId(data.id) &&
+        data.sessionId is string && data.sessionId == sessionId && isValidId(data.sessionId) &&
+        data.rowKey is string && data.rowKey.size() >= 1 && data.rowKey.size() <= 240 &&
+        data.matched is bool &&
+        (!('matchedByName' in data) || (data.matchedByName is string && data.matchedByName.size() <= 100)) &&
+        (!('matchedAtMs' in data) || data.matchedAtMs == null || data.matchedAtMs is number) &&
+        data.notes is string && data.notes.size() <= 500 &&
+        data.updatedByUid is string && isValidId(data.updatedByUid) &&
+        data.clientUpdatedAt is number &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidStocktakeNotification(data, notifId) {
+      return data.keys().hasAll([
+          'id', 'sessionId', 'storeName', 'userId', 'userName', 'countedRowsCount', 'totalUnits',
+          'fileName', 'completedAtMs', 'readByOwner', 'submittedByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'sessionId', 'storeName', 'userId', 'userName', 'countedRowsCount', 'totalUnits',
+          'fileName', 'completedAtMs', 'readByOwner', 'submittedByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == notifId && isValidId(data.id) &&
+        data.sessionId is string && isValidId(data.sessionId) &&
+        data.storeName is string && data.storeName.size() >= 1 && data.storeName.size() <= 140 &&
+        data.userId is string && isValidId(data.userId) &&
+        data.userName is string && data.userName.size() >= 1 && data.userName.size() <= 100 &&
+        data.countedRowsCount is number && data.countedRowsCount >= 0 && data.countedRowsCount <= 100000 &&
+        data.totalUnits is number && data.totalUnits >= 0 && data.totalUnits <= 100000000 &&
+        data.fileName is string && data.fileName.size() <= 200 &&
+        data.completedAtMs is number &&
+        data.readByOwner is bool &&
+        data.submittedByUid is string && isValidId(data.submittedByUid) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -341,6 +392,59 @@ service cloud.firestore {
       );
     }
 
+    match /stocktakeNotifications/{notifId} {
+      allow get: if isValidId(notifId) && (
+        isOwner() ||
+        (
+          isSignedIn() && (
+            existing().submittedByUid == request.auth.uid ||
+            (
+              exists(/databases/$(database)/documents/sessions/$(existing().sessionId)) &&
+              get(/databases/$(database)/documents/sessions/$(existing().sessionId)).data.ownerId == request.auth.uid
+            )
+          )
+        )
+      );
+      allow list: if isOwner() || (
+        isSignedIn() && (
+          existing().submittedByUid == request.auth.uid ||
+          (
+            exists(/databases/$(database)/documents/sessions/$(existing().sessionId)) &&
+            get(/databases/$(database)/documents/sessions/$(existing().sessionId)).data.ownerId == request.auth.uid
+          )
+        )
+      );
+
+      allow create: if isValidId(notifId) && isSignedIn() &&
+        isValidStocktakeNotification(incoming(), notifId) &&
+        incoming().submittedByUid == request.auth.uid &&
+        incoming().readByOwner == false &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/sessions/$(incoming().sessionId)) && (
+          isOwner() ||
+          get(/databases/$(database)/documents/sessions/$(incoming().sessionId)).data.status == 'active'
+        );
+
+      allow update: if isValidId(notifId) && isSignedIn() &&
+        isValidStocktakeNotification(incoming(), notifId) &&
+        incoming().id == existing().id &&
+        incoming().sessionId == existing().sessionId &&
+        incoming().userId == existing().userId &&
+        incoming().submittedByUid == existing().submittedByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['readByOwner', 'updatedAt']) && (
+          isOwner() ||
+          (
+            exists(/databases/$(database)/documents/sessions/$(existing().sessionId)) &&
+            get(/databases/$(database)/documents/sessions/$(existing().sessionId)).data.ownerId == request.auth.uid
+          )
+        );
+
+      allow delete: if isValidId(notifId) && isOwner();
+    }
+
     match /sessions/{sessionId} {
       allow get: if isValidId(sessionId) && (
         isOwner() ||
@@ -361,7 +465,7 @@ service cloud.firestore {
         (isOwner() || existing().ownerId == request.auth.uid) &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'clientName', 'requireExpiryDate', 'unknownItemMode', 'defaultCategory',
-          'status', 'finishedAtMs', 'expiresAtMs', 'systemFileName', 'assignedUserIds', 'assignedUserNames', 'clientUpdatedAt', 'updatedAt'
+          'status', 'finishedAtMs', 'expiresAtMs', 'systemFileName', 'assignedUserIds', 'assignedUserNames', 'userShelfMap', 'userFileMap', 'userUploadExcelMap', 'clientUpdatedAt', 'updatedAt'
         ]);
 
       allow delete: if isValidId(sessionId) && (
@@ -386,20 +490,53 @@ service cloud.firestore {
             get(/databases/$(database)/documents/sessions/$(sessionId)).data.status in ['active', 'archived']
           )
         );
-        allow create, update: if isValidId(sessionId) && isValidId(docId) && isSignedIn() &&
+        allow create: if isValidId(sessionId) && isValidId(docId) && isSignedIn() &&
           isValidSessionSystemStock(incoming(), sessionId) &&
           incoming().updatedByUid == request.auth.uid &&
           incoming().updatedAt == request.time &&
           exists(/databases/$(database)/documents/sessions/$(sessionId)) && (
             isOwner() ||
-            get(/databases/$(database)/documents/sessions/$(sessionId)).data.ownerId == request.auth.uid
+            get(/databases/$(database)/documents/sessions/$(sessionId)).data.ownerId == request.auth.uid ||
+            (
+              get(/databases/$(database)/documents/sessions/$(sessionId)).data.status == 'active' &&
+              docId.matches('^user_[a-zA-Z0-9_\\-]+$') &&
+              'targetUserId' in incoming() &&
+              incoming().targetUserId.size() > 0 &&
+              docId == 'user_' + incoming().targetUserId
+            )
+          );
+        allow update: if isValidId(sessionId) && isValidId(docId) && isSignedIn() &&
+          isValidSessionSystemStock(incoming(), sessionId) &&
+          incoming().sessionId == existing().sessionId &&
+          incoming().updatedByUid == request.auth.uid &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/sessions/$(sessionId)) && (
+            isOwner() ||
+            get(/databases/$(database)/documents/sessions/$(sessionId)).data.ownerId == request.auth.uid ||
+            (
+              get(/databases/$(database)/documents/sessions/$(sessionId)).data.status == 'active' &&
+              docId.matches('^user_[a-zA-Z0-9_\\-]+$') &&
+              'targetUserId' in incoming() &&
+              incoming().targetUserId.size() > 0 &&
+              docId == 'user_' + incoming().targetUserId &&
+              (!('targetUserId' in existing()) || incoming().targetUserId == existing().targetUserId) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'targetUserId', 'systemFileName', 'itemsJson', 'uploadedAtMs', 'updatedByUid', 'updatedAt'
+              ])
+            )
           );
         allow delete: if isValidId(sessionId) && isValidId(docId) && (
           isOwner() ||
           (
             isSignedIn() &&
-            exists(/databases/$(database)/documents/sessions/$(sessionId)) &&
-            get(/databases/$(database)/documents/sessions/$(sessionId)).data.ownerId == request.auth.uid
+            exists(/databases/$(database)/documents/sessions/$(sessionId)) && (
+              get(/databases/$(database)/documents/sessions/$(sessionId)).data.ownerId == request.auth.uid ||
+              (
+                get(/databases/$(database)/documents/sessions/$(sessionId)).data.status == 'active' &&
+                docId.matches('^user_[a-zA-Z0-9_\\-]+$') &&
+                existing().updatedByUid == request.auth.uid
+              )
+            )
           )
         );
       }
@@ -457,6 +594,63 @@ service cloud.firestore {
           );
 
         allow delete: if isValidId(sessionId) && isValidId(itemId) && (
+          isOwner() ||
+          (
+            isSignedIn() &&
+            exists(/databases/$(database)/documents/sessions/$(sessionId)) && (
+              get(/databases/$(database)/documents/sessions/$(sessionId)).data.ownerId == request.auth.uid ||
+              (
+                get(/databases/$(database)/documents/sessions/$(sessionId)).data.status == 'active' &&
+                existing().deviceUid == request.auth.uid
+              )
+            )
+          )
+        );
+      }
+
+      match /review/{reviewId} {
+        allow get: if isValidId(sessionId) && isValidId(reviewId) && (
+          isOwner() ||
+          (
+            isSignedIn() &&
+            exists(/databases/$(database)/documents/sessions/$(sessionId)) &&
+            get(/databases/$(database)/documents/sessions/$(sessionId)).data.ownerId == request.auth.uid
+          )
+        );
+        allow list: if isValidId(sessionId) && (
+          isOwner() ||
+          (
+            isSignedIn() &&
+            exists(/databases/$(database)/documents/sessions/$(sessionId)) &&
+            get(/databases/$(database)/documents/sessions/$(sessionId)).data.ownerId == request.auth.uid
+          )
+        );
+
+        allow create: if isValidId(sessionId) && isValidId(reviewId) && isSignedIn() &&
+          isValidComparisonReview(incoming(), sessionId, reviewId) &&
+          incoming().updatedByUid == request.auth.uid &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/sessions/$(sessionId)) && (
+            isOwner() ||
+            get(/databases/$(database)/documents/sessions/$(sessionId)).data.ownerId == request.auth.uid
+          );
+
+        allow update: if isValidId(sessionId) && isValidId(reviewId) && isSignedIn() &&
+          isValidComparisonReview(incoming(), sessionId, reviewId) &&
+          incoming().id == existing().id &&
+          incoming().sessionId == existing().sessionId &&
+          incoming().rowKey == existing().rowKey &&
+          incoming().updatedByUid == request.auth.uid &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/sessions/$(sessionId)) && (
+            isOwner() ||
+            get(/databases/$(database)/documents/sessions/$(sessionId)).data.ownerId == request.auth.uid
+          ) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'matched', 'matchedByName', 'matchedAtMs', 'notes', 'updatedByUid', 'clientUpdatedAt', 'updatedAt'
+          ]);
+
+        allow delete: if isValidId(sessionId) && isValidId(reviewId) && (
           isOwner() ||
           (
             isSignedIn() &&

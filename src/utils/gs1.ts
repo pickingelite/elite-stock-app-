@@ -36,7 +36,9 @@ export function normalizeGtinToBarcode(gtin: string): string {
 }
 
 export function expandBarcodeCandidates(rawCode: string): string[] {
-  const clean = rawCode.trim();
+  const clean = rawCode
+    .replace(/[\u200e\u200f\u202a-\u202e\ufeff]/g, '')
+    .trim();
   if (!clean) return [];
   const candidates = new Set<string>([clean]);
   if (/^\d{14}$/.test(clean) && clean.startsWith('0')) {
@@ -46,6 +48,10 @@ export function expandBarcodeCandidates(rawCode: string): string[] {
   } else if (/^\d{12}$/.test(clean)) {
     candidates.add(`0${clean}`);
     candidates.add(`00${clean}`);
+  }
+  if (/^0+\d{4,}$/.test(clean)) {
+    const stripped = clean.replace(/^0+/, '');
+    if (stripped) candidates.add(stripped);
   }
   return Array.from(candidates);
 }

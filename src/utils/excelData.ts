@@ -51,31 +51,46 @@ function findBestHeaderIndex(
   return -1;
 }
 
-export async function parseSystemStockExcel(file: File): Promise<SystemStockItem[]> {
-  const rows = await parseSpreadsheetFile(file);
-  if (rows.length === 0) return [];
+export interface ParsedSystemStockRow extends SystemStockItem {
+  storeName?: string;
+}
 
-  const firstRow = rows[0];
-  const headers = firstRow.map(normalizeHeaderCell);
+export interface ParsedSystemStockResult {
+  items: ParsedSystemStockRow[];
+  hasStoreColumn: boolean;
+  detectedQtyHeader: string;
+}
 
-  const isStoreOrUserHeader = (h: string) =>
-    /محل|عميل|متجر|فرع|مستخدم|جارد|store|client|branch|user|counter/.test(h);
+const isStoreHeaderCell = (h: string) =>
+  /محل|عميل|متجر|فرع|صيدليه|جلسه|store|client|branch|pharmacy|session/.test(h);
 
-  const isCountedOrDiffHeader = (h: string) =>
-    /مجرود|مجرد|فعلي|جرد|counted|actual|الفرق|فرق|difference|diff|variance/.test(h);
+const isUserHeaderCell = (h: string) =>
+  /مستخدم|جارد|user|counter/.test(h);
+
+const isCountedOrDiffHeaderCell = (h: string) =>
+  /كميه مجروده|كميه مجرده|مجرود|مجرد|الكميه الفعليه|كميه فعليه|counted|actual|الفرق|فرق|difference|diff|variance/.test(
+    h
+  ) ||
+  (/جرد/.test(h) && !/قبل|نظام|دفتري|سابق|system|book|prev|opening/.test(h)) ||
+  (/فعلي/.test(h) && !/رصيد|مخزون|نظام|system/.test(h));
+
+function detectSystemStockColumns(rawRow: unknown[]) {
+  const headers = rawRow.map(normalizeHeaderCell);
 
   const barcodeCol = findBestHeaderIndex(headers, [
     (h) => /^(الباركود|باركود|barcode|ean|upc|sku)$/.test(h),
     (h) => /باركود|الباركود|barcode|ean|upc|sku/.test(h),
-    (h) => /كود الصنف|رمز الصنف|item code|product code|كود|رمز|code/.test(h),
+    (h) => /رقم الصنف|كود الصنف|رمز الصنف|item code|product code|كود|رمز|code/.test(h),
   ]);
 
   const nameCol = findBestHeaderIndex(headers, [
     (h) =>
-      !isStoreOrUserHeader(h) &&
+      !isStoreHeaderCell(h) &&
+      !isUserHeaderCell(h) &&
       /اسم الصنف|اسم المنتج|وصف الصنف|item name|product name/.test(h),
     (h) =>
-      !isStoreOrUserHeader(h) &&
+      !isStoreHeaderCell(h) &&
+      !isUserHeaderCell(h) &&
       /الصنف|المنتج|البيان|الوصف|name|item|product|title|description/.test(h),
   ]);
 
@@ -88,40 +103,103 @@ export async function parseSystemStockExcel(file: File): Promise<SystemStockItem
     (h) => /التصنيف|تصنيف|فئه|الفئه|قسم|القسم|category|cat|group|dept/.test(h),
   ]);
 
+  const storeCol = findBestHeaderIndex(headers, [
+    (h) => /^(اسم المحل|اسم العميل|المحل|العميل|الجلسه|الصيدليه|الفرع|store|client|store name|client name|branch|session)$/.test(h),
+    (h) => isStoreHeaderCell(h),
+  ]);
+
   const qtyCol = findBestHeaderIndex(headers, [
     (h) =>
-      !isCountedOrDiffHeader(h) &&
-      !isStoreOrUserHeader(h) &&
-      /كميه النظام|الكميه السابقه|كميه سابقه|رصيد النظام|الرصيد السابق|مخزون النظام|الكميه الدفتريه|رصيد دفتري|قبل الجرد|system qty|system quantity|prev qty|previous qty|system stock|book qty|opening/.test(
+      !isCountedOrDiffHeaderCell(h) &&
+      !isStoreHeaderCell(h) &&
+      !isUserHeaderCell(h) &&
+      /كميه النظام|كميه نظام|الكميه السابقه|كميه سابقه|رصيد النظام|الرصيد السابق|مخزون النظام|الكميه الدفتريه|كميه دفتريه|رصيد دفتري|قبل الجرد|جرد النظام|system qty|system quantity|systemqty|systemquantity|sys qty|sysqty|prev qty|previous qty|system stock|book qty|opening stock|opening qty|expected qty/.test(
         h
       ),
     (h) =>
-      !isCountedOrDiffHeader(h) &&
-      !isStoreOrUserHeader(h) &&
-      /النظام|نظام|السابق|سابقه|دفتري|مخزون|system|previous|prev|balance|stock|on hand/.test(h),
+      !isCountedOrDiffHeaderCell(h) &&
+      !isStoreHeaderCell(h) &&
+      !isUserHeaderCell(h) &&
+      /النظام|نظام|السابق|سابقه|دفتري|مخزون|system|previous|prev|book|opening|expected|on hand|onhand/.test(
+        h
+      ),
     (h) =>
-      !isCountedOrDiffHeader(h) &&
-      !isStoreOrUserHeader(h) &&
-      /الكميه|كميه|العدد|عدد|الرصيد|رصيد|متوفر|المتوفر|qty|quantity/.test(h),
+      !isCountedOrDiffHeaderCell(h) &&
+      !isStoreHeaderCell(h) &&
+      !isUserHeaderCell(h) &&
+      /^(الكميه|كميه|العدد|عدد|الرصيد|رصيد|المتوفر|متوفر|المتاح|الموجود|qty|quantity|balance|stock|available|avail|count|pcs|units)$/.test(
+        h
+      ),
+    (h) =>
+      !isCountedOrDiffHeaderCell(h) &&
+      !isStoreHeaderCell(h) &&
+      !isUserHeaderCell(h) &&
+      /الكميه|كميه|العدد|عدد|الرصيد|رصيد|متوفر|المتوفر|المتاح|الموجود|qty|quantity|balance|stock|available|avail|count/.test(
+        h
+      ),
   ]);
 
-  const hasHeader =
-    barcodeCol !== -1 || nameCol !== -1 || shelfCol !== -1 || qtyCol !== -1;
-  const startIdx = hasHeader ? 1 : 0;
+  const score =
+    (barcodeCol !== -1 ? 3 : 0) +
+    (qtyCol !== -1 ? 3 : 0) +
+    (nameCol !== -1 ? 2 : 0) +
+    (shelfCol !== -1 ? 1 : 0) +
+    (storeCol !== -1 ? 1 : 0) +
+    (categoryCol !== -1 ? 1 : 0);
 
-  let rBarcode = barcodeCol;
-  let rName = nameCol;
-  let rShelf = shelfCol;
-  const rCategory = categoryCol;
-  let rQty = qtyCol;
+  return {
+    headers,
+    barcodeCol,
+    nameCol,
+    shelfCol,
+    categoryCol,
+    storeCol,
+    qtyCol,
+    score,
+  };
+}
+
+export async function parseSystemStockExcelWithStores(
+  file: File
+): Promise<ParsedSystemStockResult> {
+  const rows = await parseSpreadsheetFile(file);
+  if (rows.length === 0) {
+    return { items: [], hasStoreColumn: false, detectedQtyHeader: '' };
+  }
+
+  let headerRowIdx = 0;
+  let bestCols = detectSystemStockColumns(rows[0]);
+  const maxHeaderScan = Math.min(10, rows.length);
+  for (let r = 1; r < maxHeaderScan; r += 1) {
+    const candidate = detectSystemStockColumns(rows[r]);
+    if (candidate.score > bestCols.score) {
+      bestCols = candidate;
+      headerRowIdx = r;
+    }
+  }
+
+  const headerRow = rows[headerRowIdx];
+  const hasHeader =
+    bestCols.barcodeCol !== -1 ||
+    bestCols.nameCol !== -1 ||
+    bestCols.shelfCol !== -1 ||
+    bestCols.qtyCol !== -1;
+  const startIdx = hasHeader ? headerRowIdx + 1 : 0;
+
+  let rBarcode = bestCols.barcodeCol;
+  let rName = bestCols.nameCol;
+  let rShelf = bestCols.shelfCol;
+  const rCategory = bestCols.categoryCol;
+  const rStore = bestCols.storeCol;
+  let rQty = bestCols.qtyCol;
 
   if (!hasHeader) {
-    if (firstRow.length >= 4) {
+    if (headerRow.length >= 4) {
       rBarcode = 0;
       rName = 1;
       rShelf = 2;
       rQty = 3;
-    } else if (firstRow.length === 3) {
+    } else if (headerRow.length === 3) {
       rBarcode = 0;
       rName = 1;
       rShelf = -1;
@@ -135,13 +213,16 @@ export async function parseSystemStockExcel(file: File): Promise<SystemStockItem
   } else {
     if (rBarcode === -1) rBarcode = 0;
     if (rQty === -1) {
-      rQty = firstRow.length >= 4 ? 3 : firstRow.length === 3 ? 2 : 1;
+      rQty = headerRow.length >= 4 ? 3 : headerRow.length === 3 ? 2 : 1;
     }
   }
 
-  // Keep distinct (barcode + shelf) entries separate so multi-location SKUs remain selectable,
-  // and sum quantities whenever the exact same (barcode + shelf) repeats across rows.
-  const map = new Map<string, SystemStockItem>();
+  const detectedQtyHeader =
+    hasHeader && rQty >= 0 ? unwrapCellText(headerRow[rQty]) : '';
+
+  // Keep distinct (store + barcode + shelf) entries separate,
+  // and sum quantities whenever the exact same (store + barcode + shelf) repeats across rows.
+  const map = new Map<string, ParsedSystemStockRow>();
 
   for (let i = startIdx; i < rows.length; i += 1) {
     const row = rows[i];
@@ -153,12 +234,21 @@ export async function parseSystemStockExcel(file: File): Promise<SystemStockItem
     const name = rName >= 0 ? unwrapCellText(row[rName]) : '';
     const shelf = rShelf >= 0 ? unwrapCellText(row[rShelf]).slice(0, 80) : '';
     const category = rCategory >= 0 ? unwrapCellText(row[rCategory]).slice(0, 80) : '';
+    const storeName = rStore >= 0 ? unwrapCellText(row[rStore]).slice(0, 140) : '';
 
+    const normalizedStoreKey = storeName.trim().replace(/\s+/g, ' ').toLowerCase();
     const normalizedShelfKey = shelf.trim().replace(/\s+/g, ' ').toLowerCase();
-    const key = `${barcode.trim()}::${normalizedShelfKey}`;
+    const key = `${normalizedStoreKey}::${barcode.trim()}::${normalizedShelfKey}`;
     const existing = map.get(key);
     if (!existing) {
-      map.set(key, { barcode: barcode.trim(), name, shelf: shelf.trim(), category, systemQty });
+      map.set(key, {
+        barcode: barcode.trim(),
+        name,
+        shelf: shelf.trim(),
+        category,
+        systemQty,
+        ...(storeName.trim() ? { storeName: storeName.trim() } : {}),
+      });
     } else {
       existing.systemQty += systemQty;
       if (!existing.name && name) existing.name = name;
@@ -166,6 +256,36 @@ export async function parseSystemStockExcel(file: File): Promise<SystemStockItem
     }
   }
 
+  return {
+    items: Array.from(map.values()),
+    hasStoreColumn: rStore !== -1,
+    detectedQtyHeader,
+  };
+}
+
+export async function parseSystemStockExcel(file: File): Promise<SystemStockItem[]> {
+  const parsed = await parseSystemStockExcelWithStores(file);
+  const map = new Map<string, SystemStockItem>();
+  for (const row of parsed.items) {
+    const barcode = row.barcode.trim();
+    if (!barcode) continue;
+    const normalizedShelfKey = (row.shelf || '').trim().replace(/\s+/g, ' ').toLowerCase();
+    const key = `${barcode}::${normalizedShelfKey}`;
+    const existing = map.get(key);
+    if (!existing) {
+      map.set(key, {
+        barcode,
+        name: row.name,
+        shelf: row.shelf,
+        category: row.category,
+        systemQty: Number(row.systemQty) || 0,
+      });
+    } else {
+      existing.systemQty += Number(row.systemQty) || 0;
+      if (!existing.name && row.name) existing.name = row.name;
+      if (!existing.category && row.category) existing.category = row.category;
+    }
+  }
   return Array.from(map.values());
 }
 
@@ -414,7 +534,11 @@ export function exportComparisonExcel(params: {
   const { storeName, rows, locale, isAllStores = false } = params;
   if (rows.length === 0) return;
 
-  const mainHeaders = UNIFIED_EXCEL_HEADERS[locale];
+  const mainHeaders = [
+    ...UNIFIED_EXCEL_HEADERS[locale],
+    locale === 'ar' ? 'تم المطابقة' : 'Reconciled',
+    locale === 'ar' ? 'ملاحظات' : 'Notes',
+  ];
 
   const sheetRows: Array<Array<string | number>> = [
     mainHeaders,
@@ -427,6 +551,8 @@ export function exportComparisonExcel(params: {
       Number(r.difference) || 0,
       r.usersLabel || '',
       r.storeName || storeName || '',
+      r.matched ? (locale === 'ar' ? 'نعم' : 'Yes') : locale === 'ar' ? 'لا' : 'No',
+      r.notes || '',
     ]),
   ];
 
@@ -434,6 +560,7 @@ export function exportComparisonExcel(params: {
   const shortage = rows.filter((r) => r.status === 'shortage').length;
   const surplus = rows.filter((r) => r.status === 'surplus').length;
   const unlisted = rows.filter((r) => r.status === 'unlisted').length;
+  const reconciledCount = rows.filter((r) => Boolean(r.matched)).length;
   const totalSystemQty = rows.reduce((sum, r) => sum + (Number(r.systemQty) || 0), 0);
   const totalCountedQty = rows.reduce((sum, r) => sum + (Number(r.countedQty) || 0), 0);
 
@@ -459,6 +586,7 @@ export function exportComparisonExcel(params: {
           ['نقص', shortage],
           ['زيادة', surplus],
           ['غير مسجل في النظام', unlisted],
+          ['تمت المطابقة (بواسطة المالك)', reconciledCount],
         ]
       : [
           ['Comparison Summary', 'Value'],
@@ -476,6 +604,7 @@ export function exportComparisonExcel(params: {
           ['Shortage', shortage],
           ['Surplus', surplus],
           ['Unlisted', unlisted],
+          ['Reconciled (Owner)', reconciledCount],
         ];
 
   if (uniqueStores.length > 1 || isAllStores) {

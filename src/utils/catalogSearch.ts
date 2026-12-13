@@ -3,10 +3,11 @@ import { CatalogItem } from '../types/stocktaking';
 export function searchCatalogInMemory(
   items: CatalogItem[],
   query: string,
-  limit = 60
+  limit?: number
 ): CatalogItem[] {
   const q = query.trim().toLowerCase();
-  if (!q) return items.slice(0, limit);
+  const hasLimit = typeof limit === 'number' && limit > 0;
+  if (!q) return hasLimit ? items.slice(0, limit) : items;
 
   const tokens = q.split(/\s+/).filter(Boolean);
   const matches: CatalogItem[] = [];
@@ -16,7 +17,7 @@ export function searchCatalogInMemory(
     const ok = tokens.every((tok) => haystack.includes(tok));
     if (ok) {
       matches.push(item);
-      if (matches.length >= limit) break;
+      if (hasLimit && matches.length >= limit) break;
     }
   }
 

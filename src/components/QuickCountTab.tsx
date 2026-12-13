@@ -11,6 +11,7 @@ import {
   Minus,
   PackageCheck,
   Plus,
+  RotateCcw,
   Search,
   Store,
   Tag,
@@ -29,6 +30,7 @@ import {
   ProductCategory,
   StocktakeSession,
   SystemStockItem,
+  UserSystemStockDataset,
 } from '../types/stocktaking';
 import { playDuplicateBeep, playScanBeep, unlockAudio } from '../utils/audio';
 import { getAllCatalogItems, getCatalogItemByBarcode } from '../utils/catalogDb';
@@ -39,6 +41,13 @@ import {
   parseSystemStockExcel,
 } from '../utils/excelData';
 import { expandBarcodeCandidates, parseGs1Barcode } from '../utils/gs1';
+import {
+  extractUniqueShelves,
+  mergeSessionSystemStocks,
+  resolveUserAssignedShelves,
+  resolveUserDedicatedStock,
+} from '../utils/sessionAccess';
+import { loadBatchCompletedAt, saveBatchCompletedAt } from '../utils/storage';
 import { BarcodeScannerModal } from './BarcodeScannerModal';
 import { SessionComparisonDataset } from './ComparisonTab';
 import { DuplicateAlertModal } from './DuplicateAlertModal';
@@ -57,9 +66,22 @@ interface QuickCountTabProps {
   countedItems: CountedItem[];
   systemStock: SystemStockItem[];
   systemFileName: string;
+  systemUploadedAtMs?: number;
+  userSystemStocks?: Record<string, UserSystemStockDataset>;
   onUploadSystemStock: (items: SystemStockItem[], fileName: string) => void;
+  onUploadMySystemStock?: (items: SystemStockItem[], fileName: string) => void;
   onUpsertCountedItem: (item: CountedItem, learnedCatalog?: CatalogItem) => void;
   onDeleteCountedItem: (itemId: string, sessionId?: string) => void;
+  onDeleteCountedItemsBatch?: (
+    targets: Array<{ id: string; sessionId: string }>
+  ) => Promise<void> | void;
+  onCompleteStocktake?: (summary: {
+    sessionId: string;
+    storeName: string;
+    countedRowsCount: number;
+    totalUnits: number;
+    fileName: string;
+  }) => Promise<void> | void;
   onNotify: (message: string, variant?: 'success' | 'error' | 'info') => void;
 }
 
@@ -106,9 +128,14 @@ export function QuickCountTab({
   countedItems,
   systemStock,
   systemFileName,
+  systemUploadedAtMs,
+  userSystemStocks = {},
   onUploadSystemStock,
+  onUploadMySystemStock,
   onUpsertCountedItem,
   onDeleteCountedItem,
+  onDeleteCountedItemsBatch,
+  onCompleteStocktake,
   onNotify,
 }: QuickCountTabProps) {
   const qc = strings.quickCount;
@@ -117,6 +144,7 @@ export function QuickCountTab({
 
   const barcodeInputRef = useRef<HTMLInputElement | null>(null);
   const preStockUploadRef = useRef<HTMLInputElement | null>(null);
+  const myExcelUploadRef = useRef<HTMLInputElement | null>(null);
 
   const [cameraOpen, setCameraOpen] = useState(false);
   const [lastCameraFeedback, setLastCameraFeedback] = useState<string | null>(null);
@@ -130,6 +158,25 @@ export function QuickCountTab({
   );
   const [entryExpiry, setEntryExpiry] = useState('');
   const [entryQty, setEntryQty] = useState<number>(1);
+
+  const [dedicatedSearch, setDedicatedSearch] = useState('');
+  const [dedicatedShelfFilter, setDedicatedShelfFilter] = useState('ALL');
+  const [dedicatedStatusFilter, setDedicatedStatusFilter] = useState<
+    'all' | 'pending' | 'counted'
+  >('all');
+  const [dedicatedDraftQty, setDedicatedDraftQty] = useState<Record<string, string>>({});
+  const [showAddChecklistForm, setShowAddChecklistForm] = useState(false);
+  const [newChecklistBarcode, setNewChecklistBarcode] = useState('');
+  const [newChecklistName, setNewChecklistName] = useState('');
+  const [newChecklistShelf, setNewChecklistShelf] = useState('');
+  const [newChecklistQty, setNewChecklistQty] = useState<number>(1);
+  const [isSubmittingStocktake, setIsSubmittingStocktake] = useState(false);
+  const [lastCompletedAt, setLastCompletedAt] = useState<number | null>(() =>
+    !isOwner && activeSession?.id
+      ? loadBatchCompletedAt(activeSession.id, currentUser.id)
+      : null
+  );
+  const [confirmClearRecords, setConfirmClearRecords] = useState(false);
 
   const [duplicateCandidate, setDuplicateCandidate] = useState<{
     existing: CountedItem;
@@ -151,19 +198,113 @@ export function QuickCountTab({
   >(isOwner ? { type: 'all' } : { type: 'mine' });
   const [searchQuery, setSearchQuery] = useState('');
 
+  const liveAccount = useMemo(
+    () => teamAccounts.find((a) => a.id === currentUser.id),
+    [teamAccounts, currentUser.id]
+  );
+
+  const canCounterUploadExcel = isOwner
+    ? true
+    : Boolean(
+        activeSession?.userUploadExcelMap?.[currentUser.id] ??
+          liveAccount?.canUploadExcel ??
+          currentUser.canUploadExcel ??
+          false
+      );
+
+  const { locationMode: userLocationMode, shelves: userAssignedShelves } = useMemo(
+    () => resolveUserAssignedShelves(currentUser, activeSession, teamAccounts),
+    [currentUser, activeSession, teamAccounts]
+  );
+
+  const hasRestrictedShelves =
+    !isOwner && userLocationMode === 'restricted' && userAssignedShelves.length > 0;
+
+  const dedicatedDataset = useMemo(
+    () => (isOwner ? null : resolveUserDedicatedStock(currentUser, userSystemStocks)),
+    [isOwner, currentUser, userSystemStocks]
+  );
+  const hasDedicatedExcel = Boolean(dedicatedDataset && dedicatedDataset.items.length > 0);
+
+  const latestExcelUploadedAt = Math.max(
+    dedicatedDataset?.uploadedAtMs || 0,
+    systemUploadedAtMs || 0
+  );
+  const batchCutoffMs = !isOwner ? lastCompletedAt : null;
+  const isAwaitingNewExcel =
+    !isOwner &&
+    lastCompletedAt !== null &&
+    latestExcelUploadedAt <= lastCompletedAt;
+
+  const [selectedAssignedShelf, setSelectedAssignedShelf] = useState<string>('');
+
+  useEffect(() => {
+    if (!hasRestrictedShelves) {
+      setSelectedAssignedShelf('');
+      return;
+    }
+    setSelectedAssignedShelf((prev) =>
+      prev && userAssignedShelves.includes(prev) ? prev : userAssignedShelves[0]
+    );
+  }, [hasRestrictedShelves, userAssignedShelves, activeSession?.id]);
+
+  const activeAssignedShelf = hasRestrictedShelves
+    ? selectedAssignedShelf || userAssignedShelves[0] || ''
+    : '';
+
   useEffect(() => {
     setEntryCategory(activeSession?.defaultCategory || 'other');
     setLookup({ mode: 'idle' });
     setBarcodeInput('');
+    setDedicatedSearch('');
+    setDedicatedShelfFilter('ALL');
+    setDedicatedStatusFilter('all');
+    setDedicatedDraftQty({});
+    setShowAddChecklistForm(false);
+    setNewChecklistBarcode('');
+    setNewChecklistName('');
+    setNewChecklistQty(1);
+    setConfirmClearRecords(false);
+    setLastCompletedAt(
+      !isOwner && activeSession?.id
+        ? loadBatchCompletedAt(activeSession.id, currentUser.id)
+        : null
+    );
     if (activeSession?.id) {
       setRecordSessionFilter(activeSession.id);
     }
-  }, [activeSession?.id, activeSession?.defaultCategory]);
+  }, [activeSession?.id, activeSession?.defaultCategory, isOwner, currentUser.id]);
 
-  // Index pre-stocktake Excel items by barcode (preserving all locations!)
+  useEffect(() => {
+    if (lookup.mode === 'idle') {
+      setEntryShelf(activeAssignedShelf);
+    }
+  }, [activeAssignedShelf, lookup.mode]);
+
+  const mergedOwnerSystemStock = useMemo(
+    () => (isOwner ? mergeSessionSystemStocks(systemStock, userSystemStocks) : []),
+    [isOwner, systemStock, userSystemStocks]
+  );
+
+  const effectiveSystemStockSource = useMemo(() => {
+    if (isOwner) return mergedOwnerSystemStock;
+    if (hasDedicatedExcel && dedicatedDataset) return dedicatedDataset.items;
+    return systemStock;
+  }, [isOwner, mergedOwnerSystemStock, hasDedicatedExcel, dedicatedDataset, systemStock]);
+
+  useEffect(() => {
+    setDedicatedShelfFilter('ALL');
+  }, [
+    isOwner,
+    hasDedicatedExcel,
+    dedicatedDataset?.fileName,
+    activeSession?.id,
+  ]);
+
+  // Index pre-stocktake Excel items (or user's dedicated Excel items) by barcode
   const preStockMap = useMemo(() => {
     const map = new Map<string, SystemStockItem[]>();
-    for (const s of systemStock) {
+    for (const s of effectiveSystemStockSource) {
       const code = s.barcode.trim();
       if (!code) continue;
       const arr = map.get(code);
@@ -171,16 +312,16 @@ export function QuickCountTab({
       else map.set(code, [s]);
     }
     return map;
-  }, [systemStock]);
+  }, [effectiveSystemStockSource]);
 
   const performLookup = async (rawCode: string, fromCamera = false) => {
-    if (!activeSession || isArchived) return;
+    if (!activeSession || isArchived || isAwaitingNewExcel) return;
     const parsed = parseGs1Barcode(rawCode);
     const candidates = expandBarcodeCandidates(parsed.barcode || rawCode);
     const primaryCode = candidates[0] ?? rawCode.trim();
     if (!primaryCode) return;
 
-    // 1. Check uploaded Pre-Stocktake Excel (with Locations & Previous Qty)
+    // 1. Check uploaded Pre-Stocktake Excel (or user's dedicated Excel)
     let preMatches: SystemStockItem[] = [];
     for (const candidate of candidates) {
       const hit = preStockMap.get(candidate);
@@ -190,8 +331,8 @@ export function QuickCountTab({
       }
     }
 
-    // 2. Also check IndexedDB Catalog
-    const catalogHit = await getCatalogItemByBarcode(primaryCode);
+    // 2. Also check IndexedDB Catalog (skipped if counter has a dedicated user Excel file)
+    const catalogHit = hasDedicatedExcel ? null : await getCatalogItemByBarcode(primaryCode);
     const catalogName = catalogHit
       ? locale === 'ar'
         ? catalogHit.nameAr || catalogHit.nameEn
@@ -203,15 +344,54 @@ export function QuickCountTab({
       activeSession.defaultCategory ||
       'other';
 
+    const assignedShelfSet = new Set(
+      userAssignedShelves.map((s) => s.trim().toLowerCase()).filter(Boolean)
+    );
+    const scopedPreMatches =
+      hasRestrictedShelves && preMatches.length > 0
+        ? preMatches.filter((m) =>
+            assignedShelfSet.has((m.shelf || '').trim().toLowerCase())
+          )
+        : preMatches;
+
     setEntryQty(1);
     setEntryExpiry(parsed.expiryDate || '');
     setEntryCategory(resolvedCategory);
 
-    if (preMatches.length === 1) {
+    if (preMatches.length > 0 && hasRestrictedShelves && scopedPreMatches.length === 0) {
       playScanBeep();
-      const hit = preMatches[0];
+      const itemName = preMatches[0].name || catalogName || '';
+      setEntryName(itemName);
+      setEntryShelf(activeAssignedShelf);
+      setLookup({
+        mode: 'single',
+        barcode: preMatches[0].barcode,
+        name: itemName,
+        shelf: activeAssignedShelf,
+        category: resolvedCategory,
+        systemQty: null,
+        fromPreStock: false,
+        expiryDate: parsed.expiryDate || '',
+        batchNumber: parsed.batchNumber || '',
+      });
+      if (fromCamera) {
+        setLastCameraFeedback(
+          `${itemName || preMatches[0].barcode}${
+            activeAssignedShelf ? ` · ${activeAssignedShelf}` : ''
+          }`
+        );
+        setCameraOpen(false);
+      }
+      return;
+    }
+
+    if (scopedPreMatches.length === 1) {
+      playScanBeep();
+      const hit = scopedPreMatches[0];
       const itemName = hit.name || catalogName || '';
-      const shelfVal = hit.shelf || catalogHit?.shelf || '';
+      const shelfVal = hasRestrictedShelves
+        ? hit.shelf || activeAssignedShelf
+        : hit.shelf || catalogHit?.shelf || '';
       setEntryName(itemName);
       setEntryShelf(shelfVal);
       setLookup({
@@ -232,21 +412,23 @@ export function QuickCountTab({
       return;
     }
 
-    if (preMatches.length > 1) {
+    if (scopedPreMatches.length > 1) {
       playScanBeep();
-      setEntryName(preMatches[0].name || catalogName || '');
-      setEntryShelf('');
+      setEntryName(scopedPreMatches[0].name || catalogName || '');
+      setEntryShelf(hasRestrictedShelves ? activeAssignedShelf : '');
       setLookup({
         mode: 'multi',
-        barcode: preMatches[0].barcode,
-        matches: preMatches,
+        barcode: scopedPreMatches[0].barcode,
+        matches: scopedPreMatches,
         selected: null,
         category: resolvedCategory,
         expiryDate: parsed.expiryDate || '',
         batchNumber: parsed.batchNumber || '',
       });
       if (fromCamera) {
-        setLastCameraFeedback(`${preMatches[0].name || preMatches[0].barcode} (${preMatches.length})`);
+        setLastCameraFeedback(
+          `${scopedPreMatches[0].name || scopedPreMatches[0].barcode} (${scopedPreMatches.length})`
+        );
         setCameraOpen(false);
       }
       return;
@@ -254,7 +436,7 @@ export function QuickCountTab({
 
     if (catalogHit) {
       playScanBeep();
-      const shelfVal = catalogHit.shelf || '';
+      const shelfVal = hasRestrictedShelves ? activeAssignedShelf : catalogHit.shelf || '';
       setEntryName(catalogName);
       setEntryShelf(shelfVal);
       setLookup({
@@ -279,63 +461,27 @@ export function QuickCountTab({
     const trimmedRaw = rawCode.trim();
     if (trimmedRaw.length >= 2 && !/^\d+$/.test(trimmedRaw)) {
       const qLower = trimmedRaw.toLowerCase();
-      const sysByName = systemStock.filter((s) =>
+      const sysByName = effectiveSystemStockSource.filter((s) =>
         s.name.toLowerCase().includes(qLower)
       );
-      if (sysByName.length === 1) {
+      const scopedSysByName =
+        hasRestrictedShelves && sysByName.length > 0
+          ? sysByName.filter((s) =>
+              assignedShelfSet.has((s.shelf || '').trim().toLowerCase())
+            )
+          : sysByName;
+
+      if (sysByName.length > 0 && hasRestrictedShelves && scopedSysByName.length === 0) {
         const hit = sysByName[0];
         playScanBeep();
         setEntryName(hit.name);
-        setEntryShelf(hit.shelf);
+        setEntryShelf(activeAssignedShelf);
         setEntryCategory(hit.category || activeSession.defaultCategory || 'other');
         setLookup({
           mode: 'single',
           barcode: hit.barcode,
           name: hit.name,
-          shelf: hit.shelf,
-          category: hit.category || activeSession.defaultCategory || 'other',
-          systemQty: hit.systemQty,
-          fromPreStock: true,
-          expiryDate: '',
-          batchNumber: '',
-        });
-        return;
-      }
-      if (sysByName.length > 1) {
-        const firstBarcode = sysByName[0].barcode;
-        const sameBarcodeHits = sysByName.filter((s) => s.barcode === firstBarcode);
-        if (sameBarcodeHits.length > 1) {
-          playScanBeep();
-          setEntryName(sameBarcodeHits[0].name);
-          setEntryShelf('');
-          setLookup({
-            mode: 'multi',
-            barcode: firstBarcode,
-            matches: sameBarcodeHits,
-            selected: null,
-            category: sameBarcodeHits[0].category || activeSession.defaultCategory || 'other',
-            expiryDate: '',
-            batchNumber: '',
-          });
-          return;
-        }
-      }
-
-      const allCat = await getAllCatalogItems();
-      const catHits = searchCatalogInMemory(allCat, trimmedRaw, 1);
-      if (catHits.length > 0) {
-        const hit = catHits[0];
-        const hitName =
-          locale === 'ar' ? hit.nameAr || hit.nameEn : hit.nameEn || hit.nameAr;
-        playScanBeep();
-        setEntryName(hitName);
-        setEntryShelf(hit.shelf || '');
-        setEntryCategory(hit.category || activeSession.defaultCategory || 'other');
-        setLookup({
-          mode: 'single',
-          barcode: hit.barcode,
-          name: hitName,
-          shelf: hit.shelf || '',
+          shelf: activeAssignedShelf,
           category: hit.category || activeSession.defaultCategory || 'other',
           systemQty: null,
           fromPreStock: false,
@@ -344,12 +490,82 @@ export function QuickCountTab({
         });
         return;
       }
+
+      if (scopedSysByName.length === 1) {
+        const hit = scopedSysByName[0];
+        const shelfVal = hasRestrictedShelves
+          ? hit.shelf || activeAssignedShelf
+          : hit.shelf;
+        playScanBeep();
+        setEntryName(hit.name);
+        setEntryShelf(shelfVal);
+        setEntryCategory(hit.category || activeSession.defaultCategory || 'other');
+        setLookup({
+          mode: 'single',
+          barcode: hit.barcode,
+          name: hit.name,
+          shelf: shelfVal,
+          category: hit.category || activeSession.defaultCategory || 'other',
+          systemQty: hit.systemQty,
+          fromPreStock: true,
+          expiryDate: '',
+          batchNumber: '',
+        });
+        return;
+      }
+      if (scopedSysByName.length > 1) {
+        const firstBarcode = scopedSysByName[0].barcode;
+        const sameBarcodeHits = scopedSysByName.filter((s) => s.barcode === firstBarcode);
+        if (sameBarcodeHits.length > 1) {
+          playScanBeep();
+          setEntryName(sameBarcodeHits[0].name);
+          setEntryShelf(hasRestrictedShelves ? activeAssignedShelf : '');
+          setLookup({
+            mode: 'multi',
+            barcode: firstBarcode,
+            matches: sameBarcodeHits,
+            selected: null,
+            category:
+              sameBarcodeHits[0].category || activeSession.defaultCategory || 'other',
+            expiryDate: '',
+            batchNumber: '',
+          });
+          return;
+        }
+      }
+
+      if (!hasDedicatedExcel) {
+        const allCat = await getAllCatalogItems();
+        const catHits = searchCatalogInMemory(allCat, trimmedRaw, 1);
+        if (catHits.length > 0) {
+          const hit = catHits[0];
+          const hitName =
+            locale === 'ar' ? hit.nameAr || hit.nameEn : hit.nameEn || hit.nameAr;
+          const shelfVal = hasRestrictedShelves ? activeAssignedShelf : hit.shelf || '';
+          playScanBeep();
+          setEntryName(hitName);
+          setEntryShelf(shelfVal);
+          setEntryCategory(hit.category || activeSession.defaultCategory || 'other');
+          setLookup({
+            mode: 'single',
+            barcode: hit.barcode,
+            name: hitName,
+            shelf: shelfVal,
+            category: hit.category || activeSession.defaultCategory || 'other',
+            systemQty: null,
+            fromPreStock: false,
+            expiryDate: '',
+            batchNumber: '',
+          });
+          return;
+        }
+      }
     }
 
     // Unknown item
     playDuplicateBeep();
     setEntryName('');
-    setEntryShelf('');
+    setEntryShelf(hasRestrictedShelves ? activeAssignedShelf : '');
     setLookup({
       mode: 'unknown',
       barcode: primaryCode,
@@ -371,7 +587,9 @@ export function QuickCountTab({
     let lastTime = 0;
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (cameraOpen || duplicateCandidate || !activeSession || isArchived) return;
+      if (cameraOpen || duplicateCandidate || !activeSession || isArchived || isAwaitingNewExcel) {
+        return;
+      }
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
@@ -425,6 +643,33 @@ export function QuickCountTab({
     }
   };
 
+  const handleUploadMyExcel = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !onUploadMySystemStock) return;
+    try {
+      const items = await parseSystemStockExcel(file);
+      if (items.length === 0) {
+        onNotify(
+          locale === 'ar' ? 'الملف فارغ أو لا يحتوي على باركود.' : 'File has no valid rows.',
+          'error'
+        );
+        return;
+      }
+      onUploadMySystemStock(items, file.name);
+      setDedicatedSearch('');
+      setDedicatedShelfFilter('ALL');
+      setDedicatedStatusFilter('all');
+      setDedicatedDraftQty({});
+      onNotify(qc.myExcelLoadedTitle(items.length, file.name), 'success');
+    } catch {
+      onNotify(
+        locale === 'ar' ? 'تعذر قراءة ملف Excel.' : 'Failed to read Excel file.',
+        'error'
+      );
+    }
+  };
+
   const handleBarcodeFormSubmit = (e: FormEvent) => {
     e.preventDefault();
     unlockAudio();
@@ -449,13 +694,14 @@ export function QuickCountTab({
       lookup.mode === 'multi' && lookup.selected
         ? lookup.selected.name || entryName.trim()
         : entryName.trim() || (lookup.mode === 'single' ? lookup.name : '');
-    const finalShelf =
+    const rawShelf =
       lookup.mode === 'multi' && lookup.selected
         ? lookup.selected.shelf
         : entryShelf.trim();
+    const finalShelf = hasRestrictedShelves ? rawShelf || activeAssignedShelf : rawShelf;
     const finalExpiry = entryExpiry.trim();
     const finalBatch = lookup.batchNumber || '';
-    const qty = Math.max(1, Math.round(Number(entryQty) || 1));
+    const qty = Math.max(0, Math.round(Number(entryQty) || 0));
 
     if (activeSession.requireExpiryDate && !finalExpiry) {
       onNotify(
@@ -478,7 +724,7 @@ export function QuickCountTab({
     }
 
     const learnedCatalog: CatalogItem | undefined =
-      lookup.mode === 'unknown' && finalName
+      lookup.mode === 'unknown' && finalName && !hasDedicatedExcel
         ? {
             barcode,
             nameAr: finalName,
@@ -490,10 +736,11 @@ export function QuickCountTab({
           }
         : undefined;
 
-    // Check duplicate strictly within the current user's own counted items (so counters never see other users' counts)
+    // Check duplicate strictly within the current user's active round counted items
     const shelfKey = finalShelf.trim().toLowerCase();
     const existing = countedItems.find(
       (item) =>
+        (!batchCutoffMs || item.updatedAt > batchCutoffMs) &&
         (item.countedById === currentUser.id ||
           item.countedByName.trim().toLowerCase() ===
             currentUser.name.trim().toLowerCase()) &&
@@ -544,7 +791,7 @@ export function QuickCountTab({
     setLookup({ mode: 'idle' });
     setBarcodeInput('');
     setEntryName('');
-    setEntryShelf('');
+    setEntryShelf(activeAssignedShelf || '');
     setEntryExpiry('');
     setEntryQty(1);
     barcodeInputRef.current?.focus();
@@ -582,7 +829,7 @@ export function QuickCountTab({
     if (item.countedByName.trim().toLowerCase() === targetLower) return true;
     const breakdown = item.userBreakdown || {};
     return Object.entries(breakdown).some(
-      ([u, q]) => u.trim().toLowerCase() === targetLower && q > 0
+      ([u, q]) => u.trim().toLowerCase() === targetLower && (q > 0 || item.quantity === 0)
     );
   };
 
@@ -590,7 +837,8 @@ export function QuickCountTab({
     const targetLower = targetName.trim().toLowerCase();
     const breakdown = item.userBreakdown || {};
     const hit = Object.entries(breakdown).find(
-      ([u, q]) => u.trim().toLowerCase() === targetLower && q > 0
+      ([u, q]) =>
+        u.trim().toLowerCase() === targetLower && (q > 0 || item.quantity === 0)
     );
     if (hit) return hit[1];
     return item.quantity;
@@ -601,7 +849,7 @@ export function QuickCountTab({
     nextQty: number,
     filterUser?: string
   ) => {
-    const safeQty = Math.max(1, nextQty);
+    const safeQty = Math.max(0, Math.round(Number(nextQty) || 0));
     const currentBreakdown = { ...(item.userBreakdown || {}) };
     const entries = Object.entries(currentBreakdown).filter(([, q]) => q > 0);
 
@@ -621,7 +869,7 @@ export function QuickCountTab({
             );
       onUpsertCountedItem({
         ...item,
-        quantity: Math.max(1, nextTotal),
+        quantity: Math.max(0, nextTotal),
         userBreakdown: currentBreakdown,
         updatedAt: Date.now(),
       });
@@ -644,6 +892,445 @@ export function QuickCountTab({
       quantity: safeQty,
       updatedAt: Date.now(),
     });
+  };
+
+  const handleSaveDedicatedRow = (
+    sysRow: SystemStockItem,
+    qty: number,
+    existingItem: CountedItem | undefined
+  ) => {
+    if (!activeSession || isArchived) return;
+    const safeQty = Math.max(0, Math.round(Number(qty) || 0));
+    const effectiveShelf =
+      (sysRow.shelf || '').trim() || (hasRestrictedShelves ? activeAssignedShelf : '');
+    const rowKey = `${sysRow.barcode.trim()}::${effectiveShelf.replace(/\s+/g, ' ').toLowerCase()}`;
+
+    if (existingItem) {
+      const nextBreakdown = {
+        ...(existingItem.userBreakdown || {}),
+        [currentUser.name]: safeQty,
+      };
+      onUpsertCountedItem({
+        ...existingItem,
+        storeName: activeSession.clientName,
+        name: sysRow.name || existingItem.name,
+        shelf: effectiveShelf || existingItem.shelf || '',
+        quantity: safeQty,
+        countedById: currentUser.id,
+        countedByName: currentUser.name,
+        userBreakdown: nextBreakdown,
+        updatedAt: Date.now(),
+      });
+    } else {
+      const created: CountedItem = {
+        id: `item_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+        sessionId: activeSession.id,
+        storeName: activeSession.clientName,
+        barcode: sysRow.barcode.trim(),
+        name: sysRow.name || '',
+        category: sysRow.category || activeSession.defaultCategory || 'other',
+        shelf: effectiveShelf,
+        expiryDate: '',
+        batchNumber: '',
+        quantity: safeQty,
+        countedById: currentUser.id,
+        countedByName: currentUser.name,
+        deviceUid: currentUser.authUid || currentUser.id,
+        userBreakdown: { [currentUser.name]: safeQty },
+        updatedAt: Date.now(),
+      };
+      onUpsertCountedItem(created);
+    }
+    setDedicatedDraftQty((prev) => ({ ...prev, [rowKey]: String(safeQty) }));
+    onNotify(qc.savedToast(sysRow.name || sysRow.barcode, safeQty), 'success');
+  };
+
+  const sessionExcelChecklist = useMemo(() => {
+    const rawItems: SystemStockItem[] = isAwaitingNewExcel
+      ? []
+      : isOwner
+        ? mergedOwnerSystemStock
+        : hasDedicatedExcel && dedicatedDataset
+          ? dedicatedDataset.items
+          : systemStock;
+
+    const normShelf = (s: string) => s.trim().replace(/\s+/g, ' ').toLowerCase();
+    const myNameLower = currentUser.name.trim().toLowerCase();
+    const restrictedSet = new Set(userAssignedShelves.map(normShelf).filter(Boolean));
+
+    // For a shared session-level Excel (no per-user file), scope to assigned shelves if any match
+    let sourceItems = rawItems;
+    if (!isOwner && !hasDedicatedExcel && hasRestrictedShelves && restrictedSet.size > 0) {
+      const matchingRestricted = rawItems.filter((it) =>
+        restrictedSet.has(normShelf(it.shelf || ''))
+      );
+      if (matchingRestricted.length > 0) {
+        sourceItems = matchingRestricted;
+      }
+    }
+
+    const myMatchedByKey = new Map<string, CountedItem>();
+    const myCountedList: CountedItem[] = [];
+    const teamTotalByKey = new Map<string, number>();
+
+    for (const c of countedItems) {
+      if (batchCutoffMs && c.updatedAt <= batchCutoffMs) continue;
+      const k = `${c.barcode.trim()}::${normShelf(c.shelf || '')}`;
+      if (isOwner) {
+        teamTotalByKey.set(k, (teamTotalByKey.get(k) || 0) + (Number(c.quantity) || 0));
+      }
+      const isMine =
+        c.countedById === currentUser.id ||
+        c.countedByName.trim().toLowerCase() === myNameLower ||
+        Object.entries(c.userBreakdown || {}).some(
+          ([u, q]) => u.trim().toLowerCase() === myNameLower && (q > 0 || c.quantity === 0)
+        );
+      if (!isMine) continue;
+      myCountedList.push(c);
+      if (!myMatchedByKey.has(k)) {
+        myMatchedByKey.set(k, c);
+      }
+    }
+
+    const matchedItemIds = new Set<string>();
+    const allMapped = sourceItems.map((it) => {
+      const effectiveShelf =
+        (it.shelf || '').trim() || (hasRestrictedShelves ? activeAssignedShelf : '');
+      const key = `${it.barcode.trim()}::${normShelf(effectiveShelf)}`;
+      const fallbackKey = `${it.barcode.trim()}::${normShelf(it.shelf || '')}`;
+      const matchedItem = myMatchedByKey.get(key) || myMatchedByKey.get(fallbackKey);
+      if (matchedItem) matchedItemIds.add(matchedItem.id);
+      const savedQty = matchedItem ? getUserQtyForItem(matchedItem, currentUser.name) : null;
+      const teamTotalQty = isOwner
+        ? (teamTotalByKey.get(key) ?? teamTotalByKey.get(fallbackKey) ?? 0)
+        : 0;
+      return {
+        key,
+        item: it,
+        effectiveShelf,
+        matchedItem,
+        savedQty,
+        teamTotalQty,
+        isExtraAdded: false,
+      };
+    });
+
+    // Include counter-added or manually scanned items not present in the uploaded Excel list
+    if (!isOwner && !isAwaitingNewExcel) {
+      for (const c of myCountedList) {
+        if (matchedItemIds.has(c.id)) continue;
+        const effectiveShelf = (c.shelf || '').trim();
+        const extraKey = `extra_${c.id}`;
+        const savedQty = getUserQtyForItem(c, currentUser.name);
+        allMapped.unshift({
+          key: extraKey,
+          item: {
+            barcode: c.barcode,
+            name: c.name || qc.unnamedItem,
+            shelf: effectiveShelf,
+            category: c.category || 'other',
+            systemQty: 0,
+          },
+          effectiveShelf,
+          matchedItem: c,
+          savedQty,
+          teamTotalQty: 0,
+          isExtraAdded: true,
+        });
+      }
+    }
+
+    if (allMapped.length === 0) {
+      return {
+        mode: 'none' as 'none' | 'dedicated' | 'session' | 'owner',
+        fileName: '',
+        totalCount: 0,
+        countedCount: 0,
+        shelves: [] as string[],
+        allRows: [] as Array<{
+          key: string;
+          item: SystemStockItem;
+          effectiveShelf: string;
+          matchedItem?: CountedItem;
+          savedQty: number | null;
+          teamTotalQty: number;
+          isExtraAdded: boolean;
+        }>,
+        rows: [] as Array<{
+          key: string;
+          item: SystemStockItem;
+          effectiveShelf: string;
+          matchedItem?: CountedItem;
+          savedQty: number | null;
+          teamTotalQty: number;
+          isExtraAdded: boolean;
+        }>,
+      };
+    }
+
+    const shelves = extractUniqueShelves(allMapped.map((r) => ({ ...r.item, shelf: r.effectiveShelf })));
+    const countedCount = allMapped.filter((r) => r.matchedItem !== undefined).length;
+    const qLower = dedicatedSearch.trim().toLowerCase();
+
+    const filteredRows = allMapped.filter((r) => {
+      if (
+        dedicatedShelfFilter !== 'ALL' &&
+        normShelf(r.effectiveShelf || '') !== normShelf(dedicatedShelfFilter)
+      ) {
+        return false;
+      }
+      if (dedicatedStatusFilter === 'pending' && r.matchedItem !== undefined) return false;
+      if (dedicatedStatusFilter === 'counted' && r.matchedItem === undefined) return false;
+      if (!qLower) return true;
+      return (
+        r.item.barcode.toLowerCase().includes(qLower) ||
+        r.item.name.toLowerCase().includes(qLower) ||
+        (r.effectiveShelf || '').toLowerCase().includes(qLower)
+      );
+    });
+
+    const userFilesLabel = Object.values(userSystemStocks)
+      .map((ds) => ds.fileName)
+      .filter(Boolean)
+      .join('، ');
+    const resolvedFileName = isOwner
+      ? systemFileName || userFilesLabel
+      : hasDedicatedExcel && dedicatedDataset
+        ? dedicatedDataset.fileName
+        : systemFileName;
+
+    return {
+      mode: isOwner
+        ? ('owner' as const)
+        : hasDedicatedExcel
+          ? ('dedicated' as const)
+          : ('session' as const),
+      fileName: resolvedFileName,
+      totalCount: allMapped.length,
+      countedCount,
+      shelves,
+      allRows: allMapped,
+      rows: filteredRows,
+    };
+  }, [
+    isAwaitingNewExcel,
+    isOwner,
+    mergedOwnerSystemStock,
+    hasDedicatedExcel,
+    dedicatedDataset,
+    systemStock,
+    systemFileName,
+    userSystemStocks,
+    currentUser.id,
+    currentUser.name,
+    userAssignedShelves,
+    hasRestrictedShelves,
+    activeAssignedShelf,
+    countedItems,
+    batchCutoffMs,
+    dedicatedSearch,
+    dedicatedShelfFilter,
+    dedicatedStatusFilter,
+    qc.unnamedItem,
+  ]);
+
+  const handleAddChecklistItem = (e: FormEvent) => {
+    e.preventDefault();
+    if (!activeSession || isArchived) return;
+    const cleanName = newChecklistName.trim();
+    const rawBarcode = newChecklistBarcode.trim();
+    if (!rawBarcode && !cleanName) {
+      onNotify(
+        locale === 'ar' ? 'أدخل الباركود أو اسم الصنف.' : 'Enter barcode or item name.',
+        'error'
+      );
+      return;
+    }
+    const finalBarcode =
+      rawBarcode || `MANUAL-${Date.now().toString(36).toUpperCase()}`;
+    const rawShelf = newChecklistShelf.trim();
+    const finalShelf = hasRestrictedShelves
+      ? rawShelf || activeAssignedShelf
+      : rawShelf;
+    const safeQty = Math.max(0, Math.round(Number(newChecklistQty) || 0));
+
+    const myNameLower = currentUser.name.trim().toLowerCase();
+    const existing = countedItems.find(
+      (it) =>
+        (!batchCutoffMs || it.updatedAt > batchCutoffMs) &&
+        (it.countedById === currentUser.id ||
+          it.countedByName.trim().toLowerCase() === myNameLower) &&
+        it.barcode.trim() === finalBarcode &&
+        (it.shelf || '').trim().toLowerCase() === finalShelf.toLowerCase()
+    );
+
+    if (existing) {
+      const updated: CountedItem = {
+        ...existing,
+        storeName: activeSession.clientName,
+        name: cleanName || existing.name,
+        shelf: finalShelf || existing.shelf || '',
+        quantity: safeQty,
+        countedById: currentUser.id,
+        countedByName: currentUser.name,
+        userBreakdown: {
+          ...(existing.userBreakdown || {}),
+          [currentUser.name]: safeQty,
+        },
+        updatedAt: Date.now(),
+      };
+      onUpsertCountedItem(updated);
+    } else {
+      const created: CountedItem = {
+        id: `item_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+        sessionId: activeSession.id,
+        storeName: activeSession.clientName,
+        barcode: finalBarcode,
+        name: cleanName || finalBarcode,
+        category: activeSession.defaultCategory || 'other',
+        shelf: finalShelf,
+        expiryDate: '',
+        batchNumber: '',
+        quantity: safeQty,
+        countedById: currentUser.id,
+        countedByName: currentUser.name,
+        deviceUid: currentUser.authUid || currentUser.id,
+        userBreakdown: { [currentUser.name]: safeQty },
+        updatedAt: Date.now(),
+      };
+      onUpsertCountedItem(created);
+    }
+
+    onNotify(qc.savedToast(cleanName || finalBarcode, safeQty), 'success');
+    setNewChecklistBarcode('');
+    setNewChecklistName('');
+    setNewChecklistShelf(activeAssignedShelf || '');
+    setNewChecklistQty(1);
+    setShowAddChecklistForm(false);
+  };
+
+  const handleDeleteChecklistRow = (row: {
+    key: string;
+    item: SystemStockItem;
+    effectiveShelf: string;
+    matchedItem?: CountedItem;
+    isExtraAdded: boolean;
+  }) => {
+    if (!activeSession || isArchived || isOwner) return;
+    if (row.matchedItem) {
+      onDeleteCountedItem(row.matchedItem.id, activeSession.id);
+    }
+
+    setDedicatedDraftQty((prev) => {
+      if (!(row.key in prev)) return prev;
+      const next = { ...prev };
+      delete next[row.key];
+      return next;
+    });
+
+    if (!row.isExtraAdded && onUploadMySystemStock) {
+      const normShelf = (s: string) => s.trim().replace(/\s+/g, ' ').toLowerCase();
+      const targetCode = row.item.barcode.trim();
+      const targetShelfNorm = normShelf(row.item.shelf || '');
+
+      const baseSource =
+        hasDedicatedExcel && dedicatedDataset
+          ? dedicatedDataset.items
+          : systemStock;
+      const baseFileName =
+        hasDedicatedExcel && dedicatedDataset
+          ? dedicatedDataset.fileName
+          : systemFileName || activeSession.clientName;
+
+      let removed = false;
+      const remaining = baseSource.filter((it) => {
+        if (
+          !removed &&
+          it.barcode.trim() === targetCode &&
+          normShelf(it.shelf || '') === targetShelfNorm
+        ) {
+          removed = true;
+          return false;
+        }
+        return true;
+      });
+      onUploadMySystemStock(remaining, remaining.length > 0 ? baseFileName : '');
+    }
+
+    onNotify(
+      locale === 'ar'
+        ? `تم حذف الصنف "${row.item.name || row.item.barcode}" من قائمتك.`
+        : `Removed "${row.item.name || row.item.barcode}" from your list.`,
+      'info'
+    );
+  };
+
+  const handleClickCompleteStocktake = async () => {
+    if (!activeSession || isArchived || isOwner || isSubmittingStocktake) return;
+    setIsSubmittingStocktake(true);
+    try {
+      // Flush any typed but unsaved checklist quantities first
+      let rowsCount = 0;
+      let totalUnits = 0;
+      const flushedIds = new Set<string>();
+
+      for (const r of sessionExcelChecklist.allRows) {
+        const rawDraft = dedicatedDraftQty[r.key];
+        const hasDraft = rawDraft !== undefined && rawDraft.trim() !== '';
+        if (hasDraft) {
+          const parsedQty = Math.max(0, Number.parseInt(rawDraft, 10) || 0);
+          if (r.savedQty === null || parsedQty !== r.savedQty) {
+            handleSaveDedicatedRow(r.item, parsedQty, r.matchedItem);
+          }
+          rowsCount += 1;
+          totalUnits += parsedQty;
+          if (r.matchedItem) flushedIds.add(r.matchedItem.id);
+        } else if (r.matchedItem) {
+          const q = r.savedQty ?? getUserQtyForItem(r.matchedItem, currentUser.name);
+          rowsCount += 1;
+          totalUnits += q;
+          flushedIds.add(r.matchedItem.id);
+        }
+      }
+
+      const myNameLower = currentUser.name.trim().toLowerCase();
+      for (const c of countedItems) {
+        if (batchCutoffMs && c.updatedAt <= batchCutoffMs) continue;
+        if (flushedIds.has(c.id)) continue;
+        const isMine =
+          c.countedById === currentUser.id ||
+          c.countedByName.trim().toLowerCase() === myNameLower ||
+          Object.entries(c.userBreakdown || {}).some(
+            ([u, q]) => u.trim().toLowerCase() === myNameLower && (q > 0 || c.quantity === 0)
+          );
+        if (isMine) {
+          rowsCount += 1;
+          totalUnits += getUserQtyForItem(c, currentUser.name);
+        }
+      }
+
+      if (onCompleteStocktake) {
+        await onCompleteStocktake({
+          sessionId: activeSession.id,
+          storeName: activeSession.clientName,
+          countedRowsCount: rowsCount,
+          totalUnits,
+          fileName: sessionExcelChecklist.fileName || '',
+        });
+      }
+      const completedAt = Date.now();
+      saveBatchCompletedAt(activeSession.id, currentUser.id, completedAt);
+      setLastCompletedAt(completedAt);
+      setDedicatedDraftQty({});
+      setDedicatedSearch('');
+      setDedicatedShelfFilter('ALL');
+      setDedicatedStatusFilter('all');
+      setShowAddChecklistForm(false);
+      setLookup({ mode: 'idle' });
+      setBarcodeInput('');
+    } finally {
+      setIsSubmittingStocktake(false);
+    }
   };
 
   const filterableSessions = useMemo(() => {
@@ -675,13 +1362,14 @@ export function QuickCountTab({
     const map: Record<string, SystemStockItem[]> = {};
     for (const s of filterableSessions) {
       if (activeSession && s.id === activeSession.id) {
-        map[s.id] = systemStock;
+        map[s.id] = mergeSessionSystemStocks(systemStock, userSystemStocks);
       } else {
-        map[s.id] = sessionDatasets[s.id]?.systemStock ?? [];
+        const ds = sessionDatasets[s.id];
+        map[s.id] = mergeSessionSystemStocks(ds?.systemStock ?? [], ds?.userSystemStocks);
       }
     }
     return map;
-  }, [filterableSessions, activeSession, systemStock, sessionDatasets]);
+  }, [filterableSessions, activeSession, systemStock, userSystemStocks, sessionDatasets]);
 
   const sessionCountBadges = useMemo(() => {
     const myNameLower = currentUser.name.trim().toLowerCase();
@@ -692,15 +1380,19 @@ export function QuickCountTab({
         activeSession && s.id === activeSession.id
           ? countedItems
           : sessionDatasets[s.id]?.countedItems ?? [];
+      const sessCutoff = !isOwner ? loadBatchCompletedAt(s.id, currentUser.id) : null;
       const countForRole = isOwner
         ? raw.length
         : raw.filter(
             (item) =>
-              item.countedById === currentUser.id ||
-              item.countedByName.trim().toLowerCase() === myNameLower ||
-              Object.entries(item.userBreakdown || {}).some(
-                ([u, q]) => u.trim().toLowerCase() === myNameLower && q > 0
-              )
+              (!sessCutoff || item.updatedAt > sessCutoff) &&
+              (item.countedById === currentUser.id ||
+                item.countedByName.trim().toLowerCase() === myNameLower ||
+                Object.entries(item.userBreakdown || {}).some(
+                  ([u, q]) =>
+                    u.trim().toLowerCase() === myNameLower &&
+                    (q > 0 || item.quantity === 0)
+                ))
           ).length;
       counts[s.id] = countForRole;
       total += countForRole;
@@ -714,30 +1406,46 @@ export function QuickCountTab({
     isOwner,
     currentUser.id,
     currentUser.name,
+    lastCompletedAt,
   ]);
 
   const sessionFilteredPool = useMemo(() => {
+    const filterByCounterRound = (list: CountedItem[], sId: string): CountedItem[] => {
+      if (isOwner) return list;
+      const cutoff =
+        activeSession && sId === activeSession.id
+          ? batchCutoffMs
+          : loadBatchCompletedAt(sId, currentUser.id);
+      return cutoff ? list.filter((it) => it.updatedAt > cutoff) : list;
+    };
+
     if (effectiveRecordSessionFilter === 'ALL') {
       const combined: CountedItem[] = [];
       for (const s of filterableSessions) {
-        const list =
+        const raw =
           activeSession && s.id === activeSession.id
             ? countedItems
             : sessionDatasets[s.id]?.countedItems ?? [];
-        combined.push(...list);
+        combined.push(...filterByCounterRound(raw, s.id));
       }
       return combined.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
     }
     if (activeSession && effectiveRecordSessionFilter === activeSession.id) {
-      return countedItems;
+      return filterByCounterRound(countedItems, activeSession.id);
     }
-    return sessionDatasets[effectiveRecordSessionFilter]?.countedItems ?? [];
+    return filterByCounterRound(
+      sessionDatasets[effectiveRecordSessionFilter]?.countedItems ?? [],
+      effectiveRecordSessionFilter
+    );
   }, [
     effectiveRecordSessionFilter,
     filterableSessions,
     activeSession,
     countedItems,
     sessionDatasets,
+    isOwner,
+    batchCutoffMs,
+    currentUser.id,
   ]);
 
   const myCountedPool = useMemo(() => {
@@ -747,7 +1455,8 @@ export function QuickCountTab({
         item.countedById === currentUser.id ||
         item.countedByName.trim().toLowerCase() === myName ||
         Object.entries(item.userBreakdown || {}).some(
-          ([u, q]) => u.trim().toLowerCase() === myName && q > 0
+          ([u, q]) =>
+            u.trim().toLowerCase() === myName && (q > 0 || item.quantity === 0)
         )
     );
   }, [sessionFilteredPool, currentUser.id, currentUser.name]);
@@ -866,6 +1575,74 @@ export function QuickCountTab({
     });
   }, [scopedPool, categoryFilter, searchQuery, storeNameBySession]);
 
+  const defaultScopeType = isOwner ? 'all' : 'mine';
+  const hasActiveRecordFilters =
+    searchQuery.trim().length > 0 ||
+    categoryFilter !== 'ALL' ||
+    scopeFilter.type !== defaultScopeType ||
+    (Boolean(activeSession?.id) && effectiveRecordSessionFilter !== activeSession?.id);
+
+  const clearableVisibleItems = useMemo(
+    () =>
+      visibleItems.filter((item) => {
+        const itemSession = filterableSessions.find((s) => s.id === item.sessionId);
+        const isItemSessionArchived = itemSession
+          ? itemSession.status === 'archived'
+          : isArchived;
+        if (isItemSessionArchived) return false;
+        return (
+          isOwner ||
+          item.countedById === currentUser.id ||
+          item.countedByName === currentUser.name ||
+          item.deviceUid === (currentUser.authUid || currentUser.id)
+        );
+      }),
+    [
+      visibleItems,
+      filterableSessions,
+      isArchived,
+      isOwner,
+      currentUser.id,
+      currentUser.name,
+      currentUser.authUid,
+    ]
+  );
+
+  useEffect(() => {
+    setConfirmClearRecords(false);
+  }, [
+    searchQuery,
+    categoryFilter,
+    scopeFilter.type,
+    effectiveRecordSessionFilter,
+    clearableVisibleItems.length,
+  ]);
+
+  const handleResetRecordFilters = () => {
+    setSearchQuery('');
+    setCategoryFilter('ALL');
+    setScopeFilter(isOwner ? { type: 'all' } : { type: 'mine' });
+    setRecordSessionFilter(activeSession?.id || 'ALL');
+    setConfirmClearRecords(false);
+  };
+
+  const handleConfirmClearRecords = async () => {
+    if (clearableVisibleItems.length === 0) return;
+    const targets = clearableVisibleItems.map((it) => ({
+      id: it.id,
+      sessionId: it.sessionId,
+    }));
+    if (onDeleteCountedItemsBatch) {
+      await onDeleteCountedItemsBatch(targets);
+    } else {
+      for (const t of targets) {
+        onDeleteCountedItem(t.id, t.sessionId);
+      }
+    }
+    setConfirmClearRecords(false);
+    onNotify(qc.clearedRecordsToast(targets.length), 'success');
+  };
+
   const selectedFilterSession = useMemo(
     () =>
       effectiveRecordSessionFilter === 'ALL'
@@ -962,6 +1739,45 @@ export function QuickCountTab({
         </div>
       )}
 
+      {/* Pre-Assigned Location Banner for Restricted Counter */}
+      {hasRestrictedShelves && (
+        <section className="rounded-2xl border border-amber-300 dark:border-amber-700/80 bg-amber-50/70 dark:bg-amber-950/30 px-4 py-3 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs sm:text-sm font-extrabold text-amber-950 dark:text-amber-100">
+              <MapPin className="w-4 h-4 text-[#F75D08] shrink-0" aria-hidden="true" />
+              <span>{qc.assignedShelvesBanner}:</span>
+            </div>
+            <span className="text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+              {qc.assignedShelfActiveHint}
+            </span>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {userAssignedShelves.map((shelf) => {
+              const active = activeAssignedShelf === shelf;
+              return (
+                <button
+                  key={shelf}
+                  type="button"
+                  onClick={() => {
+                    setSelectedAssignedShelf(shelf);
+                    if (lookup.mode !== 'multi') {
+                      setEntryShelf(shelf);
+                    }
+                  }}
+                  className={`min-h-[34px] px-3 rounded-xl text-xs font-extrabold border transition-colors cursor-pointer ${
+                    active
+                      ? 'bg-[#F75D08] text-white border-[#F75D08]'
+                      : 'bg-white dark:bg-neutral-900 text-neutral-800 dark:text-neutral-200 border-amber-300 dark:border-amber-800 hover:border-[#F75D08]'
+                  }`}
+                >
+                  {shelf}
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       {/* Pre-Stocktake File Status & Quick Upload for Owner Only */}
       {isOwner && (
         <div className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -1017,8 +1833,89 @@ export function QuickCountTab({
         </div>
       )}
 
+      {/* Personal Excel Upload & Status for Counter Users (Strictly Gated by canCounterUploadExcel) */}
+      {!isOwner && onUploadMySystemStock && (canCounterUploadExcel || (!isAwaitingNewExcel && !hasDedicatedExcel && systemStock.length === 0)) && (
+        <div className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
+          <div className="flex items-center gap-2 text-xs sm:text-sm min-w-0">
+            <FileSpreadsheet
+              className={`w-4 h-4 shrink-0 ${
+                !isAwaitingNewExcel && hasDedicatedExcel ? 'text-emerald-600' : 'text-[#F75D08]'
+              }`}
+              aria-hidden="true"
+            />
+            <span
+              className={
+                !isAwaitingNewExcel && hasDedicatedExcel
+                  ? 'font-bold text-emerald-700 dark:text-emerald-400 break-words'
+                  : 'font-semibold text-neutral-700 dark:text-neutral-300 break-words'
+              }
+            >
+              {!canCounterUploadExcel
+                ? qc.excelPermissionDisabledHint
+                : !isAwaitingNewExcel && hasDedicatedExcel && dedicatedDataset
+                  ? qc.myExcelLoadedTitle(
+                      dedicatedDataset.items.length,
+                      dedicatedDataset.fileName
+                    )
+                  : qc.myExcelEmptyTitle}
+            </span>
+          </div>
+
+          {!isArchived && canCounterUploadExcel && (
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <input
+                ref={myExcelUploadRef}
+                type="file"
+                accept=".xlsx,.xls,.csv"
+                onChange={handleUploadMyExcel}
+                className="hidden"
+              />
+              <button
+                type="button"
+                onClick={() => myExcelUploadRef.current?.click()}
+                className="min-h-[38px] px-3.5 inline-flex items-center justify-center gap-1.5 text-xs font-extrabold rounded-xl bg-[#F75D08] hover:bg-[#e15306] text-white transition-colors cursor-pointer shrink-0"
+              >
+                <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>
+                  {!isAwaitingNewExcel && hasDedicatedExcel
+                    ? qc.replaceMyExcelBtn
+                    : qc.uploadMyExcelBtn}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  downloadSampleSystemStockExcel(locale, activeSession.clientName)
+                }
+                className="min-h-[38px] px-3 inline-flex items-center justify-center gap-1.5 text-xs font-bold rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 hover:border-[#F75D08] transition-colors cursor-pointer shrink-0"
+              >
+                <Download className="w-3.5 h-3.5 text-[#F75D08]" aria-hidden="true" />
+                <span>{strings.comparison.downloadSampleBtn}</span>
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Awaiting New Excel Banner after Counter clicked «تم الجرد» */}
+      {!isOwner && isAwaitingNewExcel && (
+        <section className="rounded-2xl border-2 border-emerald-400 dark:border-emerald-700 bg-emerald-50/80 dark:bg-emerald-950/35 p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center gap-4 shadow-xs">
+          <div className="w-12 h-12 rounded-2xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
+            <CheckCircle2 className="w-7 h-7" aria-hidden="true" />
+          </div>
+          <div className="space-y-1">
+            <h3 className="text-base sm:text-lg font-extrabold text-emerald-950 dark:text-emerald-100">
+              {qc.awaitingNewExcelTitle}
+            </h3>
+            <p className="text-xs sm:text-sm font-semibold text-emerald-800 dark:text-emerald-300">
+              {qc.awaitingNewExcelBody}
+            </p>
+          </div>
+        </section>
+      )}
+
       {/* Scanner & Barcode Entry Card */}
-      {!isArchived && (
+      {!isArchived && !isAwaitingNewExcel && (
         <section className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-4 sm:p-5 space-y-4 shadow-xs">
           <div className="flex flex-col sm:flex-row gap-2.5">
             <button
@@ -1198,7 +2095,9 @@ export function QuickCountTab({
                   <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
                   <div>
                     <p className="text-sm font-extrabold text-amber-950 dark:text-amber-200">
-                      {qc.unknownItemTitle}
+                      {hasDedicatedExcel
+                        ? qc.dedicatedNotInFileWarning
+                        : qc.unknownItemTitle}
                     </p>
                     <p className="text-xs text-amber-800 dark:text-amber-300">
                       {qc.unknownItemHint} ({lookup.barcode})
@@ -1234,14 +2133,43 @@ export function QuickCountTab({
                       <label className="block text-xs font-bold text-neutral-700 dark:text-neutral-300 mb-1">
                         {qc.shelfLabel}
                       </label>
-                      <input
-                        type="text"
-                        value={entryShelf}
-                        onChange={(e) => setEntryShelf(e.target.value)}
-                        placeholder={qc.shelfPlaceholder}
-                        maxLength={80}
-                        className="w-full min-h-[42px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-sm focus:outline-none focus:border-[#F75D08]"
-                      />
+                      {hasRestrictedShelves && userAssignedShelves.length === 1 ? (
+                        <div className="w-full min-h-[42px] px-3 rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 text-amber-950 dark:text-amber-100 text-sm font-extrabold flex items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1.5">
+                            <MapPin className="w-4 h-4 text-[#F75D08]" aria-hidden="true" />
+                            <span>{activeAssignedShelf}</span>
+                          </span>
+                          <Lock className="w-3.5 h-3.5 text-amber-700 dark:text-amber-300" aria-hidden="true" />
+                        </div>
+                      ) : hasRestrictedShelves && userAssignedShelves.length > 1 ? (
+                        <select
+                          value={
+                            userAssignedShelves.includes(entryShelf)
+                              ? entryShelf
+                              : activeAssignedShelf
+                          }
+                          onChange={(e) => {
+                            setSelectedAssignedShelf(e.target.value);
+                            setEntryShelf(e.target.value);
+                          }}
+                          className="w-full min-h-[42px] px-3 rounded-xl border border-amber-300 dark:border-amber-700 bg-white dark:bg-neutral-900 text-sm font-bold focus:outline-none focus:border-[#F75D08]"
+                        >
+                          {userAssignedShelves.map((shelf) => (
+                            <option key={shelf} value={shelf}>
+                              {shelf}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <input
+                          type="text"
+                          value={entryShelf}
+                          onChange={(e) => setEntryShelf(e.target.value)}
+                          placeholder={qc.shelfPlaceholder}
+                          maxLength={80}
+                          className="w-full min-h-[42px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-sm focus:outline-none focus:border-[#F75D08]"
+                        />
+                      )}
                     </div>
 
                     <div>
@@ -1286,19 +2214,22 @@ export function QuickCountTab({
                     <div className="flex items-center gap-2">
                       <button
                         type="button"
-                        onClick={() => setEntryQty((q) => Math.max(1, q - 1))}
+                        onClick={() => setEntryQty((q) => Math.max(0, q - 1))}
                         className="w-12 h-12 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 flex items-center justify-center hover:border-[#F75D08] cursor-pointer"
                       >
                         <Minus className="w-5 h-5" />
                       </button>
                       <input
                         type="number"
-                        min={1}
+                        min={0}
                         step={1}
                         value={entryQty}
-                        onChange={(e) =>
-                          setEntryQty(Math.max(1, Number.parseInt(e.target.value, 10) || 1))
-                        }
+                        onChange={(e) => {
+                          const parsedVal = Number.parseInt(e.target.value, 10);
+                          setEntryQty(
+                            Number.isNaN(parsedVal) ? 0 : Math.max(0, parsedVal)
+                          );
+                        }}
                         autoFocus
                         className="flex-1 sm:w-28 h-12 text-center font-mono text-xl font-extrabold tabular-nums rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 focus:outline-none focus:border-[#F75D08]"
                       />
@@ -1331,6 +2262,448 @@ export function QuickCountTab({
                 </div>
               )}
             </form>
+          )}
+        </section>
+      )}
+
+      {/* Uploaded Excel Items & Locations List (Per-User Excel OR Session Excel; No systemQty exposed to counters!) */}
+      {!isAwaitingNewExcel && (sessionExcelChecklist.totalCount > 0 || (!isOwner && !isArchived)) && (
+        <section className="rounded-2xl border border-[#F75D08]/50 bg-white dark:bg-neutral-900 p-4 sm:p-5 space-y-4 shadow-xs overflow-hidden">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="min-w-0">
+              <h3 className="text-sm sm:text-base font-extrabold text-neutral-900 dark:text-white flex items-center gap-2">
+                <FileSpreadsheet className="w-5 h-5 text-[#F75D08] shrink-0" aria-hidden="true" />
+                <span className="break-words">
+                  {sessionExcelChecklist.mode === 'dedicated'
+                    ? qc.dedicatedListTitle
+                    : qc.sessionExcelListTitle}
+                </span>
+              </h3>
+              <p className="text-xs text-neutral-600 dark:text-neutral-300 mt-0.5 break-words">
+                {sessionExcelChecklist.totalCount === 0
+                  ? canCounterUploadExcel
+                    ? qc.myExcelEmptyTitle
+                    : qc.excelPermissionDisabledHint
+                  : sessionExcelChecklist.mode === 'dedicated'
+                    ? qc.dedicatedListSubtitle(
+                        sessionExcelChecklist.totalCount,
+                        sessionExcelChecklist.fileName
+                      )
+                    : qc.sessionExcelListSubtitle(
+                        sessionExcelChecklist.totalCount,
+                        sessionExcelChecklist.fileName,
+                        !isOwner && hasRestrictedShelves
+                          ? userAssignedShelves.join('، ')
+                          : undefined
+                      )}
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0 self-start sm:self-auto">
+              {!isOwner && !isArchived && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNewChecklistShelf(activeAssignedShelf || '');
+                    setShowAddChecklistForm((v) => !v);
+                  }}
+                  className="min-h-[36px] px-3 inline-flex items-center gap-1.5 rounded-xl bg-neutral-900 dark:bg-white text-white dark:text-neutral-950 hover:bg-[#F75D08] dark:hover:bg-[#F75D08] dark:hover:text-white text-xs font-extrabold transition-colors cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" aria-hidden="true" />
+                  <span>{qc.addChecklistItemBtn}</span>
+                </button>
+              )}
+              {sessionExcelChecklist.totalCount > 0 && (
+                <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-300 dark:border-emerald-800 text-xs font-extrabold text-emerald-800 dark:text-emerald-300">
+                  <span>
+                    {sessionExcelChecklist.countedCount} / {sessionExcelChecklist.totalCount}
+                  </span>
+                  <span>{qc.dedicatedCountedBadge}</span>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Counter Inline Add New Item Form */}
+          {!isOwner && !isArchived && showAddChecklistForm && (
+            <form
+              onSubmit={handleAddChecklistItem}
+              className="rounded-xl border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 p-3.5 space-y-3"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-extrabold text-neutral-900 dark:text-white">
+                  {qc.addChecklistItemTitle}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setShowAddChecklistForm(false)}
+                  aria-label={qc.cancelBtn}
+                  className="p-1 text-neutral-400 hover:text-neutral-700 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
+                <div>
+                  <label className="block text-[11px] font-bold text-neutral-600 dark:text-neutral-300 mb-1">
+                    {qc.barcodeLabel.split(' ')[0]}
+                  </label>
+                  <input
+                    type="text"
+                    dir="ltr"
+                    value={newChecklistBarcode}
+                    onChange={(e) => setNewChecklistBarcode(e.target.value)}
+                    placeholder="5000167079012"
+                    className="w-full min-h-[38px] px-2.5 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 font-mono text-xs focus:outline-none focus:border-[#F75D08]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-neutral-600 dark:text-neutral-300 mb-1">
+                    {qc.itemNameLabel}
+                  </label>
+                  <input
+                    type="text"
+                    value={newChecklistName}
+                    onChange={(e) => setNewChecklistName(e.target.value)}
+                    placeholder={qc.itemNamePlaceholder}
+                    className="w-full min-h-[38px] px-2.5 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-xs focus:outline-none focus:border-[#F75D08]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-neutral-600 dark:text-neutral-300 mb-1">
+                    {qc.shelfLabel}
+                  </label>
+                  {hasRestrictedShelves && userAssignedShelves.length === 1 ? (
+                    <div className="w-full min-h-[38px] px-2.5 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 text-xs font-extrabold flex items-center">
+                      {activeAssignedShelf}
+                    </div>
+                  ) : hasRestrictedShelves && userAssignedShelves.length > 1 ? (
+                    <select
+                      value={
+                        userAssignedShelves.includes(newChecklistShelf)
+                          ? newChecklistShelf
+                          : activeAssignedShelf
+                      }
+                      onChange={(e) => setNewChecklistShelf(e.target.value)}
+                      className="w-full min-h-[38px] px-2.5 rounded-lg border border-amber-300 dark:border-amber-700 bg-white dark:bg-neutral-900 text-xs font-bold focus:outline-none focus:border-[#F75D08]"
+                    >
+                      {userAssignedShelves.map((s) => (
+                        <option key={s} value={s}>
+                          {s}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      type="text"
+                      value={newChecklistShelf}
+                      onChange={(e) => setNewChecklistShelf(e.target.value)}
+                      placeholder={qc.shelfPlaceholder}
+                      className="w-full min-h-[38px] px-2.5 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-xs focus:outline-none focus:border-[#F75D08]"
+                    />
+                  )}
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-neutral-600 dark:text-neutral-300 mb-1">
+                    {qc.qtyLabel}
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    step={1}
+                    value={newChecklistQty}
+                    onChange={(e) => {
+                      const val = Number.parseInt(e.target.value, 10);
+                      setNewChecklistQty(Number.isNaN(val) ? 0 : Math.max(0, val));
+                    }}
+                    className="w-full min-h-[38px] px-2.5 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 font-mono text-xs font-extrabold text-center focus:outline-none focus:border-[#F75D08]"
+                  />
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="submit"
+                  className="min-h-[38px] px-4 inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold cursor-pointer"
+                >
+                  <PackageCheck className="w-4 h-4" aria-hidden="true" />
+                  <span>{qc.addChecklistSaveBtn}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowAddChecklistForm(false)}
+                  className="min-h-[38px] px-3 rounded-lg border border-neutral-300 dark:border-neutral-700 text-xs font-semibold cursor-pointer"
+                >
+                  {qc.cancelBtn}
+                </button>
+              </div>
+            </form>
+          )}
+
+          {sessionExcelChecklist.totalCount > 0 && (
+            <>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative flex-1 min-w-[200px]">
+                  <Search
+                    className="w-4 h-4 text-neutral-400 absolute top-1/2 -translate-y-1/2 start-3 pointer-events-none"
+                    aria-hidden="true"
+                  />
+                  <input
+                    type="text"
+                    value={dedicatedSearch}
+                    onChange={(e) => setDedicatedSearch(e.target.value)}
+                    placeholder={qc.searchPlaceholder}
+                    className="w-full min-h-[40px] ps-9 pe-3 rounded-xl border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-xs sm:text-sm focus:outline-none focus:border-[#F75D08]"
+                  />
+                </div>
+
+                {sessionExcelChecklist.shelves.length > 0 && (
+                  <select
+                    value={dedicatedShelfFilter}
+                    onChange={(e) => setDedicatedShelfFilter(e.target.value)}
+                    className="min-h-[40px] px-3 rounded-xl border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-xs font-bold focus:outline-none focus:border-[#F75D08] max-w-full"
+                  >
+                    <option value="ALL">{qc.dedicatedFilterAllShelves}</option>
+                    {sessionExcelChecklist.shelves.map((shelf) => (
+                      <option key={shelf} value={shelf}>
+                        {shelf}
+                      </option>
+                    ))}
+                  </select>
+                )}
+
+                <div className="inline-flex flex-wrap rounded-xl border border-neutral-200 dark:border-neutral-700 p-0.5 bg-neutral-50 dark:bg-neutral-950 max-w-full">
+                  {(
+                    [
+                      { id: 'all', label: qc.dedicatedFilterAllStatus },
+                      { id: 'pending', label: qc.dedicatedFilterPending },
+                      { id: 'counted', label: qc.dedicatedFilterCounted },
+                    ] as const
+                  ).map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setDedicatedStatusFilter(tab.id)}
+                      className={`min-h-[34px] px-2.5 sm:px-3 rounded-lg text-xs font-bold cursor-pointer whitespace-nowrap ${
+                        dedicatedStatusFilter === tab.id
+                          ? 'bg-[#F75D08] text-white'
+                          : 'text-neutral-600 dark:text-neutral-300'
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {sessionExcelChecklist.rows.length === 0 ? (
+                <p className="py-6 text-center text-xs sm:text-sm text-neutral-500 dark:text-neutral-400">
+                  {qc.sessionExcelEmptyFiltered}
+                </p>
+              ) : (
+                <div className="grid grid-cols-1 gap-2.5 max-h-[520px] overflow-y-auto overflow-x-hidden">
+                  {sessionExcelChecklist.rows.map((row) => {
+                    const {
+                      key,
+                      item,
+                      effectiveShelf,
+                      matchedItem,
+                      savedQty,
+                      teamTotalQty,
+                      isExtraAdded,
+                    } = row;
+                    const isCounted = matchedItem !== undefined;
+                    const rawDraft =
+                      dedicatedDraftQty[key] !== undefined
+                        ? dedicatedDraftQty[key]
+                        : savedQty !== null
+                          ? String(savedQty)
+                          : '';
+                    const numericDraft =
+                      rawDraft.trim() === ''
+                        ? savedQty ?? 0
+                        : Math.max(0, Number.parseInt(rawDraft, 10) || 0);
+                    const dirty =
+                      rawDraft.trim() !== '' && (savedQty === null || numericDraft !== savedQty);
+
+                    return (
+                      <article
+                        key={key}
+                        className={`rounded-xl border p-3.5 flex flex-col md:flex-row md:items-center justify-between gap-3 ${
+                          isCounted
+                            ? 'border-emerald-300 dark:border-emerald-800/80 bg-emerald-50/30 dark:bg-emerald-950/20'
+                            : 'border-neutral-200 dark:border-neutral-800 bg-neutral-50/50 dark:bg-neutral-950/40'
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1 space-y-1.5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-extrabold shrink-0 ${
+                                isCounted
+                                  ? 'bg-emerald-600 text-white'
+                                  : 'bg-amber-100 text-amber-900 dark:bg-amber-950/60 dark:text-amber-300'
+                              }`}
+                            >
+                              {isCounted ? qc.dedicatedCountedBadge : qc.dedicatedPendingBadge}
+                            </span>
+                            {isExtraAdded && (
+                              <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-bold bg-blue-100 text-blue-800 dark:bg-blue-950/60 dark:text-blue-300 shrink-0">
+                                {qc.addedItemBadge}
+                              </span>
+                            )}
+                            <h4 className="text-sm font-extrabold text-neutral-900 dark:text-white break-words">
+                              {item.name || qc.unnamedItem}
+                            </h4>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2 text-xs">
+                            <span className="font-mono tabular-nums text-neutral-600 dark:text-neutral-300">
+                              {item.barcode}
+                            </span>
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-amber-950 dark:text-amber-200 font-bold">
+                              <MapPin className="w-3.5 h-3.5 text-[#F75D08]" aria-hidden="true" />
+                              <span>{effectiveShelf || qc.noShelf}</span>
+                            </span>
+                            {isOwner && !isExtraAdded && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 font-mono font-bold text-neutral-700 dark:text-neutral-200">
+                                {qc.ownerSystemQtyBadge}: {item.systemQty}
+                              </span>
+                            )}
+                            {isOwner && teamTotalQty > 0 && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 font-mono font-bold text-emerald-700 dark:text-emerald-300">
+                                {qc.ownerTeamCountedBadge}: {teamTotalQty}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        {!isArchived && (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={numericDraft <= 0}
+                              onClick={() => {
+                                const next = Math.max(0, numericDraft - 1);
+                                handleSaveDedicatedRow(item, next, matchedItem);
+                              }}
+                              className="w-9 h-9 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 flex items-center justify-center disabled:opacity-40 cursor-pointer"
+                            >
+                              <Minus className="w-4 h-4" />
+                            </button>
+
+                            <input
+                              type="number"
+                              min={0}
+                              step={1}
+                              value={rawDraft}
+                              placeholder="0"
+                              onChange={(e) =>
+                                setDedicatedDraftQty((prev) => ({
+                                  ...prev,
+                                  [key]: e.target.value,
+                                }))
+                              }
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  handleSaveDedicatedRow(
+                                    item,
+                                    rawDraft.trim() === '' ? savedQty ?? 0 : numericDraft,
+                                    matchedItem
+                                  );
+                                }
+                              }}
+                              className="w-20 h-9 text-center font-mono text-sm font-extrabold tabular-nums rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 focus:outline-none focus:border-[#F75D08]"
+                            />
+
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const base = rawDraft.trim() === '' ? savedQty ?? 0 : numericDraft;
+                                handleSaveDedicatedRow(item, base + 1, matchedItem);
+                              }}
+                              className="w-9 h-9 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 flex items-center justify-center cursor-pointer"
+                            >
+                              <Plus className="w-4 h-4" />
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleSaveDedicatedRow(
+                                  item,
+                                  rawDraft.trim() === '' ? savedQty ?? 0 : numericDraft,
+                                  matchedItem
+                                )
+                              }
+                              className={`min-h-[36px] px-3 rounded-lg text-xs font-extrabold text-white cursor-pointer ${
+                                dirty || !isCounted
+                                  ? 'bg-emerald-600 hover:bg-emerald-700'
+                                  : 'bg-neutral-800 hover:bg-neutral-900'
+                              }`}
+                            >
+                              {qc.dedicatedSaveQtyBtn}
+                            </button>
+
+                            {(!isCounted || savedQty !== 0) && (
+                              <button
+                                type="button"
+                                onClick={() => handleSaveDedicatedRow(item, 0, matchedItem)}
+                                className="min-h-[36px] px-2.5 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-[11px] font-bold text-neutral-700 dark:text-neutral-300 hover:border-[#F75D08] cursor-pointer"
+                              >
+                                {qc.dedicatedZeroStockBtn}
+                              </button>
+                            )}
+
+                            {!isOwner && (
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteChecklistRow(row)}
+                                aria-label={qc.deleteChecklistAria}
+                                title={qc.deleteChecklistAria}
+                                className="w-9 h-9 rounded-lg border border-rose-200 dark:border-rose-900/60 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 flex items-center justify-center cursor-pointer"
+                              >
+                                <Trash2 className="w-4 h-4" aria-hidden="true" />
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </>
+          )}
+
+          {/* Bottom «تم الجرد» Completion Bar for Counters */}
+          {!isOwner && !isArchived && (
+            <div className="pt-3 border-t border-neutral-200 dark:border-neutral-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-0.5">
+                <p className="text-xs font-bold text-neutral-700 dark:text-neutral-300">
+                  {qc.completeStocktakeHint}
+                </p>
+                {lastCompletedAt && (
+                  <p className="inline-flex items-center gap-1 text-xs font-extrabold text-emerald-700 dark:text-emerald-400">
+                    <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    <span>
+                      {qc.completeStocktakeDoneMsg(currentUser.name, activeSession.clientName)}
+                    </span>
+                  </p>
+                )}
+              </div>
+
+              <button
+                type="button"
+                disabled={isSubmittingStocktake}
+                onClick={() => void handleClickCompleteStocktake()}
+                className="min-h-[46px] px-6 inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-extrabold shadow-sm disabled:opacity-50 cursor-pointer shrink-0"
+              >
+                <CheckCircle2 className="w-5 h-5" aria-hidden="true" />
+                <span>
+                  {isSubmittingStocktake ? qc.completingStocktakeBtn : qc.completeStocktakeBtn}
+                </span>
+              </button>
+            </div>
           )}
         </section>
       )}
@@ -1516,6 +2889,55 @@ export function QuickCountTab({
                 <span>{exportButtonLabel}</span>
               </button>
             )}
+
+            {hasActiveRecordFilters && (
+              <button
+                type="button"
+                onClick={handleResetRecordFilters}
+                className="min-h-[40px] px-3 inline-flex items-center gap-1.5 text-xs font-bold rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-neutral-700 dark:text-neutral-200 hover:border-[#F75D08] cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5 text-[#F75D08]" aria-hidden="true" />
+                <span>{qc.resetFiltersBtn}</span>
+              </button>
+            )}
+
+            {clearableVisibleItems.length > 0 &&
+              (confirmClearRecords ? (
+                <div className="inline-flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void handleConfirmClearRecords()}
+                    className="min-h-[40px] px-3 inline-flex items-center gap-1.5 text-xs font-extrabold rounded-xl bg-rose-600 hover:bg-rose-700 text-white cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>
+                      {qc.clearRecordsConfirm(
+                        clearableVisibleItems.length,
+                        hasActiveRecordFilters
+                      )}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmClearRecords(false)}
+                    className="min-h-[40px] px-2.5 text-xs font-semibold rounded-xl border border-neutral-300 dark:border-neutral-700 cursor-pointer"
+                  >
+                    {qc.cancelBtn}
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmClearRecords(true)}
+                  className="min-h-[40px] px-3 inline-flex items-center gap-1.5 text-xs font-bold rounded-xl border border-rose-300 dark:border-rose-800 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>
+                    {hasActiveRecordFilters ? qc.clearFilteredBtn : qc.clearAllBtn} (
+                    {clearableVisibleItems.length})
+                  </span>
+                </button>
+              ))}
           </div>
         </div>
 
@@ -1537,7 +2959,7 @@ export function QuickCountTab({
                 item.deviceUid === (currentUser.authUid || currentUser.id);
               const canEdit = !isItemSessionArchived && isOwn;
               const activeContributors = Object.entries(item.userBreakdown || {}).filter(
-                ([, q]) => q > 0
+                ([, q]) => q > 0 || item.quantity === 0
               );
               const userDisplayLabel = activeFilterUserName
                 ? activeFilterUserName
@@ -1621,24 +3043,48 @@ export function QuickCountTab({
                       )}
 
                       {/* Shelf / Location Badge or Inline Input */}
-                      {canEdit ? (
-                        <label className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-950 dark:text-amber-200 font-bold">
-                          <MapPin className="w-3.5 h-3.5 text-[#F75D08] shrink-0" aria-hidden="true" />
-                          <span>{qc.shelfLabel}:</span>
-                          <input
-                            type="text"
-                            value={item.shelf || ''}
-                            placeholder={qc.noShelf}
-                            onChange={(e) =>
-                              onUpsertCountedItem({
-                                ...item,
-                                shelf: e.target.value.slice(0, 80),
-                                updatedAt: Date.now(),
-                              })
-                            }
-                            className="w-20 bg-transparent font-bold focus:outline-none"
-                          />
-                        </label>
+                      {canEdit && (!hasRestrictedShelves || userAssignedShelves.length > 1) ? (
+                        hasRestrictedShelves ? (
+                          <label className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-950 dark:text-amber-200 font-bold">
+                            <MapPin className="w-3.5 h-3.5 text-[#F75D08] shrink-0" aria-hidden="true" />
+                            <span>{qc.shelfLabel}:</span>
+                            <select
+                              value={item.shelf || activeAssignedShelf}
+                              onChange={(e) =>
+                                onUpsertCountedItem({
+                                  ...item,
+                                  shelf: e.target.value,
+                                  updatedAt: Date.now(),
+                                })
+                              }
+                              className="bg-transparent font-bold focus:outline-none cursor-pointer"
+                            >
+                              {userAssignedShelves.map((shelf) => (
+                                <option key={shelf} value={shelf}>
+                                  {shelf}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                        ) : (
+                          <label className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-950 dark:text-amber-200 font-bold">
+                            <MapPin className="w-3.5 h-3.5 text-[#F75D08] shrink-0" aria-hidden="true" />
+                            <span>{qc.shelfLabel}:</span>
+                            <input
+                              type="text"
+                              value={item.shelf || ''}
+                              placeholder={qc.noShelf}
+                              onChange={(e) =>
+                                onUpsertCountedItem({
+                                  ...item,
+                                  shelf: e.target.value.slice(0, 80),
+                                  updatedAt: Date.now(),
+                                })
+                              }
+                              className="w-20 bg-transparent font-bold focus:outline-none"
+                            />
+                          </label>
+                        )
                       ) : (
                         <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-950 dark:text-amber-200 font-bold">
                           <MapPin className="w-3.5 h-3.5 text-[#F75D08]" aria-hidden="true" />
@@ -1677,7 +3123,7 @@ export function QuickCountTab({
                     <div className="flex items-center gap-1.5">
                       <button
                         type="button"
-                        disabled={!canEdit || displayedQty <= 1}
+                        disabled={!canEdit || displayedQty <= 0}
                         onClick={() =>
                           handleRowQuantityChange(
                             item,
@@ -1692,16 +3138,17 @@ export function QuickCountTab({
 
                       <input
                         type="number"
-                        min={1}
+                        min={0}
                         disabled={!canEdit}
                         value={displayedQty}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          const parsedVal = Number.parseInt(e.target.value, 10);
                           handleRowQuantityChange(
                             item,
-                            Number.parseInt(e.target.value, 10) || 1,
+                            Number.isNaN(parsedVal) ? 0 : Math.max(0, parsedVal),
                             activeFilterUserName
-                          )
-                        }
+                          );
+                        }}
                         className="w-16 h-10 text-center font-mono text-base font-extrabold tabular-nums rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 disabled:opacity-70 focus:outline-none focus:border-[#F75D08]"
                       />
 
