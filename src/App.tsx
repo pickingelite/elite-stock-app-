@@ -14,6 +14,7 @@ import {
   AppUser,
   CatalogItem,
   ComparisonReview,
+  ComparisonRow,
   CountedItem,
   Locale,
   OwnerInvite,
@@ -36,6 +37,7 @@ import {
 } from './utils/catalogDb';
 import {
   batchDeleteCatalogFromCloud,
+  batchDeleteComparisonReviewsCloud,
   batchDeleteCountedItemsCloud,
   batchWriteCatalogToCloud,
   deleteOwnerInviteCloud,
@@ -43,10 +45,12 @@ import {
   flushPendingOutbox,
   queueCatalogBatchDeletes,
   queueCatalogBatchUpserts,
+  saveSecuritySettingsCloud,
   seedPreloadedCatalogToCloudOnce,
   subscribeToCatalogItems,
   subscribeToCategories,
   subscribeToOwnerInvites,
+  subscribeToSecuritySettings,
   subscribeToSessionItems,
   subscribeToSessionReviews,
   subscribeToSessions,
@@ -56,12 +60,21 @@ import {
   syncOrQueueMutation,
   upsertOwnerInviteCloud,
 } from './utils/cloudSync';
+import { unwrapBarcodeText } from './utils/excelHelper';
 import {
   auth,
   ensureAnonymousFirebaseAuth,
   signOutFirebase,
   testConnection,
 } from './utils/firebase';
+import { expandBarcodeCandidates } from './utils/gs1';
+import { resolveUserPermissions } from './utils/permissions';
+import {
+  createSaltedPasswordRecord,
+  loadLocalSecurityConfig,
+  saveLocalSecurityConfig,
+  SecurityPasswordRecord,
+} from './utils/securityCrypto';
 import { isUserAssignedToSession } from './utils/sessionAccess';
 import {
   loadActiveSessionId,
@@ -70,10 +83,14 @@ import {
   loadCurrentUser,
   loadLocale,
   loadSessionItems,
+  loadSessionItemsOfflineAsync,
   loadSessionReviews,
+  loadSessionReviewsOfflineAsync,
   loadSessions,
   loadSessionSystemStock,
+  loadSessionSystemStockOfflineAsync,
   loadSessionUserSystemStocks,
+  loadSessionUserSystemStocksOfflineAsync,
   loadStocktakeNotifications,
   loadTeamAccounts,
   loadTheme,
@@ -147,6 +164,9 @@ export default function App() {
     Record<string, SessionComparisonDataset>
   >({});
   const [isLoadingAllStores, setIsLoadingAllStores] = useState<boolean>(false);
+  const [securityConfig, setSecurityConfig] = useState<SecurityPasswordRecord | null>(() =>
+    loadLocalSecurityConfig()
+  );
 
   const [toast, setToast] = useState<ToastState | null>(null);
   const toastTimer = useRef<number | null>(null);
@@ -164,6 +184,10 @@ export default function App() {
   const hasNotifSnapshotRef = useRef<boolean>(false);
 
   const strings = STOCKTAKING_STRINGS[locale];
+  const currentUserPerms = useMemo(
+    () => (currentUser ? resolveUserPermissions(currentUser) : null),
+    [currentUser]
+  );
 
   const notify = useCallback(
     (message: string, variant: 'success' | 'error' | 'info' = 'info') => {
@@ -245,15 +269,54 @@ export default function App() {
     void runFlush();
   }, [authUid, isOnline, runFlush]);
 
+  // Keep active PIN/team user's permissions and role live-synced if Owner edits them
+  useEffect(() => {
+    if (!currentUser || currentUser.isCloudAccount || currentUser.isBootstrappedOwner) return;
+    const matched = teamAccounts.find((a) => a.id === currentUser.id);
+    if (!matched) return;
+    if (!matched.isActive) {
+      setCurrentUser(null);
+      return;
+    }
+    const nextPermsJson = JSON.stringify(matched.permissions || {});
+    const curPermsJson = JSON.stringify(currentUser.permissions || {});
+    if (
+      matched.role !== currentUser.role ||
+      Boolean(matched.canUploadExcel) !== Boolean(currentUser.canUploadExcel) ||
+      nextPermsJson !== curPermsJson
+    ) {
+      setCurrentUser((prev) =>
+        prev
+          ? {
+              ...prev,
+              role: matched.role,
+              canUploadExcel: matched.canUploadExcel,
+              permissions: matched.permissions,
+            }
+          : prev
+      );
+    }
+  }, [currentUser, teamAccounts]);
+
   const visibleSessions = useMemo(() => {
     if (!currentUser) return [];
-    if (currentUser.role === 'owner') return sessions;
-    return sessions.filter((s) => isUserAssignedToSession(currentUser, s));
-  }, [currentUser, sessions]);
+    if (currentUser.role === 'owner' || currentUserPerms?.viewOwnerDashboard) return sessions;
+    const assigned = sessions.filter((s) => isUserAssignedToSession(currentUser, s));
+    if (
+      (currentUser.role === 'supervisor' ||
+        currentUser.role === 'viewer' ||
+        currentUserPerms?.viewComparison) &&
+      !currentUser.sessionId?.trim() &&
+      assigned.length === 0
+    ) {
+      return sessions.filter((s) => s.status === 'active');
+    }
+    return assigned;
+  }, [currentUser, currentUserPerms, sessions]);
 
   const effectiveActiveSessionId = useMemo(() => {
     if (!currentUser) return '';
-    if (currentUser.role === 'counter') {
+    if (currentUser.role !== 'owner' && !currentUserPerms?.viewOwnerDashboard) {
       if (visibleSessions.length === 0) return '';
       if (visibleSessions.length === 1) return visibleSessions[0].id;
       if (activeSessionId && visibleSessions.some((s) => s.id === activeSessionId)) {
@@ -266,7 +329,7 @@ export default function App() {
     }
     const firstActive = sessions.find((s) => s.status === 'active');
     return firstActive?.id || sessions[0]?.id || '';
-  }, [currentUser, visibleSessions, sessions, activeSessionId]);
+  }, [currentUser, currentUserPerms, visibleSessions, sessions, activeSessionId]);
 
   const effectiveActiveSession = useMemo(
     () => visibleSessions.find((s) => s.id === effectiveActiveSessionId) ?? null,
@@ -281,7 +344,7 @@ export default function App() {
     }
   }, [currentUser, effectiveActiveSessionId, activeSessionId]);
 
-  // Load session local cache when switching effectiveActiveSessionId
+  // Load session local + IndexedDB cache when switching effectiveActiveSessionId
   useEffect(() => {
     if (!effectiveActiveSessionId) {
       setCountedItems([]);
@@ -292,6 +355,7 @@ export default function App() {
       setSessionReviews({});
       return;
     }
+    let cancelled = false;
     setCountedItems(loadSessionItems(effectiveActiveSessionId));
     const localSys = loadSessionSystemStock(effectiveActiveSessionId);
     setSystemStock(localSys.items);
@@ -299,6 +363,27 @@ export default function App() {
     setSystemUploadedAtMs(localSys.uploadedAtMs);
     setUserSystemStocks(loadSessionUserSystemStocks(effectiveActiveSessionId));
     setSessionReviews(loadSessionReviews(effectiveActiveSessionId));
+
+    void Promise.all([
+      loadSessionItemsOfflineAsync(effectiveActiveSessionId),
+      loadSessionSystemStockOfflineAsync(effectiveActiveSessionId),
+      loadSessionUserSystemStocksOfflineAsync(effectiveActiveSessionId),
+      loadSessionReviewsOfflineAsync(effectiveActiveSessionId),
+    ]).then(([idbItems, idbSys, idbUserSys, idbReviews]) => {
+      if (cancelled) return;
+      if (idbItems.length > 0) setCountedItems(idbItems);
+      if (idbSys.items.length > 0 || idbSys.fileName) {
+        setSystemStock(idbSys.items);
+        setSystemFileName(idbSys.fileName);
+        setSystemUploadedAtMs(idbSys.uploadedAtMs);
+      }
+      if (Object.keys(idbUserSys).length > 0) setUserSystemStocks(idbUserSys);
+      if (Object.keys(idbReviews).length > 0) setSessionReviews(idbReviews);
+    });
+
+    return () => {
+      cancelled = true;
+    };
   }, [effectiveActiveSessionId]);
 
   // Subscribe to global Firestore collections when signed in
@@ -344,6 +429,7 @@ export default function App() {
     let unsubCatalog: (() => void) | undefined;
     let unsubInvites: (() => void) | undefined;
     let unsubNotifications: (() => void) | undefined;
+    let unsubSecurity: (() => void) | undefined;
 
     if (currentUser) {
       unsubCats = subscribeToCategories((cloudCats) => {
@@ -389,11 +475,20 @@ export default function App() {
       const isVerifiedOwner = Boolean(
         currentUser.role === 'owner' &&
           currentUser.isCloudAccount &&
-          auth.currentUser?.emailVerified
+          auth.currentUser
       );
       unsubInvites = subscribeToOwnerInvites(isVerifiedOwner, setOwnerInvites);
 
-      if (currentUser.role === 'owner') {
+      if (currentUser.role === 'owner' || currentUserPerms?.canCancelSessions) {
+        unsubSecurity = subscribeToSecuritySettings((cfg) => {
+          if (cfg) {
+            setSecurityConfig(cfg);
+            saveLocalSecurityConfig(cfg);
+          }
+        });
+      }
+
+      if (currentUser.role === 'owner' || currentUserPerms?.viewOwnerDashboard) {
         unsubNotifications = subscribeToStocktakeNotifications(true, (cloudNotifs) => {
           const pending = getPendingOutbox();
           const map = new Map<string, StocktakeNotification>();
@@ -440,6 +535,7 @@ export default function App() {
       unsubCatalog?.();
       unsubInvites?.();
       unsubNotifications?.();
+      unsubSecurity?.();
     };
   }, [authUid, currentUser, notify, strings.header]);
 
@@ -559,17 +655,24 @@ export default function App() {
     });
 
     let unsubReviews: (() => void) | undefined;
-    if (currentUser?.role === 'owner') {
+    const canViewComparison = Boolean(
+      currentUserPerms?.viewComparison || currentUserPerms?.viewOwnerDashboard
+    );
+    if (canViewComparison) {
       unsubReviews = subscribeToSessionReviews(effectiveActiveSessionId, (cloudReviews) => {
         const pending = getPendingOutbox().filter(
           (m) =>
             m.sessionId === effectiveActiveSessionId &&
-            m.type === 'upsert-comparison-review'
+            (m.type === 'upsert-comparison-review' || m.type === 'delete-comparison-review')
         );
         const merged: Record<string, ComparisonReview> = { ...cloudReviews };
         for (const mut of pending) {
-          const rev = mut.payload as ComparisonReview;
-          if (rev?.rowKey) merged[rev.rowKey] = rev;
+          if (mut.type === 'upsert-comparison-review') {
+            const rev = mut.payload as ComparisonReview;
+            if (rev?.rowKey) merged[rev.rowKey] = rev;
+          } else if (mut.type === 'delete-comparison-review') {
+            delete merged[mut.docId];
+          }
         }
         setSessionReviews(merged);
         saveSessionReviews(effectiveActiveSessionId, merged);
@@ -581,41 +684,50 @@ export default function App() {
       unsubSys();
       unsubReviews?.();
     };
-  }, [authUid, effectiveActiveSessionId, currentUser?.role]);
+  }, [authUid, effectiveActiveSessionId, currentUserPerms?.viewComparison, currentUserPerms?.viewOwnerDashboard]);
 
   const loadAllSessionsForComparison = useCallback(async () => {
+    const canViewComp = Boolean(
+      currentUserPerms?.viewComparison || currentUserPerms?.viewOwnerDashboard
+    );
     const scopeSessions =
-      currentUser?.role === 'owner'
+      currentUser?.role === 'owner' || currentUserPerms?.viewOwnerDashboard
         ? sessions
-        : currentUser?.role === 'counter' && visibleSessions.length > 1
+        : canViewComp || (currentUser?.role === 'counter' && visibleSessions.length > 1)
           ? visibleSessions
           : [];
     if (!currentUser || scopeSessions.length === 0) return;
 
-    // Seed from local cache immediately so offline/instant switch works right away
+    // Seed from IndexedDB / localStorage cache immediately so offline/instant switch works
     const localSnapshot: Record<string, SessionComparisonDataset> = {};
     const pendingAll = getPendingOutbox();
 
-    for (const s of scopeSessions) {
-      if (s.id === effectiveActiveSessionId) continue;
-      const localItems = loadSessionItems(s.id);
-      const localSys = loadSessionSystemStock(s.id);
-      const localUserSys = loadSessionUserSystemStocks(s.id);
-      localSnapshot[s.id] = {
-        countedItems: localItems,
-        systemStock: localSys.items,
-        systemFileName: localSys.fileName || s.systemFileName || '',
-        userSystemStocks: localUserSys,
-        reviews: currentUser.role === 'owner' ? loadSessionReviews(s.id) : {},
-      };
-    }
+    await Promise.all(
+      scopeSessions
+        .filter((s) => s.id !== effectiveActiveSessionId)
+        .map(async (s) => {
+          const [localItems, localSys, localUserSys, localReviews] = await Promise.all([
+            loadSessionItemsOfflineAsync(s.id),
+            loadSessionSystemStockOfflineAsync(s.id),
+            loadSessionUserSystemStocksOfflineAsync(s.id),
+            canViewComp ? loadSessionReviewsOfflineAsync(s.id) : Promise.resolve({}),
+          ]);
+          localSnapshot[s.id] = {
+            countedItems: localItems,
+            systemStock: localSys.items,
+            systemFileName: localSys.fileName || s.systemFileName || '',
+            userSystemStocks: localUserSys,
+            reviews: localReviews,
+          };
+        })
+    );
     setOtherSessionsData(localSnapshot);
 
     if (!auth.currentUser || !navigator.onLine) return;
 
     setIsLoadingAllStores(true);
     try {
-      const includeReviews = currentUser.role === 'owner';
+      const includeReviews = canViewComp;
       const results = await Promise.all(
         scopeSessions
           .filter((s) => s.id !== effectiveActiveSessionId)
@@ -732,12 +844,15 @@ export default function App() {
     } finally {
       setIsLoadingAllStores(false);
     }
-  }, [currentUser, sessions, visibleSessions, effectiveActiveSessionId]);
+  }, [currentUser, currentUserPerms, sessions, visibleSessions, effectiveActiveSessionId]);
 
   useEffect(() => {
     if (!currentUser) return;
+    const isCompRole = Boolean(
+      currentUserPerms?.viewComparison || currentUserPerms?.viewOwnerDashboard
+    );
     if (
-      (currentUser.role === 'owner' &&
+      (isCompRole &&
         (activeTab === 'comparison' ||
           activeTab === 'quick-count' ||
           activeTab === 'owner')) ||
@@ -749,6 +864,7 @@ export default function App() {
     }
   }, [
     currentUser,
+    currentUserPerms,
     activeTab,
     authUid,
     sessions.length,
@@ -1289,6 +1405,64 @@ export default function App() {
     handleClearSystemStockForSession(effectiveActiveSessionId);
   };
 
+  const handleUpdateSystemItemImage = (barcode: string, shelf: string, imageUrl: string) => {
+    if (!effectiveActiveSessionId) return;
+    const cleanBarcode = barcode.trim();
+    if (!cleanBarcode) return;
+    const normShelf = (s: string) => s.trim().replace(/\s+/g, ' ').toLowerCase();
+    const targetShelf = normShelf(shelf);
+    const cleanUrl = imageUrl.trim();
+
+    const applyImagePatch = (list: SystemStockItem[]): { changed: boolean; next: SystemStockItem[] } => {
+      let changed = false;
+      const hasShelfMatch =
+        Boolean(targetShelf) &&
+        list.some(
+          (i) => i.barcode.trim() === cleanBarcode && normShelf(i.shelf) === targetShelf
+        );
+
+      const next = list.map((item) => {
+        if (item.barcode.trim() !== cleanBarcode) return item;
+        const itemShelf = normShelf(item.shelf);
+        const matches = hasShelfMatch
+          ? itemShelf === targetShelf
+          : !targetShelf || !itemShelf || itemShelf === targetShelf;
+        if (!matches) return item;
+        changed = true;
+        if (cleanUrl) {
+          return { ...item, imageUrl: cleanUrl };
+        }
+        const copy = { ...item };
+        delete copy.imageUrl;
+        return copy;
+      });
+      return { changed, next };
+    };
+
+    const myDs = currentUser ? userSystemStocks[currentUser.id] : undefined;
+    if (currentUser && myDs && myDs.items.length > 0) {
+      const patchedUser = applyImagePatch(myDs.items);
+      if (patchedUser.changed) {
+        void handleUploadUserSystemStockForSession(
+          effectiveActiveSessionId,
+          currentUser.id,
+          patchedUser.next,
+          myDs.fileName || 'UserStock.xlsx'
+        );
+        return;
+      }
+    }
+
+    const patchedSys = applyImagePatch(systemStock);
+    if (patchedSys.changed) {
+      void handleUploadSystemStockForSession(
+        effectiveActiveSessionId,
+        patchedSys.next,
+        systemFileName || 'System.xlsx'
+      );
+    }
+  };
+
   const handleUpsertCountedItem = (item: CountedItem, learnedCatalog?: CatalogItem) => {
     if (item.sessionId === effectiveActiveSessionId) {
       setCountedItems((prev) => {
@@ -1581,7 +1755,9 @@ export default function App() {
   };
 
   const handleUpsertComparisonReview = (review: ComparisonReview) => {
-    if (!currentUser || currentUser.role !== 'owner') return;
+    if (!currentUser || !currentUserPerms?.canReviewComparison) {
+      return;
+    }
     if (review.sessionId === effectiveActiveSessionId) {
       setSessionReviews((prev) => {
         const next = { ...prev, [review.rowKey]: review };
@@ -1614,6 +1790,216 @@ export default function App() {
       docId: review.rowKey,
       payload: review,
     }).then(() => void runFlush());
+  };
+
+  const handleDeleteComparisonRowsBatch = async (rows: ComparisonRow[]) => {
+    if (!currentUser || !currentUserPerms?.canDeleteComparisonRows || rows.length === 0) {
+      return;
+    }
+    const normShelf = (s: string) => s.trim().replace(/\s+/g, ' ').toLowerCase();
+
+    const rowsBySession = new Map<string, ComparisonRow[]>();
+    for (const r of rows) {
+      const sId = r.sessionId || effectiveActiveSessionId;
+      if (!sId) continue;
+      const list = rowsBySession.get(sId);
+      if (list) list.push(r);
+      else rowsBySession.set(sId, [r]);
+    }
+
+    const countedTargets: Array<{ id: string; sessionId: string }> = [];
+    const reviewTargets: Array<{ sessionId: string; rowKey: string }> = [];
+
+    for (const [sId, targetRows] of rowsBySession.entries()) {
+      const isActive = sId === effectiveActiveSessionId;
+      const ds = isActive
+        ? {
+            countedItems,
+            systemStock,
+            systemFileName,
+            userSystemStocks,
+            reviews: sessionReviews,
+          }
+        : otherSessionsData[sId] || {
+            countedItems: loadSessionItems(sId),
+            systemStock: loadSessionSystemStock(sId).items,
+            systemFileName: loadSessionSystemStock(sId).fileName,
+            userSystemStocks: loadSessionUserSystemStocks(sId),
+            reviews: loadSessionReviews(sId),
+          };
+
+      const rowMatchers = targetRows.map((tr) => {
+        const cleanCode = unwrapBarcodeText(tr.barcode);
+        const candidates = new Set(expandBarcodeCandidates(cleanCode));
+        const rawShelf = (tr.shelf || '').trim();
+        const splitShelves = rawShelf
+          .split(/،|,/)
+          .map((x) => normShelf(x))
+          .filter(Boolean);
+        const shelfSet = new Set<string>(splitShelves);
+        if (normShelf(rawShelf)) shelfSet.add(normShelf(rawShelf));
+        const isCombined = (tr.rowKey || '').endsWith('::__combined__');
+        return { tr, candidates, shelfSet, isCombined };
+      });
+
+      const matchesSystemItem = (sysItem: SystemStockItem): boolean => {
+        const code = unwrapBarcodeText(sysItem.barcode);
+        if (!code) return false;
+        const codeCands = expandBarcodeCandidates(code);
+        const sNorm = normShelf(sysItem.shelf || '');
+        for (const m of rowMatchers) {
+          const codeHit = codeCands.some((c) => m.candidates.has(c));
+          if (!codeHit) continue;
+          if (m.isCombined) return true;
+          if (m.shelfSet.size === 0 && !sNorm) return true;
+          if (m.shelfSet.has(sNorm)) return true;
+          // Handle single system SKU that had empty shelf and adopted counted shelf
+          if (!sNorm) {
+            const totalForBarcode = (ds.systemStock || []).filter((it) =>
+              expandBarcodeCandidates(unwrapBarcodeText(it.barcode)).some((c) =>
+                m.candidates.has(c)
+              )
+            ).length;
+            if (totalForBarcode === 1) return true;
+          }
+        }
+        return false;
+      };
+
+      const matchesCountedItem = (cItem: CountedItem): boolean => {
+        const code = unwrapBarcodeText(cItem.barcode);
+        if (!code) return false;
+        const codeCands = expandBarcodeCandidates(code);
+        const cNorm = normShelf(cItem.shelf || '');
+        for (const m of rowMatchers) {
+          const codeHit = codeCands.some((c) => m.candidates.has(c));
+          if (!codeHit) continue;
+          if (m.isCombined) return true;
+          if (m.shelfSet.size === 0 && !cNorm) return true;
+          if (m.shelfSet.has(cNorm)) return true;
+          if (!cNorm) {
+            const sysHitsForCode = (ds.systemStock || []).filter((it) =>
+              expandBarcodeCandidates(unwrapBarcodeText(it.barcode)).some((c) =>
+                m.candidates.has(c)
+              )
+            );
+            if (
+              sysHitsForCode.length === 1 &&
+              m.shelfSet.has(normShelf(sysHitsForCode[0].shelf || ''))
+            ) {
+              return true;
+            }
+          }
+        }
+        return false;
+      };
+
+      for (const it of ds.countedItems || []) {
+        if (matchesCountedItem(it)) {
+          countedTargets.push({ id: it.id, sessionId: sId });
+        }
+      }
+
+      const nextBaseSys = (ds.systemStock || []).filter((it) => !matchesSystemItem(it));
+      const baseChanged = nextBaseSys.length !== (ds.systemStock || []).length;
+
+      const nextUserStocks: Record<string, UserSystemStockDataset> = {};
+      const changedUserIds: string[] = [];
+      for (const [uidKey, uDs] of Object.entries(ds.userSystemStocks || {})) {
+        const filteredUserItems = (uDs.items || []).filter((it) => !matchesSystemItem(it));
+        if (filteredUserItems.length !== (uDs.items || []).length) {
+          changedUserIds.push(uidKey);
+        }
+        if (filteredUserItems.length > 0) {
+          nextUserStocks[uidKey] = { ...uDs, items: filteredUserItems };
+        }
+      }
+
+      const nextReviews = { ...(ds.reviews || {}) };
+      let reviewsChanged = false;
+      for (const tr of targetRows) {
+        if (tr.rowKey) {
+          reviewTargets.push({ sessionId: sId, rowKey: tr.rowKey });
+          if (tr.rowKey in nextReviews) {
+            delete nextReviews[tr.rowKey];
+            reviewsChanged = true;
+          }
+        }
+      }
+
+      if (reviewsChanged) {
+        saveSessionReviews(sId, nextReviews);
+        if (isActive) {
+          setSessionReviews(nextReviews);
+        } else {
+          setOtherSessionsData((prev) => ({
+            ...prev,
+            [sId]: { ...(prev[sId] || ds), reviews: nextReviews },
+          }));
+        }
+      }
+
+      if (baseChanged) {
+        await handleUploadSystemStockForSession(
+          sId,
+          nextBaseSys,
+          nextBaseSys.length > 0 ? ds.systemFileName || 'System.xlsx' : ''
+        );
+      }
+
+      for (const uidKey of changedUserIds) {
+        const remaining = nextUserStocks[uidKey]?.items || [];
+        const fname = nextUserStocks[uidKey]?.fileName || '';
+        await handleUploadUserSystemStockForSession(sId, uidKey, remaining, fname);
+      }
+    }
+
+    if (countedTargets.length > 0) {
+      await handleDeleteCountedItemsBatch(countedTargets);
+    }
+
+    if (reviewTargets.length > 0) {
+      if (navigator.onLine && auth.currentUser) {
+        try {
+          await batchDeleteComparisonReviewsCloud(reviewTargets);
+          return;
+        } catch {
+          // Fall through to queued deletions
+        }
+      }
+      for (const rt of reviewTargets) {
+        void syncOrQueueMutation({
+          type: 'delete-comparison-review',
+          sessionId: rt.sessionId,
+          docId: rt.rowKey,
+          payload: null,
+        });
+      }
+      void runFlush();
+    }
+  };
+
+  const handleDeleteComparisonRow = async (row: ComparisonRow) => {
+    await handleDeleteComparisonRowsBatch([row]);
+  };
+
+  const handleSaveSecurityPassword = async (password: string): Promise<boolean> => {
+    const clean = password.trim();
+    if (clean.length < 4) return false;
+    const record = await createSaltedPasswordRecord(clean);
+    saveLocalSecurityConfig(record);
+    setSecurityConfig(record);
+    if (navigator.onLine && auth.currentUser) {
+      try {
+        await saveSecuritySettingsCloud(
+          record.cancelPasswordHash,
+          record.cancelPasswordSalt
+        );
+      } catch {
+        // Local record remains saved; verified owners can sync later
+      }
+    }
+    return true;
   };
 
   const handleCompleteUserStocktake = async (summary: {
@@ -1712,10 +2098,19 @@ export default function App() {
     );
   }
 
-  const effectiveTab: AppTab =
-    currentUser.role === 'owner' ? activeTab : 'quick-count';
+  const allowedAppTabs: AppTab[] = [];
+  if (currentUserPerms?.viewQuickCount) allowedAppTabs.push('quick-count');
+  if (currentUserPerms?.viewComparison) allowedAppTabs.push('comparison');
+  if (currentUserPerms?.viewOwnerDashboard) allowedAppTabs.push('owner');
+  if (allowedAppTabs.length === 0) allowedAppTabs.push('quick-count');
+
+  const effectiveTab: AppTab = allowedAppTabs.includes(activeTab)
+    ? activeTab
+    : allowedAppTabs[0];
   const unreadOwnerNotifications =
-    currentUser.role === 'owner' ? notifications.filter((n) => !n.readByOwner) : [];
+    currentUser.role === 'owner' || currentUserPerms?.viewOwnerDashboard
+      ? notifications.filter((n) => !n.readByOwner)
+      : [];
 
   return (
     <div className="min-h-screen bg-neutral-100/80 dark:bg-neutral-950 text-neutral-900 dark:text-white flex flex-col">
@@ -1739,7 +2134,8 @@ export default function App() {
         onSignOut={handleSignOut}
       />
 
-      {currentUser.role === 'owner' && unreadOwnerNotifications.length > 0 && (
+      {(currentUser.role === 'owner' || currentUserPerms?.viewOwnerDashboard) &&
+        unreadOwnerNotifications.length > 0 && (
         <div className="max-w-7xl w-full mx-auto px-3 sm:px-6 pt-3">
           <div className="rounded-2xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50/90 dark:bg-emerald-950/40 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 shadow-xs">
             <div className="flex items-start sm:items-center gap-2.5 min-w-0">
@@ -1850,6 +2246,7 @@ export default function App() {
               );
             }}
             onUpsertCountedItem={handleUpsertCountedItem}
+            onUpdateSystemItemImage={handleUpdateSystemItemImage}
             onDeleteCountedItem={handleDeleteCountedItem}
             onDeleteCountedItemsBatch={handleDeleteCountedItemsBatch}
             onCompleteStocktake={handleCompleteUserStocktake}
@@ -1857,14 +2254,16 @@ export default function App() {
           />
         )}
 
-        {effectiveTab === 'comparison' && currentUser.role === 'owner' && (
+        {effectiveTab === 'comparison' && currentUserPerms?.viewComparison && (
           <ComparisonTab
             locale={locale}
             strings={strings}
-            isOwner={currentUser.role === 'owner'}
+            isOwner={currentUser.role === 'owner' || Boolean(currentUserPerms?.viewOwnerDashboard)}
+            userRole={currentUser.role}
+            permissions={currentUserPerms}
             currentUserName={currentUser.name}
             activeSession={effectiveActiveSession}
-            allSessions={sessions}
+            allSessions={visibleSessions}
             sessionDatasets={sessionDatasets}
             isLoadingAllStores={isLoadingAllStores}
             onRefreshAllStores={() => void loadAllSessionsForComparison()}
@@ -1874,6 +2273,8 @@ export default function App() {
             systemFileName={systemFileName}
             sessionReviews={sessionReviews}
             onUpsertComparisonReview={handleUpsertComparisonReview}
+            onDeleteComparisonRow={handleDeleteComparisonRow}
+            onDeleteComparisonRowsBatch={handleDeleteComparisonRowsBatch}
             onUploadSystemStock={handleUploadSystemStock}
             onClearSystemStock={handleClearSystemStock}
             onUploadSystemStockForSession={handleUploadSystemStockForSession}
@@ -1882,7 +2283,7 @@ export default function App() {
           />
         )}
 
-        {effectiveTab === 'owner' && currentUser.role === 'owner' && (
+        {effectiveTab === 'owner' && currentUserPerms?.viewOwnerDashboard && (
           <OwnerDashboard
             locale={locale}
             strings={strings}
@@ -1920,6 +2321,8 @@ export default function App() {
             catalogVersion={catalogVersion}
             onSaveCategory={handleSaveCategory}
             onDeleteCategory={handleDeleteCategory}
+            securityConfig={securityConfig}
+            onSaveSecurityPassword={handleSaveSecurityPassword}
             onNotify={notify}
           />
         )}

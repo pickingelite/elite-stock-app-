@@ -13,6 +13,17 @@ import {
   ThemeMode,
   UserSystemStockDataset,
 } from '../types/stocktaking';
+import {
+  loadSessionItemsIdb,
+  loadSessionReviewsIdb,
+  loadSessionSystemStockIdb,
+  loadSessionUserSystemStocksIdb,
+  removeSessionIdb,
+  saveSessionItemsIdb,
+  saveSessionReviewsIdb,
+  saveSessionSystemStockIdb,
+  saveSessionUserSystemStocksIdb,
+} from './sessionDb';
 
 const STORAGE_KEYS = {
   locale: 'elite_stock_lang',
@@ -63,9 +74,14 @@ function safeParseJson<T>(raw: string | null, fallback: T): T {
 
 function safeSetJson(key: string, value: unknown): void {
   try {
-    localStorage.setItem(key, JSON.stringify(value));
+    const serialized = JSON.stringify(value);
+    if (serialized.length > 900_000) {
+      localStorage.removeItem(key);
+      return;
+    }
+    localStorage.setItem(key, serialized);
   } catch {
-    // Ignore quota errors
+    // Ignore quota errors (IndexedDB holds full datasets)
   }
 }
 
@@ -240,10 +256,19 @@ export function loadSessionItems(sessionId: string): CountedItem[] {
 export function saveSessionItems(sessionId: string, items: CountedItem[]): void {
   if (!sessionId) return;
   safeSetJson(`${STORAGE_KEYS.countedItemsPrefix}${sessionId}`, items);
+  void saveSessionItemsIdb(sessionId, items);
+}
+
+export async function loadSessionItemsOfflineAsync(sessionId: string): Promise<CountedItem[]> {
+  if (!sessionId) return [];
+  const idb = await loadSessionItemsIdb(sessionId);
+  if (idb) return idb;
+  return loadSessionItems(sessionId);
 }
 
 export function removeSessionStorage(sessionId: string): void {
   if (!sessionId) return;
+  void removeSessionIdb(sessionId);
   try {
     localStorage.removeItem(`${STORAGE_KEYS.countedItemsPrefix}${sessionId}`);
     localStorage.removeItem(`${STORAGE_KEYS.systemStockPrefix}${sessionId}`);
@@ -328,6 +353,18 @@ export function saveSessionSystemStock(
     items,
     ...(typeof uploadedAtMs === 'number' ? { uploadedAtMs } : {}),
   });
+  void saveSessionSystemStockIdb(sessionId, fileName, items, uploadedAtMs);
+}
+
+export async function loadSessionSystemStockOfflineAsync(sessionId: string): Promise<{
+  fileName: string;
+  items: SystemStockItem[];
+  uploadedAtMs?: number;
+}> {
+  if (!sessionId) return { fileName: '', items: [] };
+  const idb = await loadSessionSystemStockIdb(sessionId);
+  if (idb) return idb;
+  return loadSessionSystemStock(sessionId);
 }
 
 export function loadSessionUserSystemStocks(
@@ -362,6 +399,16 @@ export function saveSessionUserSystemStocks(
 ): void {
   if (!sessionId) return;
   safeSetJson(`${STORAGE_KEYS.userSystemStockPrefix}${sessionId}`, map);
+  void saveSessionUserSystemStocksIdb(sessionId, map);
+}
+
+export async function loadSessionUserSystemStocksOfflineAsync(
+  sessionId: string
+): Promise<Record<string, UserSystemStockDataset>> {
+  if (!sessionId) return {};
+  const idb = await loadSessionUserSystemStocksIdb(sessionId);
+  if (idb) return idb;
+  return loadSessionUserSystemStocks(sessionId);
 }
 
 export function loadSessionReviews(
@@ -385,6 +432,16 @@ export function saveSessionReviews(
 ): void {
   if (!sessionId) return;
   safeSetJson(`${STORAGE_KEYS.sessionReviewsPrefix}${sessionId}`, reviews);
+  void saveSessionReviewsIdb(sessionId, reviews);
+}
+
+export async function loadSessionReviewsOfflineAsync(
+  sessionId: string
+): Promise<Record<string, ComparisonReview>> {
+  if (!sessionId) return {};
+  const idb = await loadSessionReviewsIdb(sessionId);
+  if (idb) return idb;
+  return loadSessionReviews(sessionId);
 }
 
 export function loadStocktakeNotifications(): StocktakeNotification[] {

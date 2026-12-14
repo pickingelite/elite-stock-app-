@@ -2,16 +2,22 @@ import {
   collection,
   deleteDoc,
   doc,
+  documentId,
   getDoc,
   getDocs,
   limit,
   onSnapshot,
+  orderBy,
   query,
   serverTimestamp,
   setDoc,
+  startAfter,
   updateDoc,
   where,
   writeBatch,
+  type CollectionReference,
+  type DocumentData,
+  type QueryDocumentSnapshot,
 } from 'firebase/firestore';
 import {
   AppUser,
@@ -23,9 +29,11 @@ import {
   StocktakeNotification,
   StocktakeSession,
   SystemStockItem,
+  UserPermissions,
   UserRole,
   UserSystemStockDataset,
 } from '../types/stocktaking';
+import { sanitizePermissionsMap } from './permissions';
 import {
   auth,
   BOOTSTRAPPED_OWNER_EMAIL,
@@ -39,8 +47,62 @@ import {
   getPendingOutbox,
   removeOutboxMutations,
 } from './syncOutbox';
+import { sanitizeItemImageUrl } from './imageHelper';
 
 const catalogDocIdsByBarcode = new Map<string, Set<string>>();
+
+const FIRESTORE_MAX_QUERY_LIMIT = 10000;
+
+async function fetchCollectionDocsPaginated(
+  colRef: CollectionReference<DocumentData>,
+  startAfterDoc?: QueryDocumentSnapshot<DocumentData> | null,
+  pageSize = FIRESTORE_MAX_QUERY_LIMIT
+): Promise<QueryDocumentSnapshot<DocumentData>[]> {
+  const safeLimit = Math.min(FIRESTORE_MAX_QUERY_LIMIT, Math.max(1, pageSize));
+  const allDocs: QueryDocumentSnapshot<DocumentData>[] = [];
+  let cursor: QueryDocumentSnapshot<DocumentData> | null = startAfterDoc ?? null;
+
+  while (true) {
+    const q = cursor
+      ? query(colRef, orderBy(documentId()), startAfter(cursor), limit(safeLimit))
+      : query(colRef, orderBy(documentId()), limit(safeLimit));
+    const snap = await getDocs(q);
+    snap.forEach((docSnap) => allDocs.push(docSnap));
+    if (snap.size < safeLimit) break;
+    cursor = snap.docs[snap.docs.length - 1] ?? null;
+    if (!cursor) break;
+  }
+
+  return allDocs;
+}
+
+function mapCountedItemDoc(
+  docSnap: QueryDocumentSnapshot<DocumentData>,
+  fallbackSessionId: string
+): CountedItem {
+  const d = docSnap.data();
+  return {
+    id: String(d.id || docSnap.id),
+    sessionId: String(d.sessionId || fallbackSessionId),
+    storeName: typeof d.storeName === 'string' ? d.storeName : '',
+    barcode: String(d.barcode || ''),
+    name: String(d.name || ''),
+    category: String(d.category || 'other'),
+    shelf: typeof d.shelf === 'string' ? d.shelf : '',
+    expiryDate: String(d.expiryDate || ''),
+    batchNumber: typeof d.batchNumber === 'string' ? d.batchNumber : '',
+    quantity: Number(d.quantity ?? 0),
+    countedById: String(d.countedById || ''),
+    countedByName: String(d.countedByName || ''),
+    deviceUid: typeof d.deviceUid === 'string' ? d.deviceUid : '',
+    userBreakdown:
+      d.userBreakdown && typeof d.userBreakdown === 'object'
+        ? (d.userBreakdown as Record<string, number>)
+        : {},
+    imageUrl: sanitizeItemImageUrl(d.imageUrl),
+    updatedAt: Number(d.clientUpdatedAt || Date.now()),
+  };
+}
 
 export function sanitizeFirestoreId(raw: string): string {
   const cleaned = raw.trim().replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -68,18 +130,171 @@ export function reviewDocIdForRowKey(rowKey: string): string {
   return `rev_${(h1 >>> 0).toString(36)}_${(h2 >>> 0).toString(36)}`;
 }
 
+export function parseUserRole(raw: unknown, fallback: UserRole = 'counter'): UserRole {
+  if (raw === 'owner' || raw === 'supervisor' || raw === 'viewer' || raw === 'counter') {
+    return raw;
+  }
+  return fallback;
+}
+
+const SYSTEM_CHUNK_CHAR_LIMIT = 600_000;
+
+function chunkSystemStockItems(items: SystemStockItem[]): SystemStockItem[][] {
+  if (items.length === 0) return [[]];
+  const chunks: SystemStockItem[][] = [];
+  let current: SystemStockItem[] = [];
+  let currentChars = 2; // []
+
+  for (const rawItem of items) {
+    const cleanImg = sanitizeItemImageUrl(rawItem.imageUrl);
+    const { imageUrl: _ignored, ...baseItem } = rawItem;
+    const item: SystemStockItem = cleanImg ? { ...baseItem, imageUrl: cleanImg } : baseItem;
+    const itemLen = JSON.stringify(item).length + 1;
+    if (current.length > 0 && currentChars + itemLen > SYSTEM_CHUNK_CHAR_LIMIT) {
+      chunks.push(current);
+      current = [item];
+      currentChars = 2 + itemLen;
+    } else {
+      current.push(item);
+      currentChars += itemLen;
+    }
+  }
+  if (current.length > 0) chunks.push(current);
+  return chunks.length > 0 ? chunks : [[]];
+}
+
+function parseSystemChunkIndex(docId: string, rawChunkIndex: unknown): number {
+  if (typeof rawChunkIndex === 'number' && Number.isFinite(rawChunkIndex)) {
+    return rawChunkIndex;
+  }
+  const m = /_c(\d+)$/.exec(docId);
+  return m ? Number(m[1]) : 0;
+}
+
+function reassembleSystemCollectionDocs(
+  docs: Array<{ id: string; data: Record<string, unknown> }>
+): {
+  fileName: string;
+  items: SystemStockItem[];
+  baselineUploadedAtMs?: number;
+  userSystemStocks: Record<string, UserSystemStockDataset>;
+} {
+  let baselineFileName = '';
+  let baselineUploadedAtMs: number | undefined;
+  const baselineChunks: Array<{ idx: number; items: SystemStockItem[] }> = [];
+
+  const userBuckets = new Map<
+    string,
+    {
+      fileName: string;
+      uploadedAtMs?: number;
+      chunks: Array<{ idx: number; items: SystemStockItem[] }>;
+    }
+  >();
+
+  for (const entry of docs) {
+    const d = entry.data;
+    const fileName = String(d.systemFileName || '');
+    const uploadedAtMs =
+      typeof d.uploadedAtMs === 'number' ? d.uploadedAtMs : undefined;
+    const chunkIdx = parseSystemChunkIndex(entry.id, d.chunkIndex);
+    let parsedItems: SystemStockItem[] = [];
+    try {
+      const parsed = JSON.parse(String(d.itemsJson || '[]')) as SystemStockItem[];
+      if (Array.isArray(parsed)) {
+        parsedItems = parsed.map((it) => {
+          const cleanImg = sanitizeItemImageUrl(it?.imageUrl);
+          if (cleanImg) return { ...it, imageUrl: cleanImg };
+          if (it && 'imageUrl' in it) {
+            const { imageUrl: _drop, ...rest } = it;
+            return rest;
+          }
+          return it;
+        });
+      }
+    } catch {
+      parsedItems = [];
+    }
+
+    if (entry.id === 'baseline' || /^baseline_c\d+$/.test(entry.id)) {
+      if (fileName && (!baselineFileName || chunkIdx === 0)) {
+        baselineFileName = fileName;
+      }
+      if (uploadedAtMs !== undefined && (baselineUploadedAtMs === undefined || chunkIdx === 0)) {
+        baselineUploadedAtMs = uploadedAtMs;
+      }
+      baselineChunks.push({ idx: chunkIdx, items: parsedItems });
+    } else if (entry.id.startsWith('user_') || d.targetUserId) {
+      const rawTargetUid =
+        typeof d.targetUserId === 'string' && d.targetUserId.trim()
+          ? d.targetUserId.trim()
+          : entry.id.replace(/^user_/, '').replace(/_c\d+$/, '');
+      if (!rawTargetUid) continue;
+      let bucket = userBuckets.get(rawTargetUid);
+      if (!bucket) {
+        bucket = { fileName: '', chunks: [] };
+        userBuckets.set(rawTargetUid, bucket);
+      }
+      if (fileName && (!bucket.fileName || chunkIdx === 0)) {
+        bucket.fileName = fileName;
+      }
+      if (uploadedAtMs !== undefined && (bucket.uploadedAtMs === undefined || chunkIdx === 0)) {
+        bucket.uploadedAtMs = uploadedAtMs;
+      }
+      bucket.chunks.push({ idx: chunkIdx, items: parsedItems });
+    }
+  }
+
+  baselineChunks.sort((a, b) => a.idx - b.idx);
+  const baselineItems: SystemStockItem[] = [];
+  for (const ch of baselineChunks) {
+    for (const item of ch.items) baselineItems.push(item);
+  }
+
+  const userSystemStocks: Record<string, UserSystemStockDataset> = {};
+  for (const [uid, bucket] of userBuckets.entries()) {
+    bucket.chunks.sort((a, b) => a.idx - b.idx);
+    const combined: SystemStockItem[] = [];
+    for (const ch of bucket.chunks) {
+      for (const item of ch.items) combined.push(item);
+    }
+    if (combined.length > 0 || bucket.fileName) {
+      userSystemStocks[uid] = {
+        fileName: bucket.fileName,
+        items: combined,
+        ...(bucket.uploadedAtMs !== undefined ? { uploadedAtMs: bucket.uploadedAtMs } : {}),
+      };
+    }
+  }
+
+  return {
+    fileName: baselineFileName,
+    items: baselineItems,
+    ...(baselineUploadedAtMs !== undefined ? { baselineUploadedAtMs } : {}),
+    userSystemStocks,
+  };
+}
+
 export async function resolveAndSyncEmailUser(params: {
   uid: string;
   email: string;
   displayName: string;
   emailVerified: boolean;
-}): Promise<{ authorized: boolean; role: UserRole; displayName: string; isBootstrappedOwner: boolean }> {
+}): Promise<{
+  authorized: boolean;
+  role: UserRole;
+  displayName: string;
+  isBootstrappedOwner: boolean;
+  permissions?: Partial<UserPermissions>;
+}> {
   const cleanEmail = params.email.trim().toLowerCase();
   const isBootstrapped = cleanEmail === BOOTSTRAPPED_OWNER_EMAIL.toLowerCase();
 
   let role: UserRole = 'owner';
   let displayName = params.displayName || cleanEmail.split('@')[0];
   let authorized = isBootstrapped;
+  let permissions: Partial<UserPermissions> | undefined;
+  let isProvisionedPasswordAccount = false;
 
   if (!isBootstrapped) {
     const inviteId = inviteDocIdForEmail(cleanEmail);
@@ -89,8 +304,12 @@ export async function resolveAndSyncEmailUser(params: {
         const data = inviteSnap.data();
         if (data.isActive === true) {
           authorized = true;
-          role = data.role === 'counter' ? 'counter' : 'owner';
+          role = parseUserRole(data.role, 'owner');
           displayName = (data.displayName as string) || displayName;
+          permissions = sanitizePermissionsMap(data.permissions);
+          if (typeof data.provisionedUid === 'string' && data.provisionedUid === params.uid) {
+            isProvisionedPasswordAccount = true;
+          }
         }
       }
     } catch {
@@ -102,8 +321,9 @@ export async function resolveAndSyncEmailUser(params: {
         const userSnap = await getDoc(doc(db, 'users', params.uid));
         if (userSnap.exists() && userSnap.data().isActive === true) {
           authorized = true;
-          role = userSnap.data().role === 'counter' ? 'counter' : 'owner';
+          role = parseUserRole(userSnap.data().role, 'counter');
           displayName = (userSnap.data().displayName as string) || displayName;
+          permissions = sanitizePermissionsMap(userSnap.data().permissions);
         }
       } catch {
         // Not authorized
@@ -111,7 +331,7 @@ export async function resolveAndSyncEmailUser(params: {
     }
   }
 
-  if (authorized && params.emailVerified) {
+  if (authorized && (params.emailVerified || isProvisionedPasswordAccount)) {
     const profileRef = doc(db, 'users', params.uid);
     try {
       const existing = await getDoc(profileRef);
@@ -121,12 +341,14 @@ export async function resolveAndSyncEmailUser(params: {
           displayName: displayName.slice(0, 100),
           role,
           isActive: true,
+          ...(permissions ? { permissions } : {}),
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
       } else {
         await updateDoc(profileRef, {
           displayName: displayName.slice(0, 100),
+          ...(permissions ? { permissions } : {}),
           updatedAt: serverTimestamp(),
         });
       }
@@ -150,7 +372,13 @@ export async function resolveAndSyncEmailUser(params: {
     }
   }
 
-  return { authorized, role, displayName, isBootstrappedOwner: isBootstrapped };
+  return {
+    authorized,
+    role,
+    displayName,
+    isBootstrappedOwner: isBootstrapped,
+    permissions,
+  };
 }
 
 export function subscribeToSessions(
@@ -245,37 +473,52 @@ export function subscribeToSessionItems(
   onError?: (err: unknown) => void
 ): () => void {
   if (!auth.currentUser || !sessionId) return () => {};
-  const path = `sessions/${sessionId}/items`;
-  const q = query(collection(db, path), limit(1500));
-  return onSnapshot(
+  const cleanSessionId = sanitizeFirestoreId(sessionId);
+  const path = `sessions/${cleanSessionId}/items`;
+  const colRef = collection(db, path);
+  const q = query(colRef, orderBy(documentId()), limit(FIRESTORE_MAX_QUERY_LIMIT));
+  let cancelled = false;
+  let overflowItems: CountedItem[] = [];
+  let hasFetchedOverflow = false;
+
+  const emitMerged = (primaryRows: CountedItem[]) => {
+    if (cancelled) return;
+    if (overflowItems.length === 0) {
+      primaryRows.sort((a, b) => b.updatedAt - a.updatedAt);
+      onUpdate(primaryRows);
+      return;
+    }
+    const mergedMap = new Map<string, CountedItem>();
+    for (const item of overflowItems) mergedMap.set(item.id, item);
+    for (const item of primaryRows) mergedMap.set(item.id, item);
+    const merged = Array.from(mergedMap.values()).sort((a, b) => b.updatedAt - a.updatedAt);
+    onUpdate(merged);
+  };
+
+  const unsub = onSnapshot(
     q,
     (snap) => {
       const rows: CountedItem[] = [];
       snap.forEach((docSnap) => {
-        const d = docSnap.data();
-        rows.push({
-          id: String(d.id || docSnap.id),
-          sessionId: String(d.sessionId || sessionId),
-          storeName: typeof d.storeName === 'string' ? d.storeName : '',
-          barcode: String(d.barcode || ''),
-          name: String(d.name || ''),
-          category: String(d.category || 'other'),
-          shelf: typeof d.shelf === 'string' ? d.shelf : '',
-          expiryDate: String(d.expiryDate || ''),
-          batchNumber: typeof d.batchNumber === 'string' ? d.batchNumber : '',
-          quantity: Number(d.quantity ?? 0),
-          countedById: String(d.countedById || ''),
-          countedByName: String(d.countedByName || ''),
-          deviceUid: typeof d.deviceUid === 'string' ? d.deviceUid : '',
-          userBreakdown:
-            d.userBreakdown && typeof d.userBreakdown === 'object'
-              ? (d.userBreakdown as Record<string, number>)
-              : {},
-          updatedAt: Number(d.clientUpdatedAt || Date.now()),
-        });
+        rows.push(mapCountedItemDoc(docSnap, cleanSessionId));
       });
-      rows.sort((a, b) => b.updatedAt - a.updatedAt);
-      onUpdate(rows);
+      emitMerged(rows);
+
+      if (snap.size >= FIRESTORE_MAX_QUERY_LIMIT && !snap.metadata.fromCache && !hasFetchedOverflow) {
+        hasFetchedOverflow = true;
+        const lastDoc = snap.docs[snap.docs.length - 1] ?? null;
+        if (lastDoc) {
+          void fetchCollectionDocsPaginated(colRef, lastDoc, FIRESTORE_MAX_QUERY_LIMIT)
+            .then((extraDocs) => {
+              if (cancelled) return;
+              overflowItems = extraDocs.map((d) => mapCountedItemDoc(d, cleanSessionId));
+              emitMerged(rows);
+            })
+            .catch(() => {
+              hasFetchedOverflow = false;
+            });
+        }
+      }
     },
     (error) => {
       onError?.(error);
@@ -286,6 +529,11 @@ export function subscribeToSessionItems(
       }
     }
   );
+
+  return () => {
+    cancelled = true;
+    unsub();
+  };
 }
 
 export function subscribeToSessionSystemAll(
@@ -301,50 +549,20 @@ export function subscribeToSessionSystemAll(
   if (!auth.currentUser || !sessionId) return () => {};
   const path = `sessions/${sessionId}/system`;
   return onSnapshot(
-    query(collection(db, 'sessions', sessionId, 'system'), limit(105)),
+    query(collection(db, 'sessions', sessionId, 'system'), limit(300)),
     (snap) => {
-      let baselineFileName = '';
-      let baselineItems: SystemStockItem[] = [];
-      let baselineUploadedAtMs: number | undefined;
-      const userSystemStocks: Record<string, UserSystemStockDataset> = {};
-
+      const docs: Array<{ id: string; data: Record<string, unknown> }> = [];
       snap.forEach((docSnap) => {
-        const d = docSnap.data();
-        const fileName = String(d.systemFileName || '');
-        const uploadedAtMs =
-          typeof d.uploadedAtMs === 'number' ? d.uploadedAtMs : undefined;
-        let parsedItems: SystemStockItem[] = [];
-        try {
-          const parsed = JSON.parse(String(d.itemsJson || '[]')) as SystemStockItem[];
-          if (Array.isArray(parsed)) parsedItems = parsed;
-        } catch {
-          parsedItems = [];
-        }
-
-        if (docSnap.id === 'baseline') {
-          baselineFileName = fileName;
-          baselineItems = parsedItems;
-          baselineUploadedAtMs = uploadedAtMs;
-        } else if (docSnap.id.startsWith('user_') || d.targetUserId) {
-          const targetUid =
-            typeof d.targetUserId === 'string' && d.targetUserId.trim()
-              ? d.targetUserId.trim()
-              : docSnap.id.replace(/^user_/, '');
-          if (targetUid && (parsedItems.length > 0 || fileName)) {
-            userSystemStocks[targetUid] = {
-              fileName,
-              items: parsedItems,
-              ...(uploadedAtMs !== undefined ? { uploadedAtMs } : {}),
-            };
-          }
-        }
+        docs.push({ id: docSnap.id, data: docSnap.data() as Record<string, unknown> });
       });
-
+      const assembled = reassembleSystemCollectionDocs(docs);
       onUpdate({
-        fileName: baselineFileName,
-        items: baselineItems,
-        ...(baselineUploadedAtMs !== undefined ? { baselineUploadedAtMs } : {}),
-        userSystemStocks,
+        fileName: assembled.fileName,
+        items: assembled.items,
+        ...(assembled.baselineUploadedAtMs !== undefined
+          ? { baselineUploadedAtMs: assembled.baselineUploadedAtMs }
+          : {}),
+        userSystemStocks: assembled.userSystemStocks,
         fromCache: snap.metadata.fromCache,
       });
     },
@@ -381,7 +599,7 @@ export function subscribeToTeamAccounts(
         rows.push({
           id: String(d.id || docSnap.id),
           name: String(d.name || ''),
-          role: d.role === 'owner' ? 'owner' : 'counter',
+          role: parseUserRole(d.role, 'counter'),
           pin: String(d.pin || ''),
           isActive: Boolean(d.isActive),
           sessionId:
@@ -394,6 +612,7 @@ export function subscribeToTeamAccounts(
             ? d.assignedShelves.map((v: unknown) => String(v).trim()).filter(Boolean)
             : [],
           canUploadExcel: typeof d.canUploadExcel === 'boolean' ? d.canUploadExcel : false,
+          permissions: sanitizePermissionsMap(d.permissions),
           createdAt: Number(d.clientCreatedAt || Date.now()),
         });
       });
@@ -468,6 +687,7 @@ export function subscribeToCatalogItems(
           nameEn: String(d.nameEn || ''),
           category: String(d.category || 'other'),
           shelf: typeof d.shelf === 'string' ? d.shelf : '',
+          imageUrl: sanitizeItemImageUrl(d.imageUrl),
           source: d.source === 'learned' ? 'learned' : 'imported',
           updatedAt: Number(d.clientUpdatedAt || Date.now()),
         });
@@ -500,8 +720,13 @@ export function subscribeToOwnerInvites(
           inviteId: String(d.inviteId || docSnap.id),
           email: String(d.email || ''),
           displayName: String(d.displayName || ''),
-          role: d.role === 'counter' ? 'counter' : 'owner',
+          role: parseUserRole(d.role, 'owner'),
           isActive: Boolean(d.isActive),
+          permissions: sanitizePermissionsMap(d.permissions),
+          provisionedUid:
+            typeof d.provisionedUid === 'string' && d.provisionedUid.trim()
+              ? d.provisionedUid.trim()
+              : undefined,
           addedByUid: String(d.addedByUid || ''),
         });
       });
@@ -522,26 +747,61 @@ export function subscribeToSessionReviews(
   onUpdate: (reviews: Record<string, ComparisonReview>) => void
 ): () => void {
   if (!auth.currentUser || !sessionId) return () => {};
-  const path = `sessions/${sessionId}/review`;
-  return onSnapshot(
-    query(collection(db, 'sessions', sanitizeFirestoreId(sessionId), 'review'), limit(1500)),
+  const cleanSessionId = sanitizeFirestoreId(sessionId);
+  const path = `sessions/${cleanSessionId}/review`;
+  const colRef = collection(db, 'sessions', cleanSessionId, 'review');
+  let cancelled = false;
+  let overflowReviews: Record<string, ComparisonReview> = {};
+  let hasFetchedOverflow = false;
+
+  const parseReviewDoc = (
+    docSnap: QueryDocumentSnapshot<DocumentData>
+  ): ComparisonReview | null => {
+    const d = docSnap.data();
+    const rowKey = String(d.rowKey || '');
+    if (!rowKey) return null;
+    return {
+      rowKey,
+      sessionId: String(d.sessionId || cleanSessionId),
+      matched: Boolean(d.matched),
+      matchedByName: typeof d.matchedByName === 'string' ? d.matchedByName : '',
+      matchedAt: typeof d.matchedAtMs === 'number' ? d.matchedAtMs : undefined,
+      notes: typeof d.notes === 'string' ? d.notes : '',
+      updatedAt: Number(d.clientUpdatedAt || Date.now()),
+    };
+  };
+
+  const unsub = onSnapshot(
+    query(colRef, orderBy(documentId()), limit(FIRESTORE_MAX_QUERY_LIMIT)),
     (snap) => {
-      const map: Record<string, ComparisonReview> = {};
+      if (cancelled) return;
+      const map: Record<string, ComparisonReview> = { ...overflowReviews };
       snap.forEach((docSnap) => {
-        const d = docSnap.data();
-        const rowKey = String(d.rowKey || '');
-        if (!rowKey) return;
-        map[rowKey] = {
-          rowKey,
-          sessionId: String(d.sessionId || sessionId),
-          matched: Boolean(d.matched),
-          matchedByName: typeof d.matchedByName === 'string' ? d.matchedByName : '',
-          matchedAt: typeof d.matchedAtMs === 'number' ? d.matchedAtMs : undefined,
-          notes: typeof d.notes === 'string' ? d.notes : '',
-          updatedAt: Number(d.clientUpdatedAt || Date.now()),
-        };
+        const rev = parseReviewDoc(docSnap);
+        if (rev) map[rev.rowKey] = rev;
       });
       onUpdate(map);
+
+      if (snap.size >= FIRESTORE_MAX_QUERY_LIMIT && !snap.metadata.fromCache && !hasFetchedOverflow) {
+        hasFetchedOverflow = true;
+        const lastDoc = snap.docs[snap.docs.length - 1] ?? null;
+        if (lastDoc) {
+          void fetchCollectionDocsPaginated(colRef, lastDoc, FIRESTORE_MAX_QUERY_LIMIT)
+            .then((extraDocs) => {
+              if (cancelled) return;
+              const nextOverflow: Record<string, ComparisonReview> = {};
+              for (const docSnap of extraDocs) {
+                const rev = parseReviewDoc(docSnap);
+                if (rev) nextOverflow[rev.rowKey] = rev;
+              }
+              overflowReviews = nextOverflow;
+              onUpdate({ ...overflowReviews, ...map });
+            })
+            .catch(() => {
+              hasFetchedOverflow = false;
+            });
+        }
+      }
     },
     (error) => {
       try {
@@ -551,6 +811,11 @@ export function subscribeToSessionReviews(
       }
     }
   );
+
+  return () => {
+    cancelled = true;
+    unsub();
+  };
 }
 
 export function subscribeToStocktakeNotifications(
@@ -711,11 +976,12 @@ async function writeItemToCloud(item: CountedItem): Promise<void> {
     shelf: (item.shelf || '').slice(0, 80),
     expiryDate: (item.expiryDate || '').slice(0, 20),
     batchNumber: (item.batchNumber || '').slice(0, 80),
-    quantity: Math.min(1000000, Math.max(0, Math.round(Number(item.quantity) || 0))),
+    quantity: Math.min(100000000, Math.max(0, Math.round(Number(item.quantity) || 0))),
     countedById: (item.countedById || uid).slice(0, 128),
     countedByName: (item.countedByName || 'Counter').slice(0, 100),
     deviceUid: sanitizeFirestoreId(uid),
     userBreakdown: item.userBreakdown || {},
+    imageUrl: sanitizeItemImageUrl(item.imageUrl),
     clientUpdatedAt: item.updatedAt || Date.now(),
     updatedAt: serverTimestamp(),
   };
@@ -742,25 +1008,64 @@ async function writeSystemStockToCloud(
   const uid = auth.currentUser?.uid;
   if (!uid) throw new Error('Not signed in');
   const sessionId = sanitizeFirestoreId(sessionIdRaw);
+  const chunks = chunkSystemStockItems(items);
+  const ts = typeof uploadedAtMs === 'number' ? uploadedAtMs : Date.now();
+  const safeUid = sanitizeFirestoreId(uid);
 
-  let serialized = JSON.stringify(items);
-  if (serialized.length > 780000) {
-    // Trim conservatively if oversized for single Firestore doc (800KB limit in rules)
-    const trimmed = [...items];
-    while (trimmed.length > 0 && JSON.stringify(trimmed).length > 780000) {
-      trimmed.pop();
+  const sysSnap = await getDocs(query(collection(db, 'sessions', sessionId, 'system'), limit(300)));
+  const staleBaselineDocIds: string[] = [];
+  const validDocIds = new Set<string>(
+    chunks.map((_, idx) => (idx === 0 ? 'baseline' : `baseline_c${idx}`))
+  );
+  sysSnap.forEach((docSnap) => {
+    if (
+      (docSnap.id === 'baseline' || /^baseline_c\d+$/.test(docSnap.id)) &&
+      !validDocIds.has(docSnap.id)
+    ) {
+      staleBaselineDocIds.push(docSnap.id);
     }
-    serialized = JSON.stringify(trimmed);
+  });
+
+  const ops: Array<() => void> = [];
+  const batches: Array<ReturnType<typeof writeBatch>> = [];
+  let currentBatch = writeBatch(db);
+  let opCount = 0;
+
+  const pushBatchOp = (apply: (b: ReturnType<typeof writeBatch>) => void) => {
+    apply(currentBatch);
+    opCount += 1;
+    if (opCount >= 200) {
+      batches.push(currentBatch);
+      currentBatch = writeBatch(db);
+      opCount = 0;
+    }
+  };
+
+  chunks.forEach((chunk, idx) => {
+    const docId = idx === 0 ? 'baseline' : `baseline_c${idx}`;
+    pushBatchOp((b) =>
+      b.set(doc(db, 'sessions', sessionId, 'system', docId), {
+        sessionId,
+        systemFileName: fileName.slice(0, 200),
+        itemsJson: JSON.stringify(chunk),
+        chunkIndex: idx,
+        chunkCount: chunks.length,
+        uploadedAtMs: ts,
+        updatedByUid: safeUid,
+        updatedAt: serverTimestamp(),
+      })
+    );
+  });
+
+  for (const staleId of staleBaselineDocIds) {
+    pushBatchOp((b) => b.delete(doc(db, 'sessions', sessionId, 'system', staleId)));
   }
 
-  await setDoc(doc(db, 'sessions', sessionId, 'system', 'baseline'), {
-    sessionId,
-    systemFileName: fileName.slice(0, 200),
-    itemsJson: serialized,
-    uploadedAtMs: typeof uploadedAtMs === 'number' ? uploadedAtMs : Date.now(),
-    updatedByUid: sanitizeFirestoreId(uid),
-    updatedAt: serverTimestamp(),
-  });
+  if (opCount > 0) batches.push(currentBatch);
+  for (const batch of batches) {
+    await batch.commit();
+  }
+  void ops;
 }
 
 async function writeUserSystemStockToCloud(
@@ -773,37 +1078,82 @@ async function writeUserSystemStockToCloud(
   const uid = auth.currentUser?.uid;
   if (!uid) throw new Error('Not signed in');
   const sessionId = sanitizeFirestoreId(sessionIdRaw);
-  const targetUserId = sanitizeFirestoreId(targetUserIdRaw).slice(0, 120);
-  const docId = `user_${targetUserId}`;
-  const docRef = doc(db, 'sessions', sessionId, 'system', docId);
+  const targetUserId = sanitizeFirestoreId(targetUserIdRaw).slice(0, 100);
+  const baseDocId = `user_${targetUserId}`;
+  const safeUid = sanitizeFirestoreId(uid);
+
+  const sysSnap = await getDocs(query(collection(db, 'sessions', sessionId, 'system'), limit(300)));
+  const existingUserDocs: string[] = [];
+  sysSnap.forEach((docSnap) => {
+    if (
+      docSnap.id === baseDocId ||
+      docSnap.id.startsWith(`${baseDocId}_c`)
+    ) {
+      existingUserDocs.push(docSnap.id);
+    }
+  });
 
   if (items.length === 0 && !fileName.trim()) {
+    const targets = existingUserDocs.length > 0 ? existingUserDocs : [baseDocId];
+    const batch = writeBatch(db);
+    for (const id of targets) {
+      batch.delete(doc(db, 'sessions', sessionId, 'system', id));
+    }
     try {
-      await deleteDoc(docRef);
+      await batch.commit();
     } catch {
       // Ignore if doc didn't exist
     }
     return;
   }
 
-  let serialized = JSON.stringify(items);
-  if (serialized.length > 780000) {
-    const trimmed = [...items];
-    while (trimmed.length > 0 && JSON.stringify(trimmed).length > 780000) {
-      trimmed.pop();
+  const chunks = chunkSystemStockItems(items);
+  const ts = typeof uploadedAtMs === 'number' ? uploadedAtMs : Date.now();
+  const validDocIds = new Set<string>(
+    chunks.map((_, idx) => (idx === 0 ? baseDocId : `${baseDocId}_c${idx}`))
+  );
+
+  const batches: Array<ReturnType<typeof writeBatch>> = [];
+  let currentBatch = writeBatch(db);
+  let opCount = 0;
+
+  const pushBatchOp = (apply: (b: ReturnType<typeof writeBatch>) => void) => {
+    apply(currentBatch);
+    opCount += 1;
+    if (opCount >= 200) {
+      batches.push(currentBatch);
+      currentBatch = writeBatch(db);
+      opCount = 0;
     }
-    serialized = JSON.stringify(trimmed);
+  };
+
+  chunks.forEach((chunk, idx) => {
+    const docId = idx === 0 ? baseDocId : `${baseDocId}_c${idx}`;
+    pushBatchOp((b) =>
+      b.set(doc(db, 'sessions', sessionId, 'system', docId), {
+        sessionId,
+        targetUserId,
+        systemFileName: fileName.slice(0, 200),
+        itemsJson: JSON.stringify(chunk),
+        chunkIndex: idx,
+        chunkCount: chunks.length,
+        uploadedAtMs: ts,
+        updatedByUid: safeUid,
+        updatedAt: serverTimestamp(),
+      })
+    );
+  });
+
+  for (const staleId of existingUserDocs) {
+    if (!validDocIds.has(staleId)) {
+      pushBatchOp((b) => b.delete(doc(db, 'sessions', sessionId, 'system', staleId)));
+    }
   }
 
-  await setDoc(docRef, {
-    sessionId,
-    targetUserId,
-    systemFileName: fileName.slice(0, 200),
-    itemsJson: serialized,
-    uploadedAtMs: typeof uploadedAtMs === 'number' ? uploadedAtMs : Date.now(),
-    updatedByUid: sanitizeFirestoreId(uid),
-    updatedAt: serverTimestamp(),
-  });
+  if (opCount > 0) batches.push(currentBatch);
+  for (const batch of batches) {
+    await batch.commit();
+  }
 }
 
 export async function batchDeleteCountedItemsCloud(
@@ -841,6 +1191,7 @@ function buildCatalogCloudPayload(item: CatalogItem, uid: string) {
     nameEn,
     category: (item.category || 'other').slice(0, 80),
     shelf: (item.shelf || '').slice(0, 80),
+    imageUrl: sanitizeItemImageUrl(item.imageUrl),
     source: (item.source === 'learned' ? 'learned' : 'imported') as 'learned' | 'imported',
     updatedByUid: sanitizeFirestoreId(uid),
     clientUpdatedAt: item.updatedAt || Date.now(),
@@ -1011,16 +1362,19 @@ async function writeTeamAccountToCloud(account: AppUser): Promise<void> {
     .filter(Boolean)
     .slice(0, 100);
 
+  const safePermissions = sanitizePermissionsMap(account.permissions);
+
   await setDoc(ref, {
     id: accountId,
     name: account.name.slice(0, 100),
-    role: account.role === 'owner' ? 'owner' : 'counter',
+    role: parseUserRole(account.role, 'counter'),
     pin: account.pin.slice(0, 64),
     isActive: Boolean(account.isActive),
     ...(cleanSessionId ? { sessionId: cleanSessionId } : {}),
     locationMode,
     assignedShelves,
     canUploadExcel: Boolean(account.canUploadExcel),
+    ...(safePermissions ? { permissions: safePermissions } : {}),
     clientCreatedAt: existing.exists()
       ? Number(existing.data().clientCreatedAt || account.createdAt)
       : account.createdAt,
@@ -1053,6 +1407,8 @@ export async function upsertOwnerInviteCloud(params: {
   displayName: string;
   role: UserRole;
   isActive: boolean;
+  permissions?: Partial<UserPermissions>;
+  provisionedUid?: string;
 }): Promise<void> {
   const uid = auth.currentUser?.uid;
   if (!uid) throw new Error('Not signed in');
@@ -1060,13 +1416,21 @@ export async function upsertOwnerInviteCloud(params: {
   const inviteId = inviteDocIdForEmail(cleanEmail);
   const ref = doc(db, 'ownerInvites', inviteId);
   const existing = await getDoc(ref);
+  const safeRole = parseUserRole(params.role, 'owner');
+  const safePermissions = sanitizePermissionsMap(params.permissions);
+  const cleanProvisionedUid = params.provisionedUid?.trim()
+    ? sanitizeFirestoreId(params.provisionedUid)
+    : undefined;
+
   if (!existing.exists()) {
     await setDoc(ref, {
       inviteId,
       email: cleanEmail.slice(0, 200),
       displayName: (params.displayName || cleanEmail.split('@')[0]).slice(0, 100),
-      role: params.role === 'counter' ? 'counter' : 'owner',
+      role: safeRole,
       isActive: params.isActive,
+      ...(safePermissions ? { permissions: safePermissions } : {}),
+      ...(cleanProvisionedUid ? { provisionedUid: cleanProvisionedUid } : {}),
       addedByUid: sanitizeFirestoreId(uid),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -1074,8 +1438,10 @@ export async function upsertOwnerInviteCloud(params: {
   } else {
     await updateDoc(ref, {
       displayName: (params.displayName || cleanEmail.split('@')[0]).slice(0, 100),
-      role: params.role === 'counter' ? 'counter' : 'owner',
+      role: safeRole,
       isActive: params.isActive,
+      ...(safePermissions ? { permissions: safePermissions } : {}),
+      ...(cleanProvisionedUid ? { provisionedUid: cleanProvisionedUid } : {}),
       updatedAt: serverTimestamp(),
     });
   }
@@ -1113,6 +1479,97 @@ async function writeComparisonReviewToCloud(review: ComparisonReview): Promise<v
   } else {
     await updateDoc(ref, safeFields);
   }
+}
+
+export async function batchDeleteComparisonReviewsCloud(
+  targets: Array<{ sessionId: string; rowKey: string }>
+): Promise<void> {
+  if (!auth.currentUser?.uid) throw new Error('Not signed in');
+  const deduped = new Map<string, { sessionId: string; reviewId: string }>();
+  for (const t of targets) {
+    const sId = sanitizeFirestoreId(t.sessionId);
+    const revId = reviewDocIdForRowKey(t.rowKey);
+    if (sId && revId) deduped.set(`${sId}::${revId}`, { sessionId: sId, reviewId: revId });
+  }
+  const list = Array.from(deduped.values());
+  if (list.length === 0) return;
+
+  const CHUNK_SIZE = 350;
+  for (let i = 0; i < list.length; i += CHUNK_SIZE) {
+    const chunk = list.slice(i, i + CHUNK_SIZE);
+    const batch = writeBatch(db);
+    for (const entry of chunk) {
+      batch.delete(doc(db, 'sessions', entry.sessionId, 'review', entry.reviewId));
+    }
+    await batch.commit();
+  }
+}
+
+export async function deleteSessionCascadeCloud(sessionIdRaw: string): Promise<void> {
+  if (!auth.currentUser?.uid) throw new Error('Not signed in');
+  const sessionId = sanitizeFirestoreId(sessionIdRaw);
+
+  const subcollections = ['items', 'system', 'review'] as const;
+  for (const sub of subcollections) {
+    const docs = await fetchCollectionDocsPaginated(
+      collection(db, 'sessions', sessionId, sub),
+      null,
+      FIRESTORE_MAX_QUERY_LIMIT
+    );
+    const ids = docs.map((d) => d.id);
+    for (let i = 0; i < ids.length; i += 350) {
+      const chunk = ids.slice(i, i + 350);
+      const batch = writeBatch(db);
+      for (const id of chunk) {
+        batch.delete(doc(db, 'sessions', sessionId, sub, id));
+      }
+      await batch.commit();
+    }
+  }
+
+  await deleteDoc(doc(db, 'sessions', sessionId));
+}
+
+export function subscribeToSecuritySettings(
+  onUpdate: (cfg: { cancelPasswordHash: string; cancelPasswordSalt: string } | null) => void
+): () => void {
+  if (!auth.currentUser) return () => {};
+  const ref = doc(db, 'appSettings', 'security');
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (!snap.exists()) {
+        onUpdate(null);
+        return;
+      }
+      const d = snap.data();
+      const hash = typeof d.cancelPasswordHash === 'string' ? d.cancelPasswordHash : '';
+      const salt = typeof d.cancelPasswordSalt === 'string' ? d.cancelPasswordSalt : '';
+      if (hash.length === 64 && salt.length >= 8) {
+        onUpdate({ cancelPasswordHash: hash, cancelPasswordSalt: salt });
+      } else {
+        onUpdate(null);
+      }
+    },
+    () => {
+      // Optional settings doc — ignore if not created yet
+    }
+  );
+}
+
+export async function saveSecuritySettingsCloud(
+  cancelPasswordHash: string,
+  cancelPasswordSalt: string
+): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (!uid) throw new Error('Not signed in');
+  await setDoc(doc(db, 'appSettings', 'security'), {
+    id: 'security',
+    cancelPasswordHash,
+    cancelPasswordSalt,
+    updatedByUid: sanitizeFirestoreId(uid),
+    updatedAt: serverTimestamp(),
+  });
 }
 
 async function writeStocktakeNotificationToCloud(
@@ -1174,7 +1631,7 @@ async function executeMutation(
       await writeSessionToCloud(mutation.payload as StocktakeSession);
       return;
     case 'delete-session':
-      await deleteDoc(doc(db, 'sessions', sanitizeFirestoreId(mutation.docId)));
+      await deleteSessionCascadeCloud(mutation.docId);
       return;
     case 'upsert-item':
       await writeItemToCloud(mutation.payload as CountedItem);
@@ -1222,6 +1679,19 @@ async function executeMutation(
     }
     case 'upsert-comparison-review':
       await writeComparisonReviewToCloud(mutation.payload as ComparisonReview);
+      return;
+    case 'delete-comparison-review':
+      if (mutation.sessionId) {
+        await deleteDoc(
+          doc(
+            db,
+            'sessions',
+            sanitizeFirestoreId(mutation.sessionId),
+            'review',
+            reviewDocIdForRowKey(mutation.docId)
+          )
+        );
+      }
       return;
     case 'upsert-notification':
       await writeStocktakeNotificationToCloud(mutation.payload as StocktakeNotification);
@@ -1327,82 +1797,41 @@ export async function fetchSessionDataFromCloud(
   }
   const sessionId = sanitizeFirestoreId(sessionIdRaw);
 
-  const [itemsSnap, sysCollectionSnap, reviewsSnap] = await Promise.all([
-    getDocs(query(collection(db, 'sessions', sessionId, 'items'), limit(1500))),
-    getDocs(query(collection(db, 'sessions', sessionId, 'system'), limit(105))),
+  const [itemDocs, sysCollectionSnap, reviewDocs] = await Promise.all([
+    fetchCollectionDocsPaginated(
+      collection(db, 'sessions', sessionId, 'items'),
+      null,
+      FIRESTORE_MAX_QUERY_LIMIT
+    ),
+    getDocs(query(collection(db, 'sessions', sessionId, 'system'), limit(300))),
     includeReviews
-      ? getDocs(query(collection(db, 'sessions', sessionId, 'review'), limit(1500))).catch(
-          () => null
-        )
+      ? fetchCollectionDocsPaginated(
+          collection(db, 'sessions', sessionId, 'review'),
+          null,
+          FIRESTORE_MAX_QUERY_LIMIT
+        ).catch(() => null)
       : Promise.resolve(null),
   ]);
 
-  const items: CountedItem[] = [];
-  itemsSnap.forEach((docSnap) => {
-    const d = docSnap.data();
-    items.push({
-      id: String(d.id || docSnap.id),
-      sessionId: String(d.sessionId || sessionId),
-      storeName: typeof d.storeName === 'string' ? d.storeName : '',
-      barcode: String(d.barcode || ''),
-      name: String(d.name || ''),
-      category: String(d.category || 'other'),
-      shelf: typeof d.shelf === 'string' ? d.shelf : '',
-      expiryDate: String(d.expiryDate || ''),
-      batchNumber: typeof d.batchNumber === 'string' ? d.batchNumber : '',
-      quantity: Number(d.quantity ?? 0),
-      countedById: String(d.countedById || ''),
-      countedByName: String(d.countedByName || ''),
-      deviceUid: typeof d.deviceUid === 'string' ? d.deviceUid : '',
-      userBreakdown:
-        d.userBreakdown && typeof d.userBreakdown === 'object'
-          ? (d.userBreakdown as Record<string, number>)
-          : {},
-      updatedAt: Number(d.clientUpdatedAt || Date.now()),
-    });
-  });
+  const items: CountedItem[] = itemDocs.map((docSnap) =>
+    mapCountedItemDoc(docSnap, sessionId)
+  );
 
-  let systemFileName = '';
-  let systemStock: SystemStockItem[] = [];
-  const userSystemStocks: Record<string, UserSystemStockDataset> = {};
-
+  const sysDocs: Array<{ id: string; data: Record<string, unknown> }> = [];
   sysCollectionSnap.forEach((docSnap) => {
-    const d = docSnap.data();
-    const fname = String(d.systemFileName || '');
-    const uploadedAtMs =
-      typeof d.uploadedAtMs === 'number' ? d.uploadedAtMs : undefined;
-    let parsedItems: SystemStockItem[] = [];
-    try {
-      const parsed = JSON.parse(String(d.itemsJson || '[]')) as SystemStockItem[];
-      if (Array.isArray(parsed)) parsedItems = parsed;
-    } catch {
-      parsedItems = [];
-    }
-
-    if (docSnap.id === 'baseline') {
-      systemFileName = fname;
-      systemStock = parsedItems;
-    } else if (docSnap.id.startsWith('user_') || d.targetUserId) {
-      const targetUid =
-        typeof d.targetUserId === 'string' && d.targetUserId.trim()
-          ? d.targetUserId.trim()
-          : docSnap.id.replace(/^user_/, '');
-      if (targetUid && (parsedItems.length > 0 || fname)) {
-        userSystemStocks[targetUid] = {
-          fileName: fname,
-          items: parsedItems,
-          ...(uploadedAtMs !== undefined ? { uploadedAtMs } : {}),
-        };
-      }
-    }
+    sysDocs.push({ id: docSnap.id, data: docSnap.data() as Record<string, unknown> });
   });
+  const assembledSystem = reassembleSystemCollectionDocs(sysDocs);
+  const systemFileName = assembledSystem.fileName;
+  const systemStock = assembledSystem.items;
+  const userSystemStocks = assembledSystem.userSystemStocks;
 
   const reviews: Record<string, ComparisonReview> = {};
-  if (reviewsSnap) {
-    reviewsSnap.forEach((docSnap) => {
+  if (reviewDocs) {
+    for (const docSnap of reviewDocs) {
       const d = docSnap.data();
       const rowKey = String(d.rowKey || '');
-      if (!rowKey) return;
+      if (!rowKey) continue;
       reviews[rowKey] = {
         rowKey,
         sessionId: String(d.sessionId || sessionId),
@@ -1412,7 +1841,7 @@ export async function fetchSessionDataFromCloud(
         notes: typeof d.notes === 'string' ? d.notes : '',
         updatedAt: Number(d.clientUpdatedAt || Date.now()),
       };
-    });
+    }
   }
 
   return { items, systemFileName, systemStock, userSystemStocks, reviews };

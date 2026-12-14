@@ -3,6 +3,7 @@ import {
   createUserWithEmailAndPassword,
   getAuth,
   GoogleAuthProvider,
+  sendEmailVerification,
   sendPasswordResetEmail,
   signInAnonymously,
   signInWithEmailAndPassword,
@@ -104,17 +105,40 @@ export async function provisionEmailPasswordAccount(
   email: string,
   password: string,
   displayName?: string
-): Promise<void> {
+): Promise<string> {
   const secondaryName = 'elite_provision_secondary';
   const secondaryApp = getApps().some((a) => a.name === secondaryName)
     ? getApp(secondaryName)
     : initializeApp(firebaseConfig, secondaryName);
   const secondaryAuth = getAuth(secondaryApp);
-  const cred = await createUserWithEmailAndPassword(secondaryAuth, email.trim(), password);
-  if (displayName?.trim()) {
-    await updateProfile(cred.user, { displayName: displayName.trim() });
+  const cleanEmail = email.trim();
+  try {
+    const cred = await createUserWithEmailAndPassword(secondaryAuth, cleanEmail, password);
+    if (displayName?.trim()) {
+      await updateProfile(cred.user, { displayName: displayName.trim() });
+    }
+    try {
+      await sendEmailVerification(cred.user);
+    } catch {
+      // Non-fatal if verification email dispatch fails or is throttled
+    }
+    const uid = cred.user.uid;
+    await signOut(secondaryAuth);
+    return uid;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes('email-already-in-use')) {
+      const existingCred = await signInWithEmailAndPassword(
+        secondaryAuth,
+        cleanEmail,
+        password
+      );
+      const uid = existingCred.user.uid;
+      await signOut(secondaryAuth);
+      return uid;
+    }
+    throw err;
   }
-  await signOut(secondaryAuth);
 }
 
 export async function ensureAnonymousFirebaseAuth(): Promise<string> {

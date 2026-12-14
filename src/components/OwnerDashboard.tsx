@@ -2,13 +2,17 @@ import { ChangeEvent, FormEvent, useEffect, useMemo, useRef, useState } from 're
 import {
   Archive,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Download,
   Edit3,
   Eye,
   EyeOff,
   FileSpreadsheet,
+  ImagePlus,
   KeyRound,
   Layers,
+  Lock,
   Mail,
   MapPin,
   Plus,
@@ -20,6 +24,7 @@ import {
   Trash2,
   Upload,
   Users,
+  X,
 } from 'lucide-react';
 import { getCategoryLabel } from '../data/categories';
 import { StocktakingStrings } from '../data/stocktakingStrings';
@@ -34,6 +39,7 @@ import {
   SystemStockItem,
   UnknownItemMode,
   UserLocationMode,
+  UserPermissions,
   UserRole,
   UserSystemStockDataset,
 } from '../types/stocktaking';
@@ -56,10 +62,25 @@ import {
   sendResetPassword,
 } from '../utils/firebase';
 import {
+  compressImageFileToDataUrl,
+  sanitizeItemImageUrl,
+} from '../utils/imageHelper';
+import {
+  countEnabledPermissions,
+  getDefaultPermissionsForRole,
+  PERMISSION_KEYS,
+  resolveUserPermissions,
+} from '../utils/permissions';
+import {
   extractUniqueShelves,
   mergeSessionSystemStocks,
 } from '../utils/sessionAccess';
+import {
+  SecurityPasswordRecord,
+  verifySaltedPassword,
+} from '../utils/securityCrypto';
 import { SessionComparisonDataset } from './ComparisonTab';
+import { PermissionsMatrix } from './PermissionsMatrix';
 
 interface OwnerDashboardProps {
   locale: Locale;
@@ -120,6 +141,8 @@ interface OwnerDashboardProps {
     displayName: string;
     role: UserRole;
     isActive: boolean;
+    permissions?: Partial<UserPermissions>;
+    provisionedUid?: string;
   }) => Promise<void>;
   onDeleteInvite: (inviteId: string) => Promise<void>;
   onSyncCatalogItems: (items: CatalogItem[]) => Promise<void> | void;
@@ -127,6 +150,8 @@ interface OwnerDashboardProps {
   catalogVersion: number;
   onSaveCategory: (category: ProductCategory) => void;
   onDeleteCategory: (categoryId: string) => void;
+  securityConfig?: SecurityPasswordRecord | null;
+  onSaveSecurityPassword?: (password: string) => Promise<boolean> | boolean;
   onNotify: (message: string, variant?: 'success' | 'error' | 'info') => void;
 }
 
@@ -135,6 +160,7 @@ type OwnerSubTab = 'sessions' | 'team' | 'catalog' | 'categories';
 export function OwnerDashboard({
   locale,
   strings,
+  currentUser,
   sessions,
   activeSession,
   sessionDatasets = {},
@@ -164,10 +190,14 @@ export function OwnerDashboard({
   catalogVersion,
   onSaveCategory,
   onDeleteCategory,
+  securityConfig = null,
+  onSaveSecurityPassword,
   onNotify,
 }: OwnerDashboardProps) {
   const ow = strings.owner;
+  const ownerPerms = useMemo(() => resolveUserPermissions(currentUser), [currentUser]);
   const [subTab, setSubTab] = useState<OwnerSubTab>('sessions');
+  const CATALOG_PAGE_SIZE = 50;
 
   // Sessions state
   const [clientName, setClientName] = useState('');
@@ -215,7 +245,13 @@ export function OwnerDashboard({
   const [editNewCanUploadExcel, setEditNewCanUploadExcel] = useState(false);
   const [editNewUserStock, setEditNewUserStock] =
     useState<UserSystemStockDataset | null>(null);
-  const [confirmDeleteSessionId, setConfirmDeleteSessionId] = useState<string | null>(null);
+  const [cancelSessionTarget, setCancelSessionTarget] = useState<StocktakeSession | null>(
+    null
+  );
+  const [cancelPasswordInput, setCancelPasswordInput] = useState('');
+  const [cancelPasswordError, setCancelPasswordError] = useState('');
+  const [showCancelPassword, setShowCancelPassword] = useState(false);
+  const [isVerifyingCancel, setIsVerifyingCancel] = useState(false);
   const preStockInputRef = useRef<HTMLInputElement | null>(null);
   const createPreStockInputRef = useRef<HTMLInputElement | null>(null);
   const editPreStockInputRef = useRef<HTMLInputElement | null>(null);
@@ -224,18 +260,40 @@ export function OwnerDashboard({
   const [memberName, setMemberName] = useState('');
   const [memberPin, setMemberPin] = useState('');
   const [memberRole, setMemberRole] = useState<UserRole>('counter');
-  const [memberCanUploadExcel, setMemberCanUploadExcel] = useState(false);
+  const [memberPermissions, setMemberPermissions] = useState<UserPermissions>(() =>
+    getDefaultPermissionsForRole('counter')
+  );
+  const [editingTeamId, setEditingTeamId] = useState<string | null>(null);
+  const [editingTeamRole, setEditingTeamRole] = useState<UserRole>('counter');
+  const [editingTeamPerms, setEditingTeamPerms] = useState<UserPermissions>(() =>
+    getDefaultPermissionsForRole('counter')
+  );
 
-  // Owner Invites state (with Password Eye toggle + Password Reset!)
+  // Security Password state (Cancel Session Protection)
+  const [newSecurityPassword, setNewSecurityPassword] = useState('');
+  const [showSecurityPassword, setShowSecurityPassword] = useState(false);
+  const [isSavingSecurityPassword, setIsSavingSecurityPassword] = useState(false);
+
+  // Owner Invites state (with Password Eye toggle + Password Reset + Granular Permissions!)
   const [inviteEmail, setInviteEmail] = useState('');
   const [inviteName, setInviteName] = useState('');
   const [inviteRole, setInviteRole] = useState<UserRole>('owner');
+  const [invitePermissions, setInvitePermissions] = useState<UserPermissions>(() =>
+    getDefaultPermissionsForRole('owner')
+  );
   const [invitePassword, setInvitePassword] = useState('');
   const [showInvitePassword, setShowInvitePassword] = useState(false);
+  const [editingInviteId, setEditingInviteId] = useState<string | null>(null);
+  const [editingInviteRole, setEditingInviteRole] = useState<UserRole>('viewer');
+  const [editingInvitePerms, setEditingInvitePerms] = useState<UserPermissions>(() =>
+    getDefaultPermissionsForRole('viewer')
+  );
+  const [editingInvitePassword, setEditingInvitePassword] = useState('');
 
   // Catalog state
   const [catalogItems, setCatalogItems] = useState<CatalogItem[]>([]);
   const [catalogSearch, setCatalogSearch] = useState('');
+  const [catalogPage, setCatalogPage] = useState(1);
   const [selectedBarcodes, setSelectedBarcodes] = useState<string[]>([]);
   const [bulkShelf, setBulkShelf] = useState('');
   const [confirmDeleteSelected, setConfirmDeleteSelected] = useState(false);
@@ -245,6 +303,13 @@ export function OwnerDashboard({
   const [newSkuNameEn, setNewSkuNameEn] = useState('');
   const [newSkuShelf, setNewSkuShelf] = useState('');
   const [newSkuCategory, setNewSkuCategory] = useState('other');
+  const [newSkuImageUrl, setNewSkuImageUrl] = useState('');
+  const [previewImageUrl, setPreviewImageUrl] = useState<string | null>(null);
+  const [showActiveExcelPictures, setShowActiveExcelPictures] = useState(false);
+  const [activeExcelPicturesSearch, setActiveExcelPicturesSearch] = useState('');
+  const [activeExcelPicturesPage, setActiveExcelPicturesPage] = useState(1);
+  const [showCreateExcelPictures, setShowCreateExcelPictures] = useState(false);
+  const [createExcelPicturesSearch, setCreateExcelPicturesSearch] = useState('');
   const catalogUploadRef = useRef<HTMLInputElement | null>(null);
   const selectAllRef = useRef<HTMLInputElement | null>(null);
 
@@ -252,21 +317,52 @@ export function OwnerDashboard({
   const [catNameAr, setCatNameAr] = useState('');
   const [catNameEn, setCatNameEn] = useState('');
 
+  const allowedSubTabs = useMemo<OwnerSubTab[]>(() => {
+    const tabs: OwnerSubTab[] = [];
+    if (ownerPerms.canManageSessions || ownerPerms.canCancelSessions || ownerPerms.viewOwnerDashboard) {
+      tabs.push('sessions');
+    }
+    if (ownerPerms.canManageTeam) {
+      tabs.push('team');
+    }
+    if (ownerPerms.canManageCatalog) {
+      tabs.push('catalog');
+      tabs.push('categories');
+    }
+    return tabs.length > 0 ? tabs : ['sessions'];
+  }, [ownerPerms]);
+
+  const effectiveSubTab = allowedSubTabs.includes(subTab) ? subTab : allowedSubTabs[0];
+
   const refreshLocalCatalog = async () => {
     const all = await getAllCatalogItems();
     setCatalogItems(all);
   };
 
   useEffect(() => {
-    if (subTab === 'catalog') {
+    if (effectiveSubTab === 'catalog') {
       void refreshLocalCatalog();
     }
-  }, [subTab, catalogVersion]);
+  }, [effectiveSubTab, catalogVersion]);
 
   const filteredCatalog = useMemo(
     () => searchCatalogInMemory(catalogItems, catalogSearch),
     [catalogItems, catalogSearch]
   );
+
+  const totalCatalogPages = Math.max(
+    1,
+    Math.ceil(filteredCatalog.length / CATALOG_PAGE_SIZE)
+  );
+  const safeCatalogPage = Math.min(catalogPage, totalCatalogPages);
+  const pagedCatalogItems = useMemo(() => {
+    const start = (safeCatalogPage - 1) * CATALOG_PAGE_SIZE;
+    return filteredCatalog.slice(start, start + CATALOG_PAGE_SIZE);
+  }, [filteredCatalog, safeCatalogPage, CATALOG_PAGE_SIZE]);
+
+  useEffect(() => {
+    setCatalogPage(1);
+  }, [catalogSearch]);
 
   const visibleBarcodes = useMemo(
     () => filteredCatalog.map((i) => i.barcode),
@@ -304,7 +400,7 @@ export function OwnerDashboard({
       list.push({ id: acc.id, name: acc.name, role: acc.role, pin: acc.pin });
     }
     for (const inv of ownerInvites) {
-      if (!inv.isActive || inv.role !== 'counter') continue;
+      if (!inv.isActive || inv.role === 'owner') continue;
       if (seen.has(inv.inviteId)) continue;
       seen.add(inv.inviteId);
       list.push({
@@ -845,6 +941,16 @@ export function OwnerDashboard({
     }
   };
 
+  const handleMemberRoleSelectChange = (nextRole: UserRole) => {
+    setMemberRole(nextRole);
+    setMemberPermissions(getDefaultPermissionsForRole(nextRole));
+  };
+
+  const handleInviteRoleSelectChange = (nextRole: UserRole) => {
+    setInviteRole(nextRole);
+    setInvitePermissions(getDefaultPermissionsForRole(nextRole));
+  };
+
   const handleAddTeamMember = (e: FormEvent) => {
     e.preventDefault();
     if (!memberName.trim() || !memberPin.trim()) return;
@@ -854,36 +960,114 @@ export function OwnerDashboard({
       pin: memberPin.trim(),
       role: memberRole,
       isActive: true,
-      canUploadExcel: memberRole === 'owner' ? true : memberCanUploadExcel,
+      canUploadExcel: Boolean(memberPermissions.canUploadExcel),
+      permissions: { ...memberPermissions },
       createdAt: Date.now(),
     });
     setMemberName('');
     setMemberPin('');
-    setMemberCanUploadExcel(false);
+    setMemberPermissions(getDefaultPermissionsForRole(memberRole));
+  };
+
+  const handleSaveSecurityPasswordForm = async (e: FormEvent) => {
+    e.preventDefault();
+    const clean = newSecurityPassword.trim();
+    if (clean.length < 4) {
+      onNotify(ow.securityPasswordMinLengthError, 'error');
+      return;
+    }
+    if (!onSaveSecurityPassword || isSavingSecurityPassword) return;
+    setIsSavingSecurityPassword(true);
+    try {
+      const ok = await onSaveSecurityPassword(clean);
+      if (ok) {
+        setNewSecurityPassword('');
+        onNotify(ow.securityPasswordSavedToast, 'success');
+      }
+    } finally {
+      setIsSavingSecurityPassword(false);
+    }
+  };
+
+  const handleConfirmCancelSession = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!cancelSessionTarget || isVerifyingCancel) return;
+    const clean = cancelPasswordInput.trim();
+    if (!clean) {
+      setCancelPasswordError(ow.cancelSessionWrongPassword);
+      return;
+    }
+    setIsVerifyingCancel(true);
+    setCancelPasswordError('');
+    try {
+      let authorized = false;
+      if (securityConfig?.cancelPasswordHash && securityConfig?.cancelPasswordSalt) {
+        authorized = await verifySaltedPassword(clean, securityConfig);
+      } else if (currentUser.pin && currentUser.pin.trim() && clean === currentUser.pin.trim()) {
+        authorized = true;
+      } else if (clean.length >= 4) {
+        if (onSaveSecurityPassword) {
+          await onSaveSecurityPassword(clean);
+        }
+        authorized = true;
+      }
+      if (!authorized) {
+        setCancelPasswordError(ow.cancelSessionWrongPassword);
+        return;
+      }
+      onDeleteSession(cancelSessionTarget.id);
+      setCancelSessionTarget(null);
+      setCancelPasswordInput('');
+      setCancelPasswordError('');
+    } finally {
+      setIsVerifyingCancel(false);
+    }
   };
 
   const handleAddInviteSubmit = async (e: FormEvent) => {
     e.preventDefault();
     const cleanEmail = inviteEmail.trim().toLowerCase();
     if (!cleanEmail) return;
+    const cleanPass = invitePassword.trim();
+    if (cleanPass.length > 0 && cleanPass.length < 6) {
+      onNotify(ow.invitePasswordMinError, 'error');
+      return;
+    }
     try {
+      let provisionedUid: string | undefined;
+      if (cleanPass.length >= 6) {
+        try {
+          provisionedUid = await provisionEmailPasswordAccount(
+            cleanEmail,
+            cleanPass,
+            inviteName.trim() || undefined
+          );
+        } catch (authErr) {
+          const msg = authErr instanceof Error ? authErr.message : '';
+          if (
+            msg.includes('wrong-password') ||
+            msg.includes('invalid-credential')
+          ) {
+            onNotify(ow.inviteAuthWrongPasswordError, 'error');
+          } else {
+            onNotify(
+              locale === 'ar'
+                ? 'تعذر إنشاء كلمة المرور لهذا البريد.'
+                : 'Could not provision password for this email.',
+              'error'
+            );
+          }
+          return;
+        }
+      }
       await onSaveInvite({
         email: cleanEmail,
         displayName: inviteName.trim() || cleanEmail.split('@')[0],
         role: inviteRole,
         isActive: true,
+        permissions: { ...invitePermissions },
+        ...(provisionedUid ? { provisionedUid } : {}),
       });
-      if (invitePassword.length >= 6) {
-        try {
-          await provisionEmailPasswordAccount(
-            cleanEmail,
-            invitePassword,
-            inviteName.trim() || undefined
-          );
-        } catch {
-          // Account may already exist in Auth; invite document is still saved
-        }
-      }
       onNotify(
         locale === 'ar' ? `تمت إضافة/تحديث ${cleanEmail}` : `Saved invite for ${cleanEmail}`,
         'success'
@@ -891,9 +1075,57 @@ export function OwnerDashboard({
       setInviteEmail('');
       setInviteName('');
       setInvitePassword('');
+      setInvitePermissions(getDefaultPermissionsForRole(inviteRole));
     } catch {
       onNotify(
         locale === 'ar' ? 'تعذر حفظ الدعوة.' : 'Failed to save invite.',
+        'error'
+      );
+    }
+  };
+
+  const handleSaveInvitePermissionsEdit = async (inv: OwnerInvite) => {
+    const cleanPass = editingInvitePassword.trim();
+    if (cleanPass.length > 0 && cleanPass.length < 6) {
+      onNotify(ow.invitePasswordMinError, 'error');
+      return;
+    }
+    try {
+      let provisionedUid = inv.provisionedUid;
+      if (cleanPass.length >= 6) {
+        try {
+          provisionedUid = await provisionEmailPasswordAccount(
+            inv.email,
+            cleanPass,
+            inv.displayName
+          );
+        } catch (authErr) {
+          const msg = authErr instanceof Error ? authErr.message : '';
+          if (msg.includes('wrong-password') || msg.includes('invalid-credential')) {
+            onNotify(ow.inviteAuthWrongPasswordError, 'error');
+            return;
+          }
+        }
+      }
+      await onSaveInvite({
+        email: inv.email,
+        displayName: inv.displayName,
+        role: editingInviteRole,
+        isActive: inv.isActive,
+        permissions: { ...editingInvitePerms },
+        ...(provisionedUid ? { provisionedUid } : {}),
+      });
+      setEditingInviteId(null);
+      setEditingInvitePassword('');
+      onNotify(
+        locale === 'ar'
+          ? `تم تحديث صلاحيات ${inv.displayName}`
+          : `Updated permissions for ${inv.displayName}`,
+        'success'
+      );
+    } catch {
+      onNotify(
+        locale === 'ar' ? 'تعذر تحديث صلاحيات الدعوة.' : 'Failed to update invite permissions.',
         'error'
       );
     }
@@ -999,6 +1231,64 @@ export function OwnerDashboard({
     }
   };
 
+  const handlePickCompressedImage = async (
+    file: File | undefined,
+    onLoaded: (dataUrl: string) => void
+  ) => {
+    if (!file) return;
+    try {
+      const dataUrl = await compressImageFileToDataUrl(file);
+      onLoaded(dataUrl);
+    } catch {
+      onNotify(strings.picture.compressError, 'error');
+    }
+  };
+
+  const handleUpdateCatalogItemImage = async (item: CatalogItem, rawUrl: string) => {
+    const cleanUrl = sanitizeItemImageUrl(rawUrl);
+    const updated: CatalogItem = {
+      ...item,
+      updatedAt: Date.now(),
+    };
+    if (cleanUrl) {
+      updated.imageUrl = cleanUrl;
+    } else {
+      delete updated.imageUrl;
+    }
+    await upsertCatalogItems([updated]);
+    await onSyncCatalogItems([updated]);
+    await refreshLocalCatalog();
+    onNotify(strings.picture.updatedToast, 'success');
+  };
+
+  const handleUpdateActiveExcelItemImage = (targetIndex: number, rawUrl: string) => {
+    if (targetIndex < 0 || targetIndex >= systemStock.length) return;
+    const cleanUrl = sanitizeItemImageUrl(rawUrl);
+    const nextItems = systemStock.map((item, idx) => {
+      if (idx !== targetIndex) return item;
+      if (cleanUrl) return { ...item, imageUrl: cleanUrl };
+      const copy = { ...item };
+      delete copy.imageUrl;
+      return copy;
+    });
+    onUploadSystemStock(nextItems, systemFileName || 'System.xlsx');
+    onNotify(strings.picture.updatedToast, 'success');
+  };
+
+  const handleUpdateCreateExcelItemImage = (targetIndex: number, rawUrl: string) => {
+    const cleanUrl = sanitizeItemImageUrl(rawUrl);
+    setCreatePreStockItems((prev) =>
+      prev.map((item, idx) => {
+        if (idx !== targetIndex) return item;
+        if (cleanUrl) return { ...item, imageUrl: cleanUrl };
+        const copy = { ...item };
+        delete copy.imageUrl;
+        return copy;
+      })
+    );
+    onNotify(strings.picture.updatedToast, 'success');
+  };
+
   const handleSingleShelfSave = async (item: CatalogItem, shelf: string) => {
     await updateCatalogItemShelf(item.barcode, shelf);
     await onSyncCatalogItems([{ ...item, shelf: shelf.trim(), updatedAt: Date.now() }]);
@@ -1008,12 +1298,14 @@ export function OwnerDashboard({
   const handleAddSingleSku = async (e: FormEvent) => {
     e.preventDefault();
     if (!newSkuBarcode.trim() || (!newSkuNameAr.trim() && !newSkuNameEn.trim())) return;
+    const cleanImg = sanitizeItemImageUrl(newSkuImageUrl);
     const item: CatalogItem = {
       barcode: newSkuBarcode.trim(),
       nameAr: newSkuNameAr.trim() || newSkuNameEn.trim(),
       nameEn: newSkuNameEn.trim() || newSkuNameAr.trim(),
       shelf: newSkuShelf.trim(),
       category: newSkuCategory || 'other',
+      ...(cleanImg ? { imageUrl: cleanImg } : {}),
       source: 'imported',
       updatedAt: Date.now(),
     };
@@ -1024,6 +1316,7 @@ export function OwnerDashboard({
     setNewSkuNameAr('');
     setNewSkuNameEn('');
     setNewSkuShelf('');
+    setNewSkuImageUrl('');
     onNotify(locale === 'ar' ? 'تم حفظ الصنف في الكتالوج.' : 'Saved catalog SKU.', 'success');
   };
 
@@ -1043,7 +1336,17 @@ export function OwnerDashboard({
   return (
     <div className="space-y-5">
       {/* Owner Sub-Tabs */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+      <div
+        className={`grid gap-2 ${
+          allowedSubTabs.length >= 4
+            ? 'grid-cols-2 sm:grid-cols-4'
+            : allowedSubTabs.length === 3
+              ? 'grid-cols-3'
+              : allowedSubTabs.length === 2
+                ? 'grid-cols-2'
+                : 'grid-cols-1'
+        }`}
+      >
         {(
           [
             { id: 'sessions', label: ow.sessionsTab, icon: Layers },
@@ -1051,32 +1354,34 @@ export function OwnerDashboard({
             { id: 'catalog', label: ow.catalogTab, icon: FileSpreadsheet },
             { id: 'categories', label: ow.categoriesTab, icon: Tag },
           ] as Array<{ id: OwnerSubTab; label: string; icon: typeof Layers }>
-        ).map((tab) => {
-          const Icon = tab.icon;
-          const active = subTab === tab.id;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => setSubTab(tab.id)}
-              className={`min-h-[44px] px-3 inline-flex items-center justify-center gap-1.5 text-xs sm:text-sm font-bold rounded-xl border transition-colors cursor-pointer ${
-                active
-                  ? 'bg-neutral-900 text-white border-neutral-900 dark:bg-white dark:text-neutral-950 dark:border-white'
-                  : 'bg-white dark:bg-neutral-900 text-neutral-700 dark:text-neutral-300 border-neutral-200 dark:border-neutral-800 hover:border-[#F75D08]'
-              }`}
-            >
-              <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
-              <span className="truncate">{tab.label}</span>
-            </button>
-          );
-        })}
+        )
+          .filter((t) => allowedSubTabs.includes(t.id))
+          .map((tab) => {
+            const Icon = tab.icon;
+            const active = effectiveSubTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setSubTab(tab.id)}
+                className={`min-h-[44px] px-3 inline-flex items-center justify-center gap-1.5 text-xs sm:text-sm font-bold rounded-xl border transition-colors cursor-pointer ${
+                  active
+                    ? 'bg-neutral-900 text-white border-neutral-900 dark:bg-white dark:text-neutral-950 dark:border-white'
+                    : 'bg-white dark:bg-neutral-900 text-neutral-700 dark:text-neutral-300 border-neutral-200 dark:border-neutral-800 hover:border-[#F75D08]'
+                }`}
+              >
+                <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <span className="truncate">{tab.label}</span>
+              </button>
+            );
+          })}
       </div>
 
       {/* Sub-tab 1: Sessions & Pre-Stocktake Excel */}
-      {subTab === 'sessions' && (
+      {effectiveSubTab === 'sessions' && (
         <div className="space-y-5">
           {/* Upload Pre-Stocktake Excel for Active Session */}
-          {activeSession && (
+          {activeSession && (ownerPerms.canManageSessions || ownerPerms.canUploadExcel) && (
             <section className="rounded-2xl border border-amber-300/80 dark:border-amber-800 bg-amber-50/40 dark:bg-amber-950/20 p-4 sm:p-5 space-y-3">
               <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
                 <div className="space-y-1">
@@ -1129,21 +1434,196 @@ export function OwnerDashboard({
                   </button>
 
                   {systemStock.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={onClearSystemStock}
-                      className="min-h-[44px] px-3 inline-flex items-center gap-1 text-xs font-bold rounded-xl border border-rose-300 text-rose-600 bg-white dark:bg-neutral-900 cursor-pointer"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                      <span>{ow.clearPreStockBtn}</span>
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowActiveExcelPictures((v) => !v);
+                          setActiveExcelPicturesPage(1);
+                        }}
+                        className={`min-h-[44px] px-3 inline-flex items-center gap-1.5 text-xs font-bold rounded-xl border cursor-pointer ${
+                          showActiveExcelPictures
+                            ? 'bg-neutral-900 text-white border-neutral-900 dark:bg-white dark:text-neutral-950'
+                            : 'bg-white dark:bg-neutral-900 border-neutral-300 dark:border-neutral-700 text-neutral-800 dark:text-neutral-200 hover:border-[#F75D08]'
+                        }`}
+                      >
+                        <ImagePlus className="w-4 h-4 text-[#F75D08]" />
+                        <span>
+                          {strings.picture.excelPicturesBtn(
+                            systemStock.filter((i) => Boolean(sanitizeItemImageUrl(i.imageUrl))).length,
+                            systemStock.length
+                          )}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={onClearSystemStock}
+                        className="min-h-[44px] px-3 inline-flex items-center gap-1 text-xs font-bold rounded-xl border border-rose-300 text-rose-600 bg-white dark:bg-neutral-900 cursor-pointer"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                        <span>{ow.clearPreStockBtn}</span>
+                      </button>
+                    </>
                   )}
                 </div>
               </div>
+
+              {showActiveExcelPictures && systemStock.length > 0 && (() => {
+                const q = activeExcelPicturesSearch.trim().toLowerCase();
+                const indexed = systemStock
+                  .map((item, idx) => ({ item, idx }))
+                  .filter(({ item }) => {
+                    if (!q) return true;
+                    return (
+                      item.barcode.toLowerCase().includes(q) ||
+                      item.name.toLowerCase().includes(q) ||
+                      (item.shelf || '').toLowerCase().includes(q)
+                    );
+                  });
+                const PIC_PAGE_SIZE = 20;
+                const totalPicPages = Math.max(1, Math.ceil(indexed.length / PIC_PAGE_SIZE));
+                const safePicPage = Math.min(activeExcelPicturesPage, totalPicPages);
+                const paged = indexed.slice(
+                  (safePicPage - 1) * PIC_PAGE_SIZE,
+                  safePicPage * PIC_PAGE_SIZE
+                );
+                return (
+                  <div className="pt-3 border-t border-amber-200/80 dark:border-amber-800/70 space-y-2.5">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div>
+                        <p className="text-xs font-extrabold text-neutral-900 dark:text-white">
+                          {strings.picture.excelPicturesTitle}
+                        </p>
+                        <p className="text-[11px] text-neutral-600 dark:text-neutral-300">
+                          {strings.picture.excelPicturesHint}
+                        </p>
+                      </div>
+                      <div className="relative sm:w-64">
+                        <Search className="w-3.5 h-3.5 text-neutral-400 absolute top-1/2 -translate-y-1/2 start-2.5" />
+                        <input
+                          type="text"
+                          value={activeExcelPicturesSearch}
+                          onChange={(e) => {
+                            setActiveExcelPicturesSearch(e.target.value);
+                            setActiveExcelPicturesPage(1);
+                          }}
+                          placeholder={strings.picture.searchPicturesPlaceholder}
+                          className="w-full min-h-[36px] ps-8 pe-2.5 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-xs"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2 max-h-96 overflow-y-auto pe-1">
+                      {paged.map(({ item, idx }) => {
+                        const imgUrl = sanitizeItemImageUrl(item.imageUrl);
+                        return (
+                          <div
+                            key={`${item.barcode}::${item.shelf}::${idx}`}
+                            className="rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-2.5 flex items-center justify-between gap-2"
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              {imgUrl ? (
+                                <button
+                                  type="button"
+                                  onClick={() => setPreviewImageUrl(imgUrl)}
+                                  className="w-10 h-10 rounded-lg overflow-hidden border border-neutral-200 dark:border-neutral-700 shrink-0 cursor-pointer"
+                                >
+                                  <img
+                                    src={imgUrl}
+                                    alt={item.name}
+                                    className="w-full h-full object-cover"
+                                  />
+                                </button>
+                              ) : (
+                                <span className="w-10 h-10 rounded-lg border border-dashed border-neutral-300 dark:border-neutral-700 text-neutral-400 inline-flex items-center justify-center shrink-0">
+                                  <ImagePlus className="w-4 h-4" />
+                                </span>
+                              )}
+                              <div className="min-w-0">
+                                <p className="text-xs font-bold truncate text-neutral-900 dark:text-white">
+                                  {item.name || item.barcode}
+                                </p>
+                                <p className="text-[11px] font-mono text-neutral-500 truncate">
+                                  {item.barcode}
+                                  {item.shelf ? ` · ${item.shelf}` : ''}
+                                </p>
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <label className="min-h-[32px] px-2.5 inline-flex items-center gap-1 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 hover:border-[#F75D08] text-[11px] font-bold cursor-pointer">
+                                <ImagePlus className="w-3.5 h-3.5 text-[#F75D08]" />
+                                <span>
+                                  {imgUrl ? strings.picture.changeBtn : strings.picture.uploadBtn}
+                                </span>
+                                <input
+                                  type="file"
+                                  accept="image/*"
+                                  onChange={(e) => {
+                                    const file = e.target.files?.[0];
+                                    e.target.value = '';
+                                    void handlePickCompressedImage(file, (url) =>
+                                      handleUpdateActiveExcelItemImage(idx, url)
+                                    );
+                                  }}
+                                  className="sr-only"
+                                />
+                              </label>
+                              {imgUrl && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleUpdateActiveExcelItemImage(idx, '')}
+                                  title={strings.picture.removeBtn}
+                                  aria-label={strings.picture.removeBtn}
+                                  className="w-8 h-8 rounded-lg border border-rose-200 dark:border-rose-900 text-rose-600 inline-flex items-center justify-center cursor-pointer"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {totalPicPages > 1 && (
+                      <div className="flex items-center justify-between text-[11px] font-bold pt-1">
+                        <span>
+                          {strings.quickCount.paginationPageOf(
+                            safePicPage,
+                            totalPicPages,
+                            indexed.length
+                          )}
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={safePicPage <= 1}
+                            onClick={() => setActiveExcelPicturesPage((p) => Math.max(1, p - 1))}
+                            className="min-h-[30px] px-2.5 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 disabled:opacity-40 cursor-pointer"
+                          >
+                            {strings.quickCount.paginationPrev}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={safePicPage >= totalPicPages}
+                            onClick={() =>
+                              setActiveExcelPicturesPage((p) => Math.min(totalPicPages, p + 1))
+                            }
+                            className="min-h-[30px] px-2.5 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 disabled:opacity-40 cursor-pointer"
+                          >
+                            {strings.quickCount.paginationNext}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
             </section>
           )}
 
           {/* Create Session Card */}
+          {ownerPerms.canManageSessions && (
           <section className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-4 sm:p-5 space-y-4">
             <h3 className="text-base font-extrabold">{ow.createSessionTitle}</h3>
             <form onSubmit={handleCreateSessionSubmit} className="space-y-4">
@@ -1256,24 +1736,139 @@ export function OwnerDashboard({
                 </div>
 
                 {createPreStockItems.length > 0 && (
-                  <div className="rounded-xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs font-bold text-emerald-800 dark:text-emerald-300">
-                    <span>
-                      {ow.excelAttachedForSession(
-                        createPreStockItems.length,
-                        createPreStockFileName,
-                        createAvailableShelves.length
-                      )}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setCreatePreStockItems([]);
-                        setCreatePreStockFileName('');
-                      }}
-                      className="text-rose-600 dark:text-rose-400 hover:underline cursor-pointer"
-                    >
-                      {ow.cancelAction}
-                    </button>
+                  <div className="rounded-xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 px-3 py-2 space-y-2 text-xs font-bold text-emerald-800 dark:text-emerald-300">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span>
+                        {ow.excelAttachedForSession(
+                          createPreStockItems.length,
+                          createPreStockFileName,
+                          createAvailableShelves.length
+                        )}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setShowCreateExcelPictures((v) => !v)}
+                          className="min-h-[30px] px-2.5 inline-flex items-center gap-1 rounded-lg border border-emerald-400/70 bg-white dark:bg-neutral-900 text-neutral-800 dark:text-neutral-200 hover:border-[#F75D08] cursor-pointer"
+                        >
+                          <ImagePlus className="w-3.5 h-3.5 text-[#F75D08]" />
+                          <span>
+                            {strings.picture.excelPicturesBtn(
+                              createPreStockItems.filter((i) => Boolean(sanitizeItemImageUrl(i.imageUrl)))
+                                .length,
+                              createPreStockItems.length
+                            )}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCreatePreStockItems([]);
+                            setCreatePreStockFileName('');
+                            setShowCreateExcelPictures(false);
+                          }}
+                          className="text-rose-600 dark:text-rose-400 hover:underline cursor-pointer"
+                        >
+                          {ow.cancelAction}
+                        </button>
+                      </div>
+                    </div>
+
+                    {showCreateExcelPictures && (() => {
+                      const q = createExcelPicturesSearch.trim().toLowerCase();
+                      const filteredCreate = createPreStockItems
+                        .map((item, idx) => ({ item, idx }))
+                        .filter(({ item }) => {
+                          if (!q) return true;
+                          return (
+                            item.barcode.toLowerCase().includes(q) ||
+                            item.name.toLowerCase().includes(q) ||
+                            (item.shelf || '').toLowerCase().includes(q)
+                          );
+                        })
+                        .slice(0, 30);
+                      return (
+                        <div className="pt-2 border-t border-emerald-300/60 dark:border-emerald-800/70 space-y-2 text-neutral-900 dark:text-neutral-100">
+                          <input
+                            type="text"
+                            value={createExcelPicturesSearch}
+                            onChange={(e) => setCreateExcelPicturesSearch(e.target.value)}
+                            placeholder={strings.picture.searchPicturesPlaceholder}
+                            className="w-full min-h-[34px] px-2.5 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-xs font-normal"
+                          />
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5 max-h-64 overflow-y-auto">
+                            {filteredCreate.map(({ item, idx }) => {
+                              const imgUrl = sanitizeItemImageUrl(item.imageUrl);
+                              return (
+                                <div
+                                  key={`${item.barcode}::${item.shelf}::${idx}`}
+                                  className="rounded-lg border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-2 flex items-center justify-between gap-2"
+                                >
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    {imgUrl ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => setPreviewImageUrl(imgUrl)}
+                                        className="w-8 h-8 rounded-md overflow-hidden border border-neutral-200 shrink-0 cursor-pointer"
+                                      >
+                                        <img
+                                          src={imgUrl}
+                                          alt={item.name}
+                                          className="w-full h-full object-cover"
+                                        />
+                                      </button>
+                                    ) : (
+                                      <span className="w-8 h-8 rounded-md border border-dashed border-neutral-300 text-neutral-400 inline-flex items-center justify-center shrink-0">
+                                        <ImagePlus className="w-3.5 h-3.5" />
+                                      </span>
+                                    )}
+                                    <div className="min-w-0">
+                                      <p className="text-[11px] font-bold truncate">
+                                        {item.name || item.barcode}
+                                      </p>
+                                      <p className="text-[10px] font-mono text-neutral-500 truncate">
+                                        {item.barcode}
+                                        {item.shelf ? ` · ${item.shelf}` : ''}
+                                      </p>
+                                    </div>
+                                  </div>
+                                  <div className="flex items-center gap-1 shrink-0">
+                                    <label className="min-h-[28px] px-2 inline-flex items-center gap-1 rounded-md border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-[10px] font-bold cursor-pointer">
+                                      <ImagePlus className="w-3 h-3 text-[#F75D08]" />
+                                      <span>
+                                        {imgUrl ? strings.picture.changeBtn : strings.picture.uploadBtn}
+                                      </span>
+                                      <input
+                                        type="file"
+                                        accept="image/*"
+                                        onChange={(e) => {
+                                          const file = e.target.files?.[0];
+                                          e.target.value = '';
+                                          void handlePickCompressedImage(file, (url) =>
+                                            handleUpdateCreateExcelItemImage(idx, url)
+                                          );
+                                        }}
+                                        className="sr-only"
+                                      />
+                                    </label>
+                                    {imgUrl && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleUpdateCreateExcelItemImage(idx, '')}
+                                        aria-label={strings.picture.removeBtn}
+                                        className="w-7 h-7 rounded-md border border-rose-200 text-rose-600 inline-flex items-center justify-center cursor-pointer"
+                                      >
+                                        <X className="w-3 h-3" />
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </div>
                 )}
 
@@ -1682,6 +2277,7 @@ export function OwnerDashboard({
               </button>
             </form>
           </section>
+          )}
 
           {/* Active & Archived Sessions */}
           <section className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-4 sm:p-5 space-y-4">
@@ -1773,6 +2369,41 @@ export function OwnerDashboard({
                                         {userFileLabel}
                                       </span>
                                     )}
+                                    {(() => {
+                                      const sessItemsForUser =
+                                        sess.id === activeSession?.id
+                                          ? countedItems
+                                          : sessionDatasets[sess.id]?.countedItems ?? [];
+                                      const sessSysForUser = mergeSessionSystemStocks(
+                                        sess.id === activeSession?.id
+                                          ? systemStock
+                                          : sessionDatasets[sess.id]?.systemStock ?? [],
+                                        sess.id === activeSession?.id
+                                          ? userSystemStocks
+                                          : sessionDatasets[sess.id]?.userSystemStocks
+                                      );
+                                      if (sessItemsForUser.length === 0) return null;
+                                      return (
+                                        <button
+                                          type="button"
+                                          title={ow.exportUserExcelBtn}
+                                          aria-label={`${ow.exportUserExcelBtn}: ${u.name}`}
+                                          onClick={() =>
+                                            exportQuickCountExcel({
+                                              storeName: sess.clientName,
+                                              items: sessItemsForUser,
+                                              systemStock: sessSysForUser,
+                                              categories,
+                                              locale,
+                                              userFilterName: u.name,
+                                            })
+                                          }
+                                          className="ms-1 p-0.5 rounded hover:bg-emerald-100 dark:hover:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400 cursor-pointer"
+                                        >
+                                          <Download className="w-3 h-3" aria-hidden="true" />
+                                        </button>
+                                      );
+                                    })()}
                                   </span>
                                 );
                               })}
@@ -1800,6 +2431,41 @@ export function OwnerDashboard({
                                         {userFileLabel}
                                       </span>
                                     )}
+                                    {(() => {
+                                      const sessItemsForUser =
+                                        sess.id === activeSession?.id
+                                          ? countedItems
+                                          : sessionDatasets[sess.id]?.countedItems ?? [];
+                                      const sessSysForUser = mergeSessionSystemStocks(
+                                        sess.id === activeSession?.id
+                                          ? systemStock
+                                          : sessionDatasets[sess.id]?.systemStock ?? [],
+                                        sess.id === activeSession?.id
+                                          ? userSystemStocks
+                                          : sessionDatasets[sess.id]?.userSystemStocks
+                                      );
+                                      if (sessItemsForUser.length === 0) return null;
+                                      return (
+                                        <button
+                                          type="button"
+                                          title={ow.exportUserExcelBtn}
+                                          aria-label={`${ow.exportUserExcelBtn}: ${u.name}`}
+                                          onClick={() =>
+                                            exportQuickCountExcel({
+                                              storeName: sess.clientName,
+                                              items: sessItemsForUser,
+                                              systemStock: sessSysForUser,
+                                              categories,
+                                              locale,
+                                              userFilterName: u.name,
+                                            })
+                                          }
+                                          className="ms-1 p-0.5 rounded hover:bg-emerald-100 dark:hover:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400 cursor-pointer"
+                                        >
+                                          <Download className="w-3 h-3" aria-hidden="true" />
+                                        </button>
+                                      );
+                                    })()}
                                   </span>
                                 );
                               })}
@@ -1826,17 +2492,19 @@ export function OwnerDashboard({
                             {ow.selectActiveBtn}
                           </button>
                         )}
-                        <button
-                          type="button"
-                          onClick={() =>
-                            isEditing ? setEditingSessionId(null) : startEditingSession(sess)
-                          }
-                          className="min-h-[38px] px-3 inline-flex items-center gap-1 text-xs font-bold rounded-lg border border-neutral-300 dark:border-neutral-700 hover:border-[#F75D08] cursor-pointer"
-                        >
-                          <Edit3 className="w-3.5 h-3.5 text-[#F75D08]" />
-                          <span>{isEditing ? ow.cancelAction : ow.editSessionBtn}</span>
-                        </button>
-                        {isCurrent && countedItems.length > 0 && (
+                        {ownerPerms.canManageSessions && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              isEditing ? setEditingSessionId(null) : startEditingSession(sess)
+                            }
+                            className="min-h-[38px] px-3 inline-flex items-center gap-1 text-xs font-bold rounded-lg border border-neutral-300 dark:border-neutral-700 hover:border-[#F75D08] cursor-pointer"
+                          >
+                            <Edit3 className="w-3.5 h-3.5 text-[#F75D08]" />
+                            <span>{isEditing ? ow.cancelAction : ow.editSessionBtn}</span>
+                          </button>
+                        )}
+                        {isCurrent && countedItems.length > 0 && ownerPerms.canExportReports && (
                           <button
                             type="button"
                             onClick={() =>
@@ -1854,42 +2522,30 @@ export function OwnerDashboard({
                             <span>{ow.exportSessionExcelBtn}</span>
                           </button>
                         )}
-                        <button
-                          type="button"
-                          onClick={() => onArchiveSession(sess)}
-                          className="min-h-[38px] px-3 inline-flex items-center gap-1 text-xs font-bold rounded-lg border border-neutral-300 dark:border-neutral-700 cursor-pointer"
-                        >
-                          <Archive className="w-3.5 h-3.5" />
-                          <span>{ow.finishArchiveBtn}</span>
-                        </button>
-
-                        {confirmDeleteSessionId === sess.id ? (
-                          <div className="flex items-center gap-1">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                onDeleteSession(sess.id);
-                                setConfirmDeleteSessionId(null);
-                              }}
-                              className="min-h-[38px] px-2.5 text-xs font-bold rounded-lg bg-rose-600 text-white cursor-pointer"
-                            >
-                              {ow.confirmDeleteAction}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteSessionId(null)}
-                              className="min-h-[38px] px-2.5 text-xs rounded-lg border cursor-pointer"
-                            >
-                              {ow.cancelAction}
-                            </button>
-                          </div>
-                        ) : (
+                        {ownerPerms.canManageSessions && (
                           <button
                             type="button"
-                            onClick={() => setConfirmDeleteSessionId(sess.id)}
-                            className="min-h-[38px] px-2.5 text-xs font-bold rounded-lg border border-rose-200 text-rose-600 cursor-pointer"
+                            onClick={() => onArchiveSession(sess)}
+                            className="min-h-[38px] px-3 inline-flex items-center gap-1 text-xs font-bold rounded-lg border border-neutral-300 dark:border-neutral-700 cursor-pointer"
                           >
-                            {ow.deleteSessionBtn}
+                            <Archive className="w-3.5 h-3.5" />
+                            <span>{ow.finishArchiveBtn}</span>
+                          </button>
+                        )}
+
+                        {ownerPerms.canCancelSessions && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCancelSessionTarget(sess);
+                              setCancelPasswordInput('');
+                              setCancelPasswordError('');
+                              setShowCancelPassword(false);
+                            }}
+                            className="min-h-[38px] px-3 inline-flex items-center gap-1 text-xs font-bold rounded-lg border border-rose-300 dark:border-rose-800 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 cursor-pointer"
+                          >
+                            <Lock className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>{ow.cancelSessionBtn}</span>
                           </button>
                         )}
                       </div>
@@ -2550,7 +3206,7 @@ export function OwnerDashboard({
                     className="rounded-xl border border-neutral-200 dark:border-neutral-800 p-3 flex flex-wrap items-center justify-between gap-2"
                   >
                     <span className="font-bold text-sm">{sess.clientName}</span>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
                         onClick={() => onSelectSession(sess.id)}
@@ -2558,14 +3214,31 @@ export function OwnerDashboard({
                       >
                         {ow.selectActiveBtn}
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => onReopenSession(sess)}
-                        className="min-h-[36px] px-3 inline-flex items-center gap-1 text-xs font-bold rounded-lg bg-neutral-900 text-white cursor-pointer"
-                      >
-                        <RotateCcw className="w-3.5 h-3.5" />
-                        <span>{ow.reopenBtn}</span>
-                      </button>
+                      {ownerPerms.canManageSessions && (
+                        <button
+                          type="button"
+                          onClick={() => onReopenSession(sess)}
+                          className="min-h-[36px] px-3 inline-flex items-center gap-1 text-xs font-bold rounded-lg bg-neutral-900 text-white cursor-pointer"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>{ow.reopenBtn}</span>
+                        </button>
+                      )}
+                      {ownerPerms.canCancelSessions && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCancelSessionTarget(sess);
+                            setCancelPasswordInput('');
+                            setCancelPasswordError('');
+                            setShowCancelPassword(false);
+                          }}
+                          className="min-h-[36px] px-3 inline-flex items-center gap-1 text-xs font-bold rounded-lg border border-rose-300 dark:border-rose-800 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 cursor-pointer"
+                        >
+                          <Lock className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>{ow.cancelSessionBtn}</span>
+                        </button>
+                      )}
                     </div>
                   </div>
                 ))}
@@ -2575,8 +3248,8 @@ export function OwnerDashboard({
         </div>
       )}
 
-      {/* Sub-tab 2: Team Accounts & Owner Invites (with Eye Icon + Reset Password) */}
-      {subTab === 'team' && (
+      {/* Sub-tab 2: Team Accounts & Owner Invites (with Granular Checkbox Permissions + Eye Icon + Reset Password) */}
+      {effectiveSubTab === 'team' && (
         <div className="space-y-5">
           {/* PIN Team Accounts */}
           <section className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-4 sm:p-5 space-y-4">
@@ -2585,7 +3258,7 @@ export function OwnerDashboard({
               <p className="text-xs text-neutral-500">{ow.teamPinSubtitle}</p>
             </div>
 
-            <form onSubmit={handleAddTeamMember} className="space-y-2.5">
+            <form onSubmit={handleAddTeamMember} className="space-y-3">
               <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
                 <input
                   type="text"
@@ -2606,10 +3279,12 @@ export function OwnerDashboard({
                 />
                 <select
                   value={memberRole}
-                  onChange={(e) => setMemberRole(e.target.value as UserRole)}
-                  className="min-h-[44px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-sm"
+                  onChange={(e) => handleMemberRoleSelectChange(e.target.value as UserRole)}
+                  className="min-h-[44px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-sm font-bold"
                 >
                   <option value="counter">{strings.roles.counter}</option>
+                  <option value="viewer">{strings.roles.viewer}</option>
+                  <option value="supervisor">{strings.roles.supervisor}</option>
                   <option value="owner">{strings.roles.owner}</option>
                 </select>
                 <button
@@ -2619,124 +3294,158 @@ export function OwnerDashboard({
                   {ow.addMemberBtn}
                 </button>
               </div>
-              {memberRole === 'counter' && (
-                <div className="flex flex-wrap items-center gap-2 text-xs">
-                  <span className="font-bold text-neutral-600 dark:text-neutral-300">
-                    {ow.canUploadExcelLabel}:
-                  </span>
-                  <div className="inline-grid grid-cols-2 gap-0.5 p-0.5 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950">
-                    <button
-                      type="button"
-                      onClick={() => setMemberCanUploadExcel(false)}
-                      className={`px-3 py-1 rounded-md text-xs font-extrabold cursor-pointer ${
-                        !memberCanUploadExcel
-                          ? 'bg-neutral-900 text-white dark:bg-white dark:text-neutral-950'
-                          : 'text-neutral-500'
-                      }`}
-                    >
-                      {ow.noLabel}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setMemberCanUploadExcel(true)}
-                      className={`px-3 py-1 rounded-md text-xs font-extrabold cursor-pointer ${
-                        memberCanUploadExcel
-                          ? 'bg-emerald-600 text-white'
-                          : 'text-neutral-500'
-                      }`}
-                    >
-                      {ow.yesLabel}
-                    </button>
-                  </div>
-                </div>
-              )}
+
+              <PermissionsMatrix
+                strings={strings}
+                value={memberPermissions}
+                onChange={setMemberPermissions}
+              />
             </form>
 
-            <div className="space-y-2">
-              {teamAccounts.map((acc) => (
-                <div
-                  key={acc.id}
-                  className="rounded-xl border border-neutral-200 dark:border-neutral-800 p-3 flex flex-wrap items-center justify-between gap-2"
-                >
-                  <div className="flex flex-wrap items-center gap-2.5">
-                    <span className="font-bold text-sm">{acc.name}</span>
-                    <span className="text-xs font-mono px-2 py-0.5 rounded bg-neutral-100 dark:bg-neutral-800">
-                      PIN: {acc.pin}
-                    </span>
-                    <span className="text-xs font-semibold text-[#F75D08]">
-                      {strings.roles[acc.role]}
-                    </span>
-                    {acc.sessionId ? (
-                      <span className="text-[11px] font-bold px-2 py-0.5 rounded-lg bg-[#F75D08]/10 text-[#F75D08]">
-                        {ow.sessionScopedUserBadge}: {sessionNameById.get(acc.sessionId) || acc.sessionId}
-                      </span>
-                    ) : (
-                      <span className="text-[11px] font-semibold px-2 py-0.5 rounded-lg bg-neutral-100 dark:bg-neutral-800 text-neutral-500">
-                        {ow.globalUserBadge}
-                      </span>
-                    )}
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    {acc.role === 'counter' && (
-                      <div className="inline-flex items-center gap-1.5">
-                        <span className="text-[11px] font-bold text-neutral-500">
-                          {ow.canUploadExcelLabel}:
+            <div className="space-y-2.5">
+              {teamAccounts.map((acc) => {
+                const resolvedAccPerms = resolveUserPermissions(acc);
+                const enabledCount = countEnabledPermissions(resolvedAccPerms);
+                const isEditingPerms = editingTeamId === acc.id;
+
+                return (
+                  <div
+                    key={acc.id}
+                    className="rounded-xl border border-neutral-200 dark:border-neutral-800 p-3 space-y-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-bold text-sm">{acc.name}</span>
+                        <span className="text-xs font-mono px-2 py-0.5 rounded bg-neutral-100 dark:bg-neutral-800">
+                          PIN: {acc.pin}
                         </span>
-                        <div className="inline-grid grid-cols-2 gap-0.5 p-0.5 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950">
+                        <span className="text-xs font-semibold text-[#F75D08]">
+                          {strings.roles[acc.role]}
+                        </span>
+                        <span className="text-[11px] font-bold px-2 py-0.5 rounded-lg border border-neutral-200 dark:border-neutral-700 text-neutral-600 dark:text-neutral-300">
+                          {ow.permissionsSummaryBadge(enabledCount, PERMISSION_KEYS.length)}
+                        </span>
+                        {acc.sessionId ? (
+                          <span className="text-[11px] font-bold px-2 py-0.5 rounded-lg bg-[#F75D08]/10 text-[#F75D08]">
+                            {ow.sessionScopedUserBadge}: {sessionNameById.get(acc.sessionId) || acc.sessionId}
+                          </span>
+                        ) : (
+                          <span className="text-[11px] font-semibold px-2 py-0.5 rounded-lg bg-neutral-100 dark:bg-neutral-800 text-neutral-500">
+                            {ow.globalUserBadge}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (isEditingPerms) {
+                              setEditingTeamId(null);
+                            } else {
+                              setEditingTeamId(acc.id);
+                              setEditingTeamRole(acc.role);
+                              setEditingTeamPerms(resolveUserPermissions(acc));
+                            }
+                          }}
+                          className={`min-h-[34px] px-3 inline-flex items-center gap-1.5 text-xs font-bold rounded-lg border cursor-pointer ${
+                            isEditingPerms
+                              ? 'border-[#F75D08] bg-[#F75D08]/10 text-[#F75D08]'
+                              : 'border-neutral-300 dark:border-neutral-700 hover:border-[#F75D08]'
+                          }`}
+                        >
+                          <Edit3 className="w-3.5 h-3.5 text-[#F75D08]" aria-hidden="true" />
+                          <span>{isEditingPerms ? ow.cancelAction : ow.editPermissionsBtn}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onSaveTeamAccount({ ...acc, isActive: !acc.isActive })}
+                          className={`min-h-[34px] px-3 text-xs font-bold rounded-lg border cursor-pointer ${
+                            acc.isActive
+                              ? 'border-emerald-300 text-emerald-700 dark:text-emerald-400'
+                              : 'border-neutral-300 text-neutral-500'
+                          }`}
+                        >
+                          {acc.isActive ? (locale === 'ar' ? 'نشط' : 'Active') : locale === 'ar' ? 'معطّل' : 'Disabled'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onDeleteTeamAccount(acc.id)}
+                          className="w-9 h-9 rounded-lg border border-rose-200 text-rose-600 flex items-center justify-center cursor-pointer"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {isEditingPerms && (
+                      <div className="pt-2 border-t border-neutral-200 dark:border-neutral-800 space-y-3">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <label className="text-xs font-bold text-neutral-600 dark:text-neutral-300">
+                            {ow.memberRoleLabel}:
+                          </label>
+                          <select
+                            value={editingTeamRole}
+                            onChange={(e) => {
+                              const nextRole = e.target.value as UserRole;
+                              setEditingTeamRole(nextRole);
+                              setEditingTeamPerms(getDefaultPermissionsForRole(nextRole));
+                            }}
+                            className="min-h-[38px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-xs font-bold"
+                          >
+                            <option value="counter">{strings.roles.counter}</option>
+                            <option value="viewer">{strings.roles.viewer}</option>
+                            <option value="supervisor">{strings.roles.supervisor}</option>
+                            <option value="owner">{strings.roles.owner}</option>
+                          </select>
+                        </div>
+
+                        <PermissionsMatrix
+                          strings={strings}
+                          value={editingTeamPerms}
+                          onChange={setEditingTeamPerms}
+                          compact
+                        />
+
+                        <div className="flex flex-wrap items-center gap-2">
                           <button
                             type="button"
-                            onClick={() =>
-                              onSaveTeamAccount({ ...acc, canUploadExcel: false })
-                            }
-                            className={`px-2 py-0.5 rounded text-[11px] font-extrabold cursor-pointer ${
-                              !acc.canUploadExcel
-                                ? 'bg-neutral-900 text-white dark:bg-white dark:text-neutral-950'
-                                : 'text-neutral-500'
-                            }`}
+                            onClick={() => {
+                              onSaveTeamAccount({
+                                ...acc,
+                                role: editingTeamRole,
+                                canUploadExcel: Boolean(editingTeamPerms.canUploadExcel),
+                                permissions: { ...editingTeamPerms },
+                              });
+                              setEditingTeamId(null);
+                              onNotify(
+                                locale === 'ar'
+                                  ? `تم حفظ صلاحيات ${acc.name}`
+                                  : `Saved permissions for ${acc.name}`,
+                                'success'
+                              );
+                            }}
+                            className="min-h-[38px] px-4 inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold cursor-pointer"
                           >
-                            {ow.noLabel}
+                            <Save className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>{ow.savePermissionsBtn}</span>
                           </button>
                           <button
                             type="button"
-                            onClick={() =>
-                              onSaveTeamAccount({ ...acc, canUploadExcel: true })
-                            }
-                            className={`px-2 py-0.5 rounded text-[11px] font-extrabold cursor-pointer ${
-                              acc.canUploadExcel
-                                ? 'bg-emerald-600 text-white'
-                                : 'text-neutral-500'
-                            }`}
+                            onClick={() => setEditingTeamId(null)}
+                            className="min-h-[38px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 text-xs font-semibold cursor-pointer"
                           >
-                            {ow.yesLabel}
+                            {ow.cancelAction}
                           </button>
                         </div>
                       </div>
                     )}
-                    <button
-                      type="button"
-                      onClick={() => onSaveTeamAccount({ ...acc, isActive: !acc.isActive })}
-                      className={`min-h-[34px] px-3 text-xs font-bold rounded-lg border cursor-pointer ${
-                        acc.isActive
-                          ? 'border-emerald-300 text-emerald-700 dark:text-emerald-400'
-                          : 'border-neutral-300 text-neutral-500'
-                      }`}
-                    >
-                      {acc.isActive ? (locale === 'ar' ? 'نشط' : 'Active') : locale === 'ar' ? 'معطّل' : 'Disabled'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onDeleteTeamAccount(acc.id)}
-                      className="w-9 h-9 rounded-lg border border-rose-200 text-rose-600 flex items-center justify-center cursor-pointer"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </section>
 
-          {/* Email Invites + Password Eye Toggle + Reset Password */}
+          {/* Email Invites + Password Eye Toggle + Reset Password + Granular Permissions */}
           <section className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-4 sm:p-5 space-y-4">
             <div>
               <h3 className="text-base font-extrabold flex items-center gap-2">
@@ -2746,70 +3455,82 @@ export function OwnerDashboard({
               <p className="text-xs text-neutral-500 mt-0.5">{ow.invitesSubtitle}</p>
             </div>
 
-            <form onSubmit={handleAddInviteSubmit} className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs font-bold mb-1">{ow.inviteEmailLabel}</label>
-                <input
-                  type="email"
-                  dir="ltr"
-                  value={inviteEmail}
-                  onChange={(e) => setInviteEmail(e.target.value)}
-                  placeholder={ow.inviteEmailPlaceholder}
-                  required
-                  className="w-full min-h-[44px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-sm"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold mb-1">{ow.inviteNameLabel}</label>
-                <input
-                  type="text"
-                  value={inviteName}
-                  onChange={(e) => setInviteName(e.target.value)}
-                  placeholder={ow.inviteNamePlaceholder}
-                  className="w-full min-h-[44px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-sm"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold mb-1">{ow.invitePasswordLabel}</label>
-                <div className="relative">
+            <form onSubmit={handleAddInviteSubmit} className="space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold mb-1">{ow.inviteEmailLabel}</label>
                   <input
-                    type={showInvitePassword ? 'text' : 'password'}
+                    type="email"
                     dir="ltr"
-                    value={invitePassword}
-                    onChange={(e) => setInvitePassword(e.target.value)}
-                    placeholder={ow.invitePasswordPlaceholder}
-                    className="w-full min-h-[44px] ps-3 pe-10 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-sm focus:outline-none focus:border-[#F75D08]"
+                    value={inviteEmail}
+                    onChange={(e) => setInviteEmail(e.target.value)}
+                    placeholder={ow.inviteEmailPlaceholder}
+                    required
+                    className="w-full min-h-[44px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-sm"
                   />
-                  <button
-                    type="button"
-                    onClick={() => setShowInvitePassword((v) => !v)}
-                    aria-label={
-                      showInvitePassword
-                        ? strings.login.hidePasswordAria
-                        : strings.login.showPasswordAria
-                    }
-                    className="absolute inset-y-0 end-1 my-auto w-9 h-9 flex items-center justify-center text-neutral-400 hover:text-neutral-700 cursor-pointer"
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold mb-1">{ow.inviteNameLabel}</label>
+                  <input
+                    type="text"
+                    value={inviteName}
+                    onChange={(e) => setInviteName(e.target.value)}
+                    placeholder={ow.inviteNamePlaceholder}
+                    className="w-full min-h-[44px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-sm"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold mb-1">{ow.invitePasswordLabel}</label>
+                  <div className="relative">
+                    <input
+                      type={showInvitePassword ? 'text' : 'password'}
+                      dir="ltr"
+                      minLength={6}
+                      value={invitePassword}
+                      onChange={(e) => setInvitePassword(e.target.value)}
+                      placeholder={ow.invitePasswordPlaceholder}
+                      className="w-full min-h-[44px] ps-3 pe-10 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-sm focus:outline-none focus:border-[#F75D08]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowInvitePassword((v) => !v)}
+                      aria-label={
+                        showInvitePassword
+                          ? strings.login.hidePasswordAria
+                          : strings.login.showPasswordAria
+                      }
+                      className="absolute inset-y-0 end-1 my-auto w-9 h-9 flex items-center justify-center text-neutral-400 hover:text-neutral-700 cursor-pointer"
+                    >
+                      {showInvitePassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-neutral-500 mt-1">{ow.inviteEmailPasswordHint}</p>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold mb-1">{ow.memberRoleLabel}</label>
+                  <select
+                    value={inviteRole}
+                    onChange={(e) => handleInviteRoleSelectChange(e.target.value as UserRole)}
+                    className="w-full min-h-[44px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-sm font-bold"
                   >
-                    {showInvitePassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
+                    <option value="owner">{strings.roles.owner}</option>
+                    <option value="supervisor">{strings.roles.supervisor}</option>
+                    <option value="viewer">{strings.roles.viewer}</option>
+                    <option value="counter">{strings.roles.counter}</option>
+                  </select>
                 </div>
               </div>
 
-              <div>
-                <label className="block text-xs font-bold mb-1">{ow.memberRoleLabel}</label>
-                <select
-                  value={inviteRole}
-                  onChange={(e) => setInviteRole(e.target.value as UserRole)}
-                  className="w-full min-h-[44px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-sm"
-                >
-                  <option value="owner">{strings.roles.owner}</option>
-                  <option value="counter">{strings.roles.counter}</option>
-                </select>
-              </div>
+              <PermissionsMatrix
+                strings={strings}
+                value={invitePermissions}
+                onChange={setInvitePermissions}
+              />
 
-              <div className="sm:col-span-2">
+              <div>
                 <button
                   type="submit"
                   className="min-h-[44px] px-5 rounded-xl bg-neutral-900 dark:bg-white text-white dark:text-neutral-950 font-extrabold text-sm cursor-pointer"
@@ -2819,51 +3540,223 @@ export function OwnerDashboard({
               </div>
             </form>
 
-            <div className="space-y-2">
-              {ownerInvites.map((inv) => (
-                <div
-                  key={inv.inviteId}
-                  className="rounded-xl border border-neutral-200 dark:border-neutral-800 p-3 flex flex-wrap items-center justify-between gap-2"
-                >
-                  <div className="space-y-0.5">
-                    <div className="flex items-center gap-2 text-sm font-bold">
-                      <span>{inv.displayName}</span>
-                      <span className="text-xs text-[#F75D08]">
-                        ({strings.roles[inv.role]})
-                      </span>
-                    </div>
-                    <p className="text-xs font-mono text-neutral-500 flex items-center gap-1">
-                      <Mail className="w-3.5 h-3.5" />
-                      {inv.email}
-                    </p>
-                  </div>
+            <div className="space-y-2.5">
+              {ownerInvites.map((inv) => {
+                const resolvedInvPerms: UserPermissions = {
+                  ...getDefaultPermissionsForRole(inv.role),
+                  ...(inv.permissions || {}),
+                };
+                const enabledCount = countEnabledPermissions(resolvedInvPerms);
+                const isEditingInv = editingInviteId === inv.inviteId;
 
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => handleSendInviteReset(inv.email)}
-                      className="min-h-[36px] px-3 inline-flex items-center gap-1.5 text-xs font-bold rounded-lg border border-neutral-300 dark:border-neutral-700 hover:border-[#F75D08] cursor-pointer"
-                    >
-                      <KeyRound className="w-3.5 h-3.5 text-[#F75D08]" />
-                      <span>{ow.sendPasswordResetBtn}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onDeleteInvite(inv.inviteId)}
-                      className="w-9 h-9 rounded-lg border border-rose-200 text-rose-600 flex items-center justify-center cursor-pointer"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
+                return (
+                  <div
+                    key={inv.inviteId}
+                    className="rounded-xl border border-neutral-200 dark:border-neutral-800 p-3 space-y-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-2 text-sm font-bold">
+                          <span>{inv.displayName}</span>
+                          <span className="text-xs text-[#F75D08]">
+                            ({strings.roles[inv.role]})
+                          </span>
+                          <span className="text-[11px] font-bold px-2 py-0.5 rounded-lg border border-neutral-200 dark:border-neutral-700 text-neutral-600 dark:text-neutral-300">
+                            {ow.permissionsSummaryBadge(enabledCount, PERMISSION_KEYS.length)}
+                          </span>
+                        </div>
+                        <p className="text-xs font-mono text-neutral-500 flex items-center gap-1">
+                          <Mail className="w-3.5 h-3.5" />
+                          {inv.email}
+                        </p>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (isEditingInv) {
+                              setEditingInviteId(null);
+                            } else {
+                              setEditingInviteId(inv.inviteId);
+                              setEditingInviteRole(inv.role);
+                              setEditingInvitePerms({
+                                ...getDefaultPermissionsForRole(inv.role),
+                                ...(inv.permissions || {}),
+                              });
+                              setEditingInvitePassword('');
+                            }
+                          }}
+                          className={`min-h-[36px] px-3 inline-flex items-center gap-1.5 text-xs font-bold rounded-lg border cursor-pointer ${
+                            isEditingInv
+                              ? 'border-[#F75D08] bg-[#F75D08]/10 text-[#F75D08]'
+                              : 'border-neutral-300 dark:border-neutral-700 hover:border-[#F75D08]'
+                          }`}
+                        >
+                          <Edit3 className="w-3.5 h-3.5 text-[#F75D08]" aria-hidden="true" />
+                          <span>{isEditingInv ? ow.cancelAction : ow.editPermissionsBtn}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleSendInviteReset(inv.email)}
+                          className="min-h-[36px] px-3 inline-flex items-center gap-1.5 text-xs font-bold rounded-lg border border-neutral-300 dark:border-neutral-700 hover:border-[#F75D08] cursor-pointer"
+                        >
+                          <KeyRound className="w-3.5 h-3.5 text-[#F75D08]" />
+                          <span>{ow.sendPasswordResetBtn}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onDeleteInvite(inv.inviteId)}
+                          className="w-9 h-9 rounded-lg border border-rose-200 text-rose-600 flex items-center justify-center cursor-pointer"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {isEditingInv && (
+                      <div className="pt-2 border-t border-neutral-200 dark:border-neutral-800 space-y-3">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <label className="block text-xs font-bold mb-1">
+                              {ow.memberRoleLabel}
+                            </label>
+                            <select
+                              value={editingInviteRole}
+                              onChange={(e) => {
+                                const nextRole = e.target.value as UserRole;
+                                setEditingInviteRole(nextRole);
+                                setEditingInvitePerms(getDefaultPermissionsForRole(nextRole));
+                              }}
+                              className="w-full min-h-[40px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-xs font-bold"
+                            >
+                              <option value="owner">{strings.roles.owner}</option>
+                              <option value="supervisor">{strings.roles.supervisor}</option>
+                              <option value="viewer">{strings.roles.viewer}</option>
+                              <option value="counter">{strings.roles.counter}</option>
+                            </select>
+                          </div>
+
+                          <div>
+                            <label className="block text-xs font-bold mb-1">
+                              {ow.invitePasswordLabel}
+                            </label>
+                            <input
+                              type="password"
+                              dir="ltr"
+                              value={editingInvitePassword}
+                              onChange={(e) => setEditingInvitePassword(e.target.value)}
+                              placeholder={ow.invitePasswordPlaceholder}
+                              className="w-full min-h-[40px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-xs focus:outline-none focus:border-[#F75D08]"
+                            />
+                          </div>
+                        </div>
+
+                        <PermissionsMatrix
+                          strings={strings}
+                          value={editingInvitePerms}
+                          onChange={setEditingInvitePerms}
+                          compact
+                        />
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => void handleSaveInvitePermissionsEdit(inv)}
+                            className="min-h-[38px] px-4 inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold cursor-pointer"
+                          >
+                            <Save className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>{ow.savePermissionsBtn}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditingInviteId(null)}
+                            className="min-h-[38px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 text-xs font-semibold cursor-pointer"
+                          >
+                            {ow.cancelAction}
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
+          </section>
+
+          {/* Session Cancellation Password Security Card */}
+          <section className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-4 sm:p-5 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h3 className="text-base font-extrabold flex items-center gap-2">
+                  <Lock className="w-4 h-4 text-[#F75D08]" aria-hidden="true" />
+                  <span>{ow.securityPasswordTitle}</span>
+                </h3>
+                <p className="text-xs text-neutral-500 mt-0.5">{ow.securityPasswordHint}</p>
+              </div>
+              <span
+                className={`px-2.5 py-1 rounded-lg text-xs font-extrabold border ${
+                  securityConfig?.cancelPasswordHash
+                    ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
+                    : 'border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300'
+                }`}
+              >
+                {securityConfig?.cancelPasswordHash
+                  ? ow.securityPasswordConfiguredBadge
+                  : ow.securityPasswordUnsetBadge}
+              </span>
+            </div>
+
+            <form
+              onSubmit={(e) => void handleSaveSecurityPasswordForm(e)}
+              className="flex flex-col sm:flex-row sm:items-end gap-3"
+            >
+              <div className="flex-1">
+                <label className="block text-xs font-bold mb-1">
+                  {ow.securityPasswordInputLabel}
+                </label>
+                <div className="relative">
+                  <input
+                    type={showSecurityPassword ? 'text' : 'password'}
+                    dir="ltr"
+                    value={newSecurityPassword}
+                    onChange={(e) => setNewSecurityPassword(e.target.value)}
+                    placeholder={ow.securityPasswordPlaceholder}
+                    className="w-full min-h-[44px] ps-3 pe-10 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-sm focus:outline-none focus:border-[#F75D08]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowSecurityPassword((v) => !v)}
+                    aria-label={
+                      showSecurityPassword
+                        ? strings.login.hidePasswordAria
+                        : strings.login.showPasswordAria
+                    }
+                    className="absolute inset-y-0 end-1 my-auto w-9 h-9 flex items-center justify-center text-neutral-400 hover:text-neutral-700 cursor-pointer"
+                  >
+                    {showSecurityPassword ? (
+                      <EyeOff className="w-4 h-4" />
+                    ) : (
+                      <Eye className="w-4 h-4" />
+                    )}
+                  </button>
+                </div>
+              </div>
+              <button
+                type="submit"
+                disabled={isSavingSecurityPassword}
+                className="min-h-[44px] px-5 inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#F75D08] hover:bg-[#e15306] text-white text-sm font-extrabold disabled:opacity-50 cursor-pointer shrink-0"
+              >
+                <KeyRound className="w-4 h-4" aria-hidden="true" />
+                <span>{ow.securityPasswordSaveBtn}</span>
+              </button>
+            </form>
           </section>
         </div>
       )}
 
       {/* Sub-tab 3: Shared Catalog & Bulk Shelves */}
-      {subTab === 'catalog' && (
+      {effectiveSubTab === 'catalog' && (
         <div className="space-y-5">
           <section className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-4 sm:p-5 space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -2900,7 +3793,7 @@ export function OwnerDashboard({
             </div>
 
             {/* Add single SKU */}
-            <form onSubmit={handleAddSingleSku} className="grid grid-cols-1 sm:grid-cols-6 gap-2 pt-2 border-t border-neutral-100 dark:border-neutral-800">
+            <form onSubmit={handleAddSingleSku} className="grid grid-cols-1 sm:grid-cols-7 gap-2 pt-2 border-t border-neutral-100 dark:border-neutral-800">
               <input
                 type="text"
                 dir="ltr"
@@ -2942,6 +3835,47 @@ export function OwnerDashboard({
                   </option>
                 ))}
               </select>
+              <div className="min-h-[40px] flex items-center gap-1.5">
+                {newSkuImageUrl && (
+                  <button
+                    type="button"
+                    onClick={() => setPreviewImageUrl(newSkuImageUrl)}
+                    className="w-10 h-10 rounded-lg overflow-hidden border border-neutral-200 dark:border-neutral-700 shrink-0 cursor-pointer"
+                  >
+                    <img
+                      src={newSkuImageUrl}
+                      alt={strings.picture.previewTitle}
+                      className="w-full h-full object-cover"
+                    />
+                  </button>
+                )}
+                <label className="flex-1 min-h-[40px] px-2.5 inline-flex items-center justify-center gap-1 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 hover:border-[#F75D08] text-xs font-bold cursor-pointer truncate">
+                  <ImagePlus className="w-3.5 h-3.5 text-[#F75D08] shrink-0" />
+                  <span className="truncate">
+                    {newSkuImageUrl ? strings.picture.changeBtn : strings.picture.uploadBtn}
+                  </span>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = '';
+                      void handlePickCompressedImage(file, setNewSkuImageUrl);
+                    }}
+                    className="sr-only"
+                  />
+                </label>
+                {newSkuImageUrl && (
+                  <button
+                    type="button"
+                    onClick={() => setNewSkuImageUrl('')}
+                    aria-label={strings.picture.removeBtn}
+                    className="w-8 h-8 rounded-lg border border-rose-200 text-rose-600 inline-flex items-center justify-center shrink-0 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
               <button
                 type="submit"
                 className="min-h-[40px] px-3 rounded-xl bg-[#F75D08] text-white text-xs font-bold cursor-pointer"
@@ -3055,9 +3989,10 @@ export function OwnerDashboard({
               </div>
             )}
 
-            <div className="space-y-2 max-h-[420px] overflow-y-auto">
-              {filteredCatalog.map((item) => {
+            <div className="space-y-2">
+              {pagedCatalogItems.map((item) => {
                 const checked = selectedSet.has(item.barcode);
+                const itemImgUrl = sanitizeItemImageUrl(item.imageUrl);
                 return (
                   <div
                     key={item.barcode}
@@ -3076,6 +4011,27 @@ export function OwnerDashboard({
                         }}
                         className="w-4 h-4 accent-[#F75D08]"
                       />
+                      {itemImgUrl ? (
+                        <button
+                          type="button"
+                          onClick={(ev) => {
+                            ev.preventDefault();
+                            ev.stopPropagation();
+                            setPreviewImageUrl(itemImgUrl);
+                          }}
+                          className="w-10 h-10 rounded-lg overflow-hidden border border-neutral-200 dark:border-neutral-700 shrink-0 cursor-pointer"
+                        >
+                          <img
+                            src={itemImgUrl}
+                            alt={item.nameAr || item.nameEn}
+                            className="w-full h-full object-cover"
+                          />
+                        </button>
+                      ) : (
+                        <span className="w-10 h-10 rounded-lg border border-dashed border-neutral-200 dark:border-neutral-700 text-neutral-300 dark:text-neutral-700 inline-flex items-center justify-center shrink-0">
+                          <ImagePlus className="w-4 h-4" aria-hidden="true" />
+                        </span>
+                      )}
                       <div className="min-w-0">
                         <p className="text-xs sm:text-sm font-bold truncate">
                           {locale === 'ar' ? item.nameAr || item.nameEn : item.nameEn || item.nameAr}
@@ -3086,8 +4042,37 @@ export function OwnerDashboard({
                       </div>
                     </label>
 
-                    <div className="flex items-center gap-1.5">
-                      <MapPin className="w-3.5 h-3.5 text-[#F75D08]" />
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <label className="min-h-[34px] px-2.5 inline-flex items-center gap-1 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 hover:border-[#F75D08] text-xs font-bold cursor-pointer">
+                        <ImagePlus className="w-3.5 h-3.5 text-[#F75D08]" />
+                        <span>
+                          {itemImgUrl ? strings.picture.changeBtn : strings.picture.uploadBtn}
+                        </span>
+                        <input
+                          type="file"
+                          accept="image/*"
+                          onChange={(e) => {
+                            const file = e.target.files?.[0];
+                            e.target.value = '';
+                            void handlePickCompressedImage(file, (url) =>
+                              void handleUpdateCatalogItemImage(item, url)
+                            );
+                          }}
+                          className="sr-only"
+                        />
+                      </label>
+                      {itemImgUrl && (
+                        <button
+                          type="button"
+                          onClick={() => void handleUpdateCatalogItemImage(item, '')}
+                          title={strings.picture.removeBtn}
+                          aria-label={strings.picture.removeBtn}
+                          className="w-8 h-8 rounded-lg border border-rose-200 dark:border-rose-900 text-rose-600 inline-flex items-center justify-center cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      <MapPin className="w-3.5 h-3.5 text-[#F75D08] ms-1" />
                       <input
                         key={`${item.barcode}::${item.shelf || ''}`}
                         type="text"
@@ -3111,12 +4096,44 @@ export function OwnerDashboard({
                 );
               })}
             </div>
+
+            {totalCatalogPages > 1 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-neutral-100 dark:border-neutral-800 text-xs font-bold">
+                <span className="text-neutral-600 dark:text-neutral-300">
+                  {strings.quickCount.paginationPageOf(
+                    safeCatalogPage,
+                    totalCatalogPages,
+                    filteredCatalog.length
+                  )}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={safeCatalogPage <= 1}
+                    onClick={() => setCatalogPage((p) => Math.max(1, p - 1))}
+                    className="min-h-[34px] px-3 inline-flex items-center gap-1 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 disabled:opacity-40 cursor-pointer"
+                  >
+                    <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>{strings.quickCount.paginationPrev}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={safeCatalogPage >= totalCatalogPages}
+                    onClick={() => setCatalogPage((p) => Math.min(totalCatalogPages, p + 1))}
+                    className="min-h-[34px] px-3 inline-flex items-center gap-1 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 disabled:opacity-40 cursor-pointer"
+                  >
+                    <span>{strings.quickCount.paginationNext}</span>
+                    <ChevronLeft className="w-3.5 h-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+            )}
           </section>
         </div>
       )}
 
       {/* Sub-tab 4: Categories */}
-      {subTab === 'categories' && (
+      {effectiveSubTab === 'categories' && (
         <section className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-4 sm:p-5 space-y-4">
           <h3 className="text-base font-extrabold">{ow.categoriesTitle}</h3>
           <form onSubmit={handleAddCategorySubmit} className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
@@ -3169,6 +4186,142 @@ export function OwnerDashboard({
             ))}
           </div>
         </section>
+      )}
+      {/* Password-Protected Cancel Session Confirmation Modal */}
+      {cancelSessionTarget && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="cancel-session-modal-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-xs p-4"
+        >
+          <form
+            onSubmit={(e) => void handleConfirmCancelSession(e)}
+            className="w-full max-w-md rounded-2xl border border-rose-300 dark:border-rose-800 bg-white dark:bg-neutral-900 p-5 space-y-4 shadow-xl"
+          >
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-rose-100 dark:bg-rose-950/60 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
+                <Lock className="w-5 h-5" aria-hidden="true" />
+              </div>
+              <div className="space-y-1">
+                <h3
+                  id="cancel-session-modal-title"
+                  className="text-base font-extrabold text-neutral-900 dark:text-white"
+                >
+                  {ow.cancelSessionModalTitle}
+                </h3>
+                <p className="text-xs font-semibold text-neutral-600 dark:text-neutral-300">
+                  {ow.cancelSessionModalHint(cancelSessionTarget.clientName)}
+                </p>
+              </div>
+            </div>
+
+            {!securityConfig?.cancelPasswordHash && (
+              <p className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-3 py-2 text-[11px] font-bold text-amber-900 dark:text-amber-200">
+                {ow.cancelSessionNoPasswordNotice}
+              </p>
+            )}
+
+            <div className="space-y-1.5">
+              <label className="block text-xs font-bold text-neutral-700 dark:text-neutral-300">
+                {ow.cancelSessionPasswordLabel}
+              </label>
+              <div className="relative">
+                <input
+                  type={showCancelPassword ? 'text' : 'password'}
+                  dir="ltr"
+                  autoFocus
+                  value={cancelPasswordInput}
+                  onChange={(e) => {
+                    setCancelPasswordInput(e.target.value);
+                    if (cancelPasswordError) setCancelPasswordError('');
+                  }}
+                  placeholder={ow.cancelSessionPasswordPlaceholder}
+                  className="w-full min-h-[44px] ps-3 pe-10 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-sm focus:outline-none focus:border-rose-500"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowCancelPassword((v) => !v)}
+                  aria-label={
+                    showCancelPassword
+                      ? strings.login.hidePasswordAria
+                      : strings.login.showPasswordAria
+                  }
+                  className="absolute inset-y-0 end-1 my-auto w-9 h-9 flex items-center justify-center text-neutral-400 hover:text-neutral-700 cursor-pointer"
+                >
+                  {showCancelPassword ? (
+                    <EyeOff className="w-4 h-4" />
+                  ) : (
+                    <Eye className="w-4 h-4" />
+                  )}
+                </button>
+              </div>
+              {cancelPasswordError && (
+                <p className="text-xs font-bold text-rose-600 dark:text-rose-400">
+                  {cancelPasswordError}
+                </p>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={isVerifyingCancel}
+                onClick={() => {
+                  setCancelSessionTarget(null);
+                  setCancelPasswordInput('');
+                  setCancelPasswordError('');
+                }}
+                className="min-h-[40px] px-4 rounded-xl border border-neutral-300 dark:border-neutral-700 text-xs sm:text-sm font-bold text-neutral-700 dark:text-neutral-300 cursor-pointer"
+              >
+                {ow.cancelAction}
+              </button>
+              <button
+                type="submit"
+                disabled={isVerifyingCancel || !cancelPasswordInput.trim()}
+                className="min-h-[40px] px-4 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs sm:text-sm font-extrabold disabled:opacity-50 cursor-pointer"
+              >
+                {ow.cancelSessionConfirmBtn}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {previewImageUrl && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={strings.picture.previewTitle}
+          onClick={() => setPreviewImageUrl(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="relative max-w-lg w-full rounded-2xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 p-3 space-y-2.5 shadow-2xl"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-sm font-extrabold text-neutral-900 dark:text-white">
+                {strings.picture.previewTitle}
+              </p>
+              <button
+                type="button"
+                onClick={() => setPreviewImageUrl(null)}
+                aria-label={strings.picture.closePreview}
+                className="w-8 h-8 rounded-lg border border-neutral-200 dark:border-neutral-700 inline-flex items-center justify-center text-neutral-500 hover:text-neutral-900 dark:hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="rounded-xl overflow-hidden bg-neutral-100 dark:bg-neutral-950 flex items-center justify-center max-h-[70vh]">
+              <img
+                src={previewImageUrl}
+                alt={strings.picture.previewTitle}
+                className="max-h-[70vh] w-auto object-contain"
+              />
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

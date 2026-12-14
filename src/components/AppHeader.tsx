@@ -26,6 +26,7 @@ import {
   SyncStatus,
   ThemeMode,
 } from '../types/stocktaking';
+import { resolveUserPermissions } from '../utils/permissions';
 import { BrandLogo } from './BrandLogo';
 
 interface AppHeaderProps {
@@ -67,7 +68,13 @@ export function AppHeader({
   onSelectTab,
   onSignOut,
 }: AppHeaderProps) {
-  const isOwner = currentUser.role === 'owner';
+  const perms = resolveUserPermissions(currentUser);
+  const canViewQuickCount = perms.viewQuickCount;
+  const canViewComparison = perms.viewComparison;
+  const canViewOwner = perms.viewOwnerDashboard;
+  const showNotifications = currentUser.role === 'owner' || perms.viewOwnerDashboard;
+  const visibleTabCount =
+    (canViewQuickCount ? 1 : 0) + (canViewComparison ? 1 : 0) + (canViewOwner ? 1 : 0);
   const [notifOpen, setNotifOpen] = useState(false);
   const notifContainerRef = useRef<HTMLDivElement | null>(null);
 
@@ -159,7 +166,7 @@ export function AppHeader({
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-            {isOwner && (
+            {showNotifications && (
               <div ref={notifContainerRef} className="relative">
                 <button
                   type="button"
@@ -314,53 +321,59 @@ export function AppHeader({
         <nav
           aria-label="Application Tabs"
           className={`grid gap-2 pb-2.5 pt-1 border-t border-neutral-100 dark:border-neutral-800/80 ${
-            isOwner ? 'grid-cols-3' : 'grid-cols-1'
+            visibleTabCount >= 3
+              ? 'grid-cols-3'
+              : visibleTabCount === 2
+                ? 'grid-cols-2'
+                : 'grid-cols-1'
           }`}
         >
-          <button
-            type="button"
-            onClick={() => onSelectTab('quick-count')}
-            aria-current={activeTab === 'quick-count' ? 'page' : undefined}
-            className={`min-h-[42px] px-2.5 sm:px-4 inline-flex items-center justify-center gap-1.5 text-xs sm:text-sm font-bold rounded-xl border transition-colors cursor-pointer ${
-              activeTab === 'quick-count'
-                ? 'bg-[#F75D08] text-white border-[#F75D08] shadow-xs'
-                : 'bg-neutral-50 dark:bg-neutral-900 text-neutral-700 dark:text-neutral-300 border-neutral-200 dark:border-neutral-800 hover:border-[#F75D08]'
-            }`}
-          >
-            <ScanBarcode className="w-4 h-4 shrink-0" aria-hidden="true" />
-            <span className="truncate">{strings.tabs.quickCount}</span>
-          </button>
+          {canViewQuickCount && (
+            <button
+              type="button"
+              onClick={() => onSelectTab('quick-count')}
+              aria-current={activeTab === 'quick-count' ? 'page' : undefined}
+              className={`min-h-[42px] px-2.5 sm:px-4 inline-flex items-center justify-center gap-1.5 text-xs sm:text-sm font-bold rounded-xl border transition-colors cursor-pointer ${
+                activeTab === 'quick-count'
+                  ? 'bg-[#F75D08] text-white border-[#F75D08] shadow-xs'
+                  : 'bg-neutral-50 dark:bg-neutral-900 text-neutral-700 dark:text-neutral-300 border-neutral-200 dark:border-neutral-800 hover:border-[#F75D08]'
+              }`}
+            >
+              <ScanBarcode className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span className="truncate">{strings.tabs.quickCount}</span>
+            </button>
+          )}
 
-          {isOwner && (
-            <>
-              <button
-                type="button"
-                onClick={() => onSelectTab('comparison')}
-                aria-current={activeTab === 'comparison' ? 'page' : undefined}
-                className={`min-h-[42px] px-2.5 sm:px-4 inline-flex items-center justify-center gap-1.5 text-xs sm:text-sm font-bold rounded-xl border transition-colors cursor-pointer ${
-                  activeTab === 'comparison'
-                    ? 'bg-[#F75D08] text-white border-[#F75D08] shadow-xs'
-                    : 'bg-neutral-50 dark:bg-neutral-900 text-neutral-700 dark:text-neutral-300 border-neutral-200 dark:border-neutral-800 hover:border-[#F75D08]'
-                }`}
-              >
-                <BarChart3 className="w-4 h-4 shrink-0" aria-hidden="true" />
-                <span className="truncate">{strings.tabs.comparison}</span>
-              </button>
+          {canViewComparison && (
+            <button
+              type="button"
+              onClick={() => onSelectTab('comparison')}
+              aria-current={activeTab === 'comparison' ? 'page' : undefined}
+              className={`min-h-[42px] px-2.5 sm:px-4 inline-flex items-center justify-center gap-1.5 text-xs sm:text-sm font-bold rounded-xl border transition-colors cursor-pointer ${
+                activeTab === 'comparison'
+                  ? 'bg-[#F75D08] text-white border-[#F75D08] shadow-xs'
+                  : 'bg-neutral-50 dark:bg-neutral-900 text-neutral-700 dark:text-neutral-300 border-neutral-200 dark:border-neutral-800 hover:border-[#F75D08]'
+              }`}
+            >
+              <BarChart3 className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span className="truncate">{strings.tabs.comparison}</span>
+            </button>
+          )}
 
-              <button
-                type="button"
-                onClick={() => onSelectTab('owner')}
-                aria-current={activeTab === 'owner' ? 'page' : undefined}
-                className={`min-h-[42px] px-2.5 sm:px-4 inline-flex items-center justify-center gap-1.5 text-xs sm:text-sm font-bold rounded-xl border transition-colors cursor-pointer ${
-                  activeTab === 'owner'
-                    ? 'bg-[#F75D08] text-white border-[#F75D08] shadow-xs'
-                    : 'bg-neutral-50 dark:bg-neutral-900 text-neutral-700 dark:text-neutral-300 border-neutral-200 dark:border-neutral-800 hover:border-[#F75D08]'
-                }`}
-              >
-                <Settings className="w-4 h-4 shrink-0" aria-hidden="true" />
-                <span className="truncate">{strings.tabs.ownerDashboard}</span>
-              </button>
-            </>
+          {canViewOwner && (
+            <button
+              type="button"
+              onClick={() => onSelectTab('owner')}
+              aria-current={activeTab === 'owner' ? 'page' : undefined}
+              className={`min-h-[42px] px-2.5 sm:px-4 inline-flex items-center justify-center gap-1.5 text-xs sm:text-sm font-bold rounded-xl border transition-colors cursor-pointer ${
+                activeTab === 'owner'
+                  ? 'bg-[#F75D08] text-white border-[#F75D08] shadow-xs'
+                  : 'bg-neutral-50 dark:bg-neutral-900 text-neutral-700 dark:text-neutral-300 border-neutral-200 dark:border-neutral-800 hover:border-[#F75D08]'
+              }`}
+            >
+              <Settings className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span className="truncate">{strings.tabs.ownerDashboard}</span>
+            </button>
           )}
         </nav>
       </div>

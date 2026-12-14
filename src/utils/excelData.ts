@@ -1,3 +1,4 @@
+import { BUILTIN_CATEGORIES, getCategoryLabel } from '../data/categories';
 import {
   CatalogItem,
   ComparisonRow,
@@ -16,29 +17,52 @@ import {
   unwrapBarcodeText,
   unwrapCellText,
 } from './excelHelper';
+import { sanitizeItemImageUrl } from './imageHelper';
+
+const formatPictureForExcelCell = (url?: string): string => {
+  const safe = sanitizeItemImageUrl(url);
+  return safe && safe.length <= 32000 ? safe : '';
+};
 
 export const UNIFIED_EXCEL_HEADERS: Record<Locale, string[]> = {
   ar: [
     'الباركود',
     'اسم الصنف',
     'الموقع / الرف',
+    'التصنيف',
     'كمية النظام',
     'الكمية المجردة',
     'الفرق',
     'المستخدم',
     'اسم المحل / العميل',
+    'صورة الصنف',
   ],
   en: [
     'Barcode',
     'Item Name',
     'Location / Shelf',
+    'Category',
     'System Qty',
     'Counted Qty',
     'Difference',
     'User',
     'Store / Client',
+    'Picture',
   ],
 };
+
+function normalizeParsedCategory(raw: string): string {
+  const clean = raw.trim();
+  if (!clean) return '';
+  const lower = clean.toLowerCase();
+  const matched = BUILTIN_CATEGORIES.find(
+    (c) =>
+      c.id.toLowerCase() === lower ||
+      c.nameAr.trim().toLowerCase() === lower ||
+      c.nameEn.trim().toLowerCase() === lower
+  );
+  return matched ? matched.id : clean;
+}
 
 function findBestHeaderIndex(
   headers: string[],
@@ -67,6 +91,9 @@ const isStoreHeaderCell = (h: string) =>
 const isUserHeaderCell = (h: string) =>
   /مستخدم|جارد|user|counter/.test(h);
 
+const isImageHeaderCell = (h: string) =>
+  /صوره|صورة|picture|image|photo|img/.test(h);
+
 const isCountedOrDiffHeaderCell = (h: string) =>
   /كميه مجروده|كميه مجرده|مجرود|مجرد|الكميه الفعليه|كميه فعليه|counted|actual|الفرق|فرق|difference|diff|variance/.test(
     h
@@ -87,25 +114,39 @@ function detectSystemStockColumns(rawRow: unknown[]) {
     (h) =>
       !isStoreHeaderCell(h) &&
       !isUserHeaderCell(h) &&
+      !isImageHeaderCell(h) &&
       /اسم الصنف|اسم المنتج|وصف الصنف|item name|product name/.test(h),
     (h) =>
       !isStoreHeaderCell(h) &&
       !isUserHeaderCell(h) &&
+      !isImageHeaderCell(h) &&
       /الصنف|المنتج|البيان|الوصف|name|item|product|title|description/.test(h),
   ]);
 
   const shelfCol = findBestHeaderIndex(headers, [
-    (h) => /الموقع|الرف|موقع|رف/.test(h),
-    (h) => /location|loc|shelf|aisle|rack|bin|warehouse|مكان|ممر|مستودع/.test(h),
+    (h) => !isImageHeaderCell(h) && /الموقع|الرف|موقع|رف/.test(h),
+    (h) =>
+      !isImageHeaderCell(h) &&
+      /location|loc|shelf|aisle|rack|bin|warehouse|مكان|ممر|مستودع/.test(h),
   ]);
 
   const categoryCol = findBestHeaderIndex(headers, [
-    (h) => /التصنيف|تصنيف|فئه|الفئه|قسم|القسم|category|cat|group|dept/.test(h),
+    (h) =>
+      !isImageHeaderCell(h) &&
+      /التصنيف|تصنيف|فئه|الفئه|قسم|القسم|category|cat|group|dept/.test(h),
   ]);
 
   const storeCol = findBestHeaderIndex(headers, [
-    (h) => /^(اسم المحل|اسم العميل|المحل|العميل|الجلسه|الصيدليه|الفرع|store|client|store name|client name|branch|session)$/.test(h),
+    (h) =>
+      /^(اسم المحل|اسم العميل|المحل|العميل|الجلسه|الصيدليه|الفرع|store|client|store name|client name|branch|session)$/.test(
+        h
+      ),
     (h) => isStoreHeaderCell(h),
+  ]);
+
+  const imageCol = findBestHeaderIndex(headers, [
+    (h) => /^(صوره الصنف|صورة الصنف|الصوره|صورة|picture|image|photo|img)$/.test(h),
+    (h) => isImageHeaderCell(h),
   ]);
 
   const qtyCol = findBestHeaderIndex(headers, [
@@ -113,6 +154,7 @@ function detectSystemStockColumns(rawRow: unknown[]) {
       !isCountedOrDiffHeaderCell(h) &&
       !isStoreHeaderCell(h) &&
       !isUserHeaderCell(h) &&
+      !isImageHeaderCell(h) &&
       /كميه النظام|كميه نظام|الكميه السابقه|كميه سابقه|رصيد النظام|الرصيد السابق|مخزون النظام|الكميه الدفتريه|كميه دفتريه|رصيد دفتري|قبل الجرد|جرد النظام|system qty|system quantity|systemqty|systemquantity|sys qty|sysqty|prev qty|previous qty|system stock|book qty|opening stock|opening qty|expected qty/.test(
         h
       ),
@@ -120,6 +162,7 @@ function detectSystemStockColumns(rawRow: unknown[]) {
       !isCountedOrDiffHeaderCell(h) &&
       !isStoreHeaderCell(h) &&
       !isUserHeaderCell(h) &&
+      !isImageHeaderCell(h) &&
       /النظام|نظام|السابق|سابقه|دفتري|مخزون|system|previous|prev|book|opening|expected|on hand|onhand/.test(
         h
       ),
@@ -127,6 +170,7 @@ function detectSystemStockColumns(rawRow: unknown[]) {
       !isCountedOrDiffHeaderCell(h) &&
       !isStoreHeaderCell(h) &&
       !isUserHeaderCell(h) &&
+      !isImageHeaderCell(h) &&
       /^(الكميه|كميه|العدد|عدد|الرصيد|رصيد|المتوفر|متوفر|المتاح|الموجود|qty|quantity|balance|stock|available|avail|count|pcs|units)$/.test(
         h
       ),
@@ -134,6 +178,7 @@ function detectSystemStockColumns(rawRow: unknown[]) {
       !isCountedOrDiffHeaderCell(h) &&
       !isStoreHeaderCell(h) &&
       !isUserHeaderCell(h) &&
+      !isImageHeaderCell(h) &&
       /الكميه|كميه|العدد|عدد|الرصيد|رصيد|متوفر|المتوفر|المتاح|الموجود|qty|quantity|balance|stock|available|avail|count/.test(
         h
       ),
@@ -145,7 +190,8 @@ function detectSystemStockColumns(rawRow: unknown[]) {
     (nameCol !== -1 ? 2 : 0) +
     (shelfCol !== -1 ? 1 : 0) +
     (storeCol !== -1 ? 1 : 0) +
-    (categoryCol !== -1 ? 1 : 0);
+    (categoryCol !== -1 ? 1 : 0) +
+    (imageCol !== -1 ? 1 : 0);
 
   return {
     headers,
@@ -154,6 +200,7 @@ function detectSystemStockColumns(rawRow: unknown[]) {
     shelfCol,
     categoryCol,
     storeCol,
+    imageCol,
     qtyCol,
     score,
   };
@@ -191,6 +238,7 @@ export async function parseSystemStockExcelWithStores(
   let rShelf = bestCols.shelfCol;
   const rCategory = bestCols.categoryCol;
   const rStore = bestCols.storeCol;
+  const rImage = bestCols.imageCol;
   let rQty = bestCols.qtyCol;
 
   if (!hasHeader) {
@@ -233,8 +281,10 @@ export async function parseSystemStockExcelWithStores(
     const systemQty = Number.isNaN(parsedQty) ? 0 : parsedQty;
     const name = rName >= 0 ? unwrapCellText(row[rName]) : '';
     const shelf = rShelf >= 0 ? unwrapCellText(row[rShelf]).slice(0, 80) : '';
-    const category = rCategory >= 0 ? unwrapCellText(row[rCategory]).slice(0, 80) : '';
+    const category =
+      rCategory >= 0 ? normalizeParsedCategory(unwrapCellText(row[rCategory]).slice(0, 80)) : '';
     const storeName = rStore >= 0 ? unwrapCellText(row[rStore]).slice(0, 140) : '';
+    const imageUrl = rImage >= 0 ? sanitizeItemImageUrl(unwrapCellText(row[rImage])) : '';
 
     const normalizedStoreKey = storeName.trim().replace(/\s+/g, ' ').toLowerCase();
     const normalizedShelfKey = shelf.trim().replace(/\s+/g, ' ').toLowerCase();
@@ -247,12 +297,14 @@ export async function parseSystemStockExcelWithStores(
         shelf: shelf.trim(),
         category,
         systemQty,
+        ...(imageUrl ? { imageUrl } : {}),
         ...(storeName.trim() ? { storeName: storeName.trim() } : {}),
       });
     } else {
       existing.systemQty += systemQty;
       if (!existing.name && name) existing.name = name;
       if (!existing.category && category) existing.category = category;
+      if (!existing.imageUrl && imageUrl) existing.imageUrl = imageUrl;
     }
   }
 
@@ -279,11 +331,13 @@ export async function parseSystemStockExcel(file: File): Promise<SystemStockItem
         shelf: row.shelf,
         category: row.category,
         systemQty: Number(row.systemQty) || 0,
+        ...(row.imageUrl ? { imageUrl: row.imageUrl } : {}),
       });
     } else {
       existing.systemQty += Number(row.systemQty) || 0;
       if (!existing.name && row.name) existing.name = row.name;
       if (!existing.category && row.category) existing.category = row.category;
+      if (!existing.imageUrl && row.imageUrl) existing.imageUrl = row.imageUrl;
     }
   }
   return Array.from(map.values());
@@ -298,18 +352,18 @@ export function downloadSampleSystemStockExcel(
   const sampleRows: Array<Array<string | number>> =
     locale === 'ar'
       ? [
-          ['5000167079012', 'بنادول أدفانس أزرق 500 ملغ (24 قرص)', 'الرف 1', 12, '', '', '', storeName],
-          ['5000167079012', 'بنادول أدفانس أزرق 500 ملغ (24 قرص)', 'مستودع خلفي B1', 24, '', '', '', storeName],
-          ['5000167079210', 'بنادول للأطفال شراب 120 مل', 'الرف 3', 8, '', '', '', storeName],
-          ['6281001004047', 'حليب أطفال المرحلة 1 (400 جم)', 'رف الألبان', 6, '', '', '', storeName],
-          ['25452728', 'منتج مستهلك قياسي (25452728)', 'B-2', 15, '', '', '', storeName],
+          ['5000167079012', 'بنادول أدفانس أزرق 500 ملغ (24 قرص)', 'الرف 1', 'أدوية', 12, '', '', '', storeName, ''],
+          ['5000167079012', 'بنادول أدفانس أزرق 500 ملغ (24 قرص)', 'مستودع خلفي B1', 'أدوية', 24, '', '', '', storeName, ''],
+          ['5000167079210', 'بنادول للأطفال شراب 120 مل', 'الرف 3', 'أدوية', 8, '', '', '', storeName, ''],
+          ['6281001004047', 'حليب أطفال المرحلة 1 (400 جم)', 'رف الألبان', 'ألبان ومبردات', 6, '', '', '', storeName, ''],
+          ['25452728', 'منتج مستهلك قياسي (25452728)', 'B-2', 'أخرى', 15, '', '', '', storeName, ''],
         ]
       : [
-          ['5000167079012', 'Panadol Advance 500mg 24 Tabs', 'Shelf 1', 12, '', '', '', storeName],
-          ['5000167079012', 'Panadol Advance 500mg 24 Tabs', 'Backstore B1', 24, '', '', '', storeName],
-          ['5000167079210', 'Panadol Children Infant Suspension 120ml', 'Shelf 3', 8, '', '', '', storeName],
-          ['6281001004047', 'Infant Formula Stage 1 (400g)', 'Dairy Shelf', 6, '', '', '', storeName],
-          ['25452728', 'Standard Retail SKU (25452728)', 'B-2', 15, '', '', '', storeName],
+          ['5000167079012', 'Panadol Advance 500mg 24 Tabs', 'Shelf 1', 'Pharmacy', 12, '', '', '', storeName, ''],
+          ['5000167079012', 'Panadol Advance 500mg 24 Tabs', 'Backstore B1', 'Pharmacy', 24, '', '', '', storeName, ''],
+          ['5000167079210', 'Panadol Children Infant Suspension 120ml', 'Shelf 3', 'Pharmacy', 8, '', '', '', storeName, ''],
+          ['6281001004047', 'Infant Formula Stage 1 (400g)', 'Dairy Shelf', 'Dairy & Chilled', 6, '', '', '', storeName, ''],
+          ['25452728', 'Standard Retail SKU (25452728)', 'B-2', 'Other', 15, '', '', '', storeName, ''],
         ];
 
   downloadExcelWorkbook({
@@ -346,14 +400,18 @@ export async function parseCatalogExcel(file: File): Promise<CatalogItem[]> {
   const genericNameCol = headers.findIndex(
     (h) =>
       !isStoreHeader(h) &&
+      !isImageHeaderCell(h) &&
       /name|item|product|title|اسم الصنف|اسم|الصنف|المنتج/.test(h)
   );
-  const categoryCol = headers.findIndex((h) =>
-    /category|cat|group|تصنيف|التصنيف|فئه|الفئه/.test(h)
+  const categoryCol = headers.findIndex(
+    (h) => !isImageHeaderCell(h) && /category|cat|group|تصنيف|التصنيف|فئه|الفئه/.test(h)
   );
-  const shelfCol = headers.findIndex((h) =>
-    /location|loc|shelf|aisle|rack|bin|الموقع|موقع|الرف|رف|مكان/.test(h)
+  const shelfCol = headers.findIndex(
+    (h) =>
+      !isImageHeaderCell(h) &&
+      /location|loc|shelf|aisle|rack|bin|الموقع|موقع|الرف|رف|مكان/.test(h)
   );
+  const imageCol = headers.findIndex((h) => isImageHeaderCell(h));
 
   const hasHeader = barcodeCol !== -1 || nameArCol !== -1 || genericNameCol !== -1;
   const startIdx = hasHeader ? 1 : 0;
@@ -376,6 +434,7 @@ export async function parseCatalogExcel(file: File): Promise<CatalogItem[]> {
 
     const category = categoryCol >= 0 ? unwrapCellText(row[categoryCol]) || 'other' : 'other';
     const shelf = shelfCol >= 0 ? unwrapCellText(row[shelfCol]).slice(0, 80) : '';
+    const imageUrl = imageCol >= 0 ? sanitizeItemImageUrl(unwrapCellText(row[imageCol])) : '';
 
     map.set(barcode, {
       barcode,
@@ -383,6 +442,7 @@ export async function parseCatalogExcel(file: File): Promise<CatalogItem[]> {
       nameEn,
       category,
       shelf,
+      ...(imageUrl ? { imageUrl } : {}),
       source: 'imported',
       updatedAt: now,
     });
@@ -394,8 +454,8 @@ export async function parseCatalogExcel(file: File): Promise<CatalogItem[]> {
 export function exportCatalogExcel(items: CatalogItem[], locale: Locale): void {
   const headers =
     locale === 'ar'
-      ? ['الباركود', 'الاسم بالعربي', 'الاسم بالإنجليزي', 'الموقع / الرف', 'التصنيف']
-      : ['Barcode', 'Arabic Name', 'English Name', 'Location / Shelf', 'Category'];
+      ? ['الباركود', 'الاسم بالعربي', 'الاسم بالإنجليزي', 'الموقع / الرف', 'التصنيف', 'صورة الصنف']
+      : ['Barcode', 'Arabic Name', 'English Name', 'Location / Shelf', 'Category', 'Picture'];
 
   const rows: Array<Array<string | number>> = [
     headers,
@@ -405,6 +465,7 @@ export function exportCatalogExcel(items: CatalogItem[], locale: Locale): void {
       item.nameEn,
       item.shelf || '',
       item.category || 'other',
+      formatPictureForExcelCell(item.imageUrl),
     ]),
   ];
 
@@ -459,6 +520,7 @@ export function exportQuickCountExcel(params: {
     systemStock = [],
     systemStockBySession,
     storeNameBySession,
+    categories = BUILTIN_CATEGORIES,
     locale,
     userFilterName,
   } = params;
@@ -504,11 +566,13 @@ export function exportQuickCountExcel(params: {
         unwrapBarcodeText(item.barcode),
         item.name || (locale === 'ar' ? 'صنف غير مسمى' : 'Unnamed Item'),
         item.shelf || '',
+        getCategoryLabel(item.category || 'other', categories, locale),
         systemQty,
         exportedQty,
         difference,
         userLabel,
         rowStoreName,
+        formatPictureForExcelCell(item.imageUrl),
       ];
     }),
   ];
@@ -531,7 +595,13 @@ export function exportComparisonExcel(params: {
   locale: Locale;
   isAllStores?: boolean;
 }): void {
-  const { storeName, rows, locale, isAllStores = false } = params;
+  const {
+    storeName,
+    rows,
+    categories = BUILTIN_CATEGORIES,
+    locale,
+    isAllStores = false,
+  } = params;
   if (rows.length === 0) return;
 
   const mainHeaders = [
@@ -546,11 +616,13 @@ export function exportComparisonExcel(params: {
       unwrapBarcodeText(r.barcode),
       r.name,
       r.shelf || '',
+      getCategoryLabel(r.category || 'other', categories, locale),
       Number(r.systemQty) || 0,
       Number(r.countedQty) || 0,
       Number(r.difference) || 0,
       r.usersLabel || '',
       r.storeName || storeName || '',
+      formatPictureForExcelCell(r.imageUrl),
       r.matched ? (locale === 'ar' ? 'نعم' : 'Yes') : locale === 'ar' ? 'لا' : 'No',
       r.notes || '',
     ]),

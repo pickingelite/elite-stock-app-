@@ -1,11 +1,28 @@
 export type Locale = 'ar' | 'en';
 export type ThemeMode = 'light' | 'dark';
-export type UserRole = 'owner' | 'counter';
+export type UserRole = 'owner' | 'supervisor' | 'viewer' | 'counter';
 export type AppTab = 'quick-count' | 'comparison' | 'owner';
 export type UnknownItemMode = 'skip-name' | 'prompt-name';
 export type SessionStatus = 'active' | 'archived';
 
 export type UserLocationMode = 'unrestricted' | 'restricted';
+
+export interface UserPermissions {
+  viewQuickCount: boolean;
+  viewComparison: boolean;
+  viewOwnerDashboard: boolean;
+  viewSystemQty: boolean;
+  canCountItems: boolean;
+  canEditDeleteCounts: boolean;
+  canUploadExcel: boolean;
+  canReviewComparison: boolean;
+  canDeleteComparisonRows: boolean;
+  canExportReports: boolean;
+  canManageSessions: boolean;
+  canCancelSessions: boolean;
+  canManageTeam: boolean;
+  canManageCatalog: boolean;
+}
 
 export interface AppUser {
   id: string;
@@ -18,6 +35,7 @@ export interface AppUser {
   locationMode?: UserLocationMode;
   assignedShelves?: string[];
   canUploadExcel?: boolean;
+  permissions?: Partial<UserPermissions>;
   email?: string;
   authUid?: string;
   isBootstrappedOwner?: boolean;
@@ -30,6 +48,8 @@ export interface OwnerInvite {
   displayName: string;
   role: UserRole;
   isActive: boolean;
+  permissions?: Partial<UserPermissions>;
+  provisionedUid?: string;
   addedByUid?: string;
   createdAt?: number;
   updatedAt?: number;
@@ -49,6 +69,7 @@ export interface CatalogItem {
   nameEn: string;
   category: string;
   shelf?: string;
+  imageUrl?: string;
   source: 'imported' | 'learned';
   updatedAt: number;
 }
@@ -89,6 +110,7 @@ export interface CountedItem {
   countedByName: string;
   deviceUid?: string;
   userBreakdown: Record<string, number>;
+  imageUrl?: string;
   updatedAt: number;
 }
 
@@ -98,6 +120,7 @@ export interface SystemStockItem {
   shelf: string;
   category?: string;
   systemQty: number;
+  imageUrl?: string;
 }
 
 export interface UserSystemStockDataset {
@@ -151,6 +174,7 @@ export interface ComparisonRow {
   matchedByName?: string;
   matchedAt?: number;
   notes?: string;
+  imageUrl?: string;
   updatedAt: number;
 }
 
@@ -166,6 +190,7 @@ export interface OutboxMutation {
     | 'upsert-system-stock'
     | 'upsert-user-system-stock'
     | 'upsert-comparison-review'
+    | 'delete-comparison-review'
     | 'upsert-notification'
     | 'mark-notification-read'
     | 'upsert-catalog'

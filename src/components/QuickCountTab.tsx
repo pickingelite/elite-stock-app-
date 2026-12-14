@@ -4,14 +4,19 @@ import {
   Calendar,
   Camera,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Download,
+  Eye,
   FileSpreadsheet,
+  ImagePlus,
   Lock,
   MapPin,
   Minus,
   PackageCheck,
   Plus,
   RotateCcw,
+  ScanBarcode,
   Search,
   Store,
   Tag,
@@ -41,6 +46,8 @@ import {
   parseSystemStockExcel,
 } from '../utils/excelData';
 import { expandBarcodeCandidates, parseGs1Barcode } from '../utils/gs1';
+import { compressImageFileToDataUrl, sanitizeItemImageUrl } from '../utils/imageHelper';
+import { resolveUserPermissions } from '../utils/permissions';
 import {
   extractUniqueShelves,
   mergeSessionSystemStocks,
@@ -70,6 +77,7 @@ interface QuickCountTabProps {
   userSystemStocks?: Record<string, UserSystemStockDataset>;
   onUploadSystemStock: (items: SystemStockItem[], fileName: string) => void;
   onUploadMySystemStock?: (items: SystemStockItem[], fileName: string) => void;
+  onUpdateSystemItemImage?: (barcode: string, shelf: string, imageUrl: string) => void;
   onUpsertCountedItem: (item: CountedItem, learnedCatalog?: CatalogItem) => void;
   onDeleteCountedItem: (itemId: string, sessionId?: string) => void;
   onDeleteCountedItemsBatch?: (
@@ -132,6 +140,7 @@ export function QuickCountTab({
   userSystemStocks = {},
   onUploadSystemStock,
   onUploadMySystemStock,
+  onUpdateSystemItemImage,
   onUpsertCountedItem,
   onDeleteCountedItem,
   onDeleteCountedItemsBatch,
@@ -139,8 +148,21 @@ export function QuickCountTab({
   onNotify,
 }: QuickCountTabProps) {
   const qc = strings.quickCount;
+  const perms = useMemo(() => resolveUserPermissions(currentUser), [currentUser]);
   const isOwner = currentUser.role === 'owner';
+  const isSupervisor = currentUser.role === 'supervisor';
+  const isViewer = currentUser.role === 'viewer';
+  const isCounter = currentUser.role === 'counter';
+  const canCount = perms.canCountItems;
+  const canEditCounts = perms.canEditDeleteCounts;
+  const canViewSystemQty = perms.viewSystemQty;
+  const canExportExcel = perms.canExportReports;
+  const canViewAllUsers =
+    isOwner || isSupervisor || isViewer || perms.viewComparison || perms.viewOwnerDashboard;
+  const canEditAllUsers =
+    (isOwner || isSupervisor || perms.viewOwnerDashboard) && canEditCounts;
   const isArchived = activeSession?.status === 'archived';
+  const ITEMS_PER_PAGE = 50;
 
   const barcodeInputRef = useRef<HTMLInputElement | null>(null);
   const preStockUploadRef = useRef<HTMLInputElement | null>(null);
@@ -158,6 +180,7 @@ export function QuickCountTab({
   );
   const [entryExpiry, setEntryExpiry] = useState('');
   const [entryQty, setEntryQty] = useState<number>(1);
+  const [entryImageUrl, setEntryImageUrl] = useState('');
 
   const [dedicatedSearch, setDedicatedSearch] = useState('');
   const [dedicatedShelfFilter, setDedicatedShelfFilter] = useState('ALL');
@@ -170,9 +193,14 @@ export function QuickCountTab({
   const [newChecklistName, setNewChecklistName] = useState('');
   const [newChecklistShelf, setNewChecklistShelf] = useState('');
   const [newChecklistQty, setNewChecklistQty] = useState<number>(1);
+  const [newChecklistImageUrl, setNewChecklistImageUrl] = useState('');
+  const [previewImageUrl, setPreviewImageUrl] = useState<string | null>(null);
   const [isSubmittingStocktake, setIsSubmittingStocktake] = useState(false);
+  const [showCompleteConfirmModal, setShowCompleteConfirmModal] = useState(false);
+  const [checklistPage, setChecklistPage] = useState(1);
+  const [recordsPage, setRecordsPage] = useState(1);
   const [lastCompletedAt, setLastCompletedAt] = useState<number | null>(() =>
-    !isOwner && activeSession?.id
+    isCounter && activeSession?.id
       ? loadBatchCompletedAt(activeSession.id, currentUser.id)
       : null
   );
@@ -185,6 +213,7 @@ export function QuickCountTab({
     pendingCategory: string;
     pendingExpiry: string;
     pendingBatch: string;
+    pendingImageUrl?: string;
     addQty: number;
     learnedCatalog?: CatalogItem;
   } | null>(null);
@@ -195,7 +224,7 @@ export function QuickCountTab({
   const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
   const [scopeFilter, setScopeFilter] = useState<
     { type: 'all' } | { type: 'mine' } | { type: 'user'; userName: string }
-  >(isOwner ? { type: 'all' } : { type: 'mine' });
+  >(canViewAllUsers ? { type: 'all' } : { type: 'mine' });
   const [searchQuery, setSearchQuery] = useState('');
 
   const liveAccount = useMemo(
@@ -204,13 +233,17 @@ export function QuickCountTab({
   );
 
   const canCounterUploadExcel = isOwner
-    ? true
-    : Boolean(
-        activeSession?.userUploadExcelMap?.[currentUser.id] ??
-          liveAccount?.canUploadExcel ??
-          currentUser.canUploadExcel ??
-          false
-      );
+    ? perms.canUploadExcel
+    : isCounter
+      ? Boolean(
+          activeSession?.userUploadExcelMap?.[currentUser.id] ??
+            liveAccount?.permissions?.canUploadExcel ??
+            currentUser.permissions?.canUploadExcel ??
+            liveAccount?.canUploadExcel ??
+            currentUser.canUploadExcel ??
+            false
+        )
+      : perms.canUploadExcel;
 
   const { locationMode: userLocationMode, shelves: userAssignedShelves } = useMemo(
     () => resolveUserAssignedShelves(currentUser, activeSession, teamAccounts),
@@ -218,11 +251,11 @@ export function QuickCountTab({
   );
 
   const hasRestrictedShelves =
-    !isOwner && userLocationMode === 'restricted' && userAssignedShelves.length > 0;
+    isCounter && userLocationMode === 'restricted' && userAssignedShelves.length > 0;
 
   const dedicatedDataset = useMemo(
-    () => (isOwner ? null : resolveUserDedicatedStock(currentUser, userSystemStocks)),
-    [isOwner, currentUser, userSystemStocks]
+    () => (isCounter ? resolveUserDedicatedStock(currentUser, userSystemStocks) : null),
+    [isCounter, currentUser, userSystemStocks]
   );
   const hasDedicatedExcel = Boolean(dedicatedDataset && dedicatedDataset.items.length > 0);
 
@@ -230,9 +263,9 @@ export function QuickCountTab({
     dedicatedDataset?.uploadedAtMs || 0,
     systemUploadedAtMs || 0
   );
-  const batchCutoffMs = !isOwner ? lastCompletedAt : null;
+  const batchCutoffMs = isCounter ? lastCompletedAt : null;
   const isAwaitingNewExcel =
-    !isOwner &&
+    isCounter &&
     lastCompletedAt !== null &&
     latestExcelUploadedAt <= lastCompletedAt;
 
@@ -264,16 +297,22 @@ export function QuickCountTab({
     setNewChecklistBarcode('');
     setNewChecklistName('');
     setNewChecklistQty(1);
+    setNewChecklistImageUrl('');
+    setEntryImageUrl('');
+    setPreviewImageUrl(null);
     setConfirmClearRecords(false);
+    setShowCompleteConfirmModal(false);
+    setChecklistPage(1);
+    setRecordsPage(1);
     setLastCompletedAt(
-      !isOwner && activeSession?.id
+      isCounter && activeSession?.id
         ? loadBatchCompletedAt(activeSession.id, currentUser.id)
         : null
     );
     if (activeSession?.id) {
       setRecordSessionFilter(activeSession.id);
     }
-  }, [activeSession?.id, activeSession?.defaultCategory, isOwner, currentUser.id]);
+  }, [activeSession?.id, activeSession?.defaultCategory, isCounter, currentUser.id]);
 
   useEffect(() => {
     if (lookup.mode === 'idle') {
@@ -282,15 +321,16 @@ export function QuickCountTab({
   }, [activeAssignedShelf, lookup.mode]);
 
   const mergedOwnerSystemStock = useMemo(
-    () => (isOwner ? mergeSessionSystemStocks(systemStock, userSystemStocks) : []),
-    [isOwner, systemStock, userSystemStocks]
+    () =>
+      canViewAllUsers ? mergeSessionSystemStocks(systemStock, userSystemStocks) : [],
+    [canViewAllUsers, systemStock, userSystemStocks]
   );
 
   const effectiveSystemStockSource = useMemo(() => {
-    if (isOwner) return mergedOwnerSystemStock;
+    if (canViewAllUsers) return mergedOwnerSystemStock;
     if (hasDedicatedExcel && dedicatedDataset) return dedicatedDataset.items;
     return systemStock;
-  }, [isOwner, mergedOwnerSystemStock, hasDedicatedExcel, dedicatedDataset, systemStock]);
+  }, [canViewAllUsers, mergedOwnerSystemStock, hasDedicatedExcel, dedicatedDataset, systemStock]);
 
   useEffect(() => {
     setDedicatedShelfFilter('ALL');
@@ -315,7 +355,7 @@ export function QuickCountTab({
   }, [effectiveSystemStockSource]);
 
   const performLookup = async (rawCode: string, fromCamera = false) => {
-    if (!activeSession || isArchived || isAwaitingNewExcel) return;
+    if (!activeSession || isArchived || isAwaitingNewExcel || !canCount) return;
     const parsed = parseGs1Barcode(rawCode);
     const candidates = expandBarcodeCandidates(parsed.barcode || rawCode);
     const primaryCode = candidates[0] ?? rawCode.trim();
@@ -363,6 +403,7 @@ export function QuickCountTab({
       const itemName = preMatches[0].name || catalogName || '';
       setEntryName(itemName);
       setEntryShelf(activeAssignedShelf);
+      setEntryImageUrl(sanitizeItemImageUrl(preMatches[0].imageUrl || catalogHit?.imageUrl));
       setLookup({
         mode: 'single',
         barcode: preMatches[0].barcode,
@@ -394,6 +435,7 @@ export function QuickCountTab({
         : hit.shelf || catalogHit?.shelf || '';
       setEntryName(itemName);
       setEntryShelf(shelfVal);
+      setEntryImageUrl(sanitizeItemImageUrl(hit.imageUrl || catalogHit?.imageUrl));
       setLookup({
         mode: 'single',
         barcode: hit.barcode,
@@ -416,6 +458,11 @@ export function QuickCountTab({
       playScanBeep();
       setEntryName(scopedPreMatches[0].name || catalogName || '');
       setEntryShelf(hasRestrictedShelves ? activeAssignedShelf : '');
+      setEntryImageUrl(
+        sanitizeItemImageUrl(
+          scopedPreMatches.find((m) => m.imageUrl)?.imageUrl || catalogHit?.imageUrl
+        )
+      );
       setLookup({
         mode: 'multi',
         barcode: scopedPreMatches[0].barcode,
@@ -439,6 +486,7 @@ export function QuickCountTab({
       const shelfVal = hasRestrictedShelves ? activeAssignedShelf : catalogHit.shelf || '';
       setEntryName(catalogName);
       setEntryShelf(shelfVal);
+      setEntryImageUrl(sanitizeItemImageUrl(catalogHit.imageUrl));
       setLookup({
         mode: 'single',
         barcode: catalogHit.barcode,
@@ -477,6 +525,7 @@ export function QuickCountTab({
         setEntryName(hit.name);
         setEntryShelf(activeAssignedShelf);
         setEntryCategory(hit.category || activeSession.defaultCategory || 'other');
+        setEntryImageUrl(sanitizeItemImageUrl(hit.imageUrl));
         setLookup({
           mode: 'single',
           barcode: hit.barcode,
@@ -500,6 +549,7 @@ export function QuickCountTab({
         setEntryName(hit.name);
         setEntryShelf(shelfVal);
         setEntryCategory(hit.category || activeSession.defaultCategory || 'other');
+        setEntryImageUrl(sanitizeItemImageUrl(hit.imageUrl));
         setLookup({
           mode: 'single',
           barcode: hit.barcode,
@@ -520,6 +570,9 @@ export function QuickCountTab({
           playScanBeep();
           setEntryName(sameBarcodeHits[0].name);
           setEntryShelf(hasRestrictedShelves ? activeAssignedShelf : '');
+          setEntryImageUrl(
+            sanitizeItemImageUrl(sameBarcodeHits.find((m) => m.imageUrl)?.imageUrl)
+          );
           setLookup({
             mode: 'multi',
             barcode: firstBarcode,
@@ -546,6 +599,7 @@ export function QuickCountTab({
           setEntryName(hitName);
           setEntryShelf(shelfVal);
           setEntryCategory(hit.category || activeSession.defaultCategory || 'other');
+          setEntryImageUrl(sanitizeItemImageUrl(hit.imageUrl));
           setLookup({
             mode: 'single',
             barcode: hit.barcode,
@@ -566,6 +620,10 @@ export function QuickCountTab({
     playDuplicateBeep();
     setEntryName('');
     setEntryShelf(hasRestrictedShelves ? activeAssignedShelf : '');
+    const countedImgMatch = countedItems.find(
+      (c) => c.barcode.trim() === primaryCode.trim() && sanitizeItemImageUrl(c.imageUrl)
+    );
+    setEntryImageUrl(sanitizeItemImageUrl(countedImgMatch?.imageUrl));
     setLookup({
       mode: 'unknown',
       barcode: primaryCode,
@@ -587,7 +645,15 @@ export function QuickCountTab({
     let lastTime = 0;
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (cameraOpen || duplicateCandidate || !activeSession || isArchived || isAwaitingNewExcel) {
+      if (
+        cameraOpen ||
+        duplicateCandidate ||
+        !activeSession ||
+        isArchived ||
+        isAwaitingNewExcel ||
+        !canCount ||
+        showCompleteConfirmModal
+      ) {
         return;
       }
       const target = e.target as HTMLElement | null;
@@ -618,7 +684,15 @@ export function QuickCountTab({
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [cameraOpen, duplicateCandidate, activeSession, isArchived]);
+  }, [
+    cameraOpen,
+    duplicateCandidate,
+    activeSession,
+    isArchived,
+    isAwaitingNewExcel,
+    canCount,
+    showCompleteConfirmModal,
+  ]);
 
   const handleUploadPreStock = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -677,6 +751,19 @@ export function QuickCountTab({
     void performLookup(barcodeInput, false);
   };
 
+  const handlePickCompressedImage = async (
+    file: File | undefined,
+    onSuccess: (dataUrl: string) => void
+  ) => {
+    if (!file) return;
+    try {
+      const dataUrl = await compressImageFileToDataUrl(file);
+      onSuccess(dataUrl);
+    } catch {
+      onNotify(strings.picture.compressError, 'error');
+    }
+  };
+
   const canSaveActiveLookup =
     lookup.mode === 'single' ||
     (lookup.mode === 'multi' && lookup.selected !== null) ||
@@ -684,7 +771,7 @@ export function QuickCountTab({
 
   const handleSaveCount = (e: FormEvent) => {
     e.preventDefault();
-    if (!activeSession || isArchived || !canSaveActiveLookup) return;
+    if (!activeSession || isArchived || !canCount || !canSaveActiveLookup) return;
 
     const barcode =
       lookup.mode === 'multi' && lookup.selected
@@ -701,6 +788,7 @@ export function QuickCountTab({
     const finalShelf = hasRestrictedShelves ? rawShelf || activeAssignedShelf : rawShelf;
     const finalExpiry = entryExpiry.trim();
     const finalBatch = lookup.batchNumber || '';
+    const finalImageUrl = sanitizeItemImageUrl(entryImageUrl);
     const qty = Math.max(0, Math.round(Number(entryQty) || 0));
 
     if (activeSession.requireExpiryDate && !finalExpiry) {
@@ -731,10 +819,19 @@ export function QuickCountTab({
             nameEn: finalName,
             category: entryCategory || activeSession.defaultCategory || 'other',
             shelf: finalShelf,
+            ...(finalImageUrl ? { imageUrl: finalImageUrl } : {}),
             source: 'learned',
             updatedAt: Date.now(),
           }
         : undefined;
+
+    if (
+      finalImageUrl &&
+      onUpdateSystemItemImage &&
+      ((lookup.mode === 'single' && lookup.fromPreStock) || lookup.mode === 'multi')
+    ) {
+      onUpdateSystemItemImage(barcode, finalShelf, finalImageUrl);
+    }
 
     // Check duplicate strictly within the current user's active round counted items
     const shelfKey = finalShelf.trim().toLowerCase();
@@ -758,6 +855,7 @@ export function QuickCountTab({
         pendingCategory: entryCategory || existing.category,
         pendingExpiry: finalExpiry,
         pendingBatch: finalBatch,
+        pendingImageUrl: finalImageUrl,
         addQty: qty,
         learnedCatalog,
       });
@@ -779,6 +877,7 @@ export function QuickCountTab({
       countedByName: currentUser.name,
       deviceUid: currentUser.authUid || currentUser.id,
       userBreakdown: { [currentUser.name]: qty },
+      imageUrl: finalImageUrl,
       updatedAt: Date.now(),
     };
 
@@ -794,12 +893,14 @@ export function QuickCountTab({
     setEntryShelf(activeAssignedShelf || '');
     setEntryExpiry('');
     setEntryQty(1);
+    setEntryImageUrl('');
     barcodeInputRef.current?.focus();
   };
 
   const handleConfirmDuplicateAdd = (addQty: number) => {
     if (!duplicateCandidate) return;
-    const { existing, pendingName, pendingShelf, learnedCatalog } = duplicateCandidate;
+    const { existing, pendingName, pendingShelf, pendingImageUrl, learnedCatalog } =
+      duplicateCandidate;
     const nextQty = existing.quantity + addQty;
     const prevUserQty = existing.userBreakdown?.[currentUser.name] || 0;
     const updated: CountedItem = {
@@ -807,6 +908,7 @@ export function QuickCountTab({
       storeName: activeSession?.clientName || existing.storeName || '',
       name: pendingName || existing.name,
       shelf: pendingShelf || existing.shelf || '',
+      imageUrl: sanitizeItemImageUrl(pendingImageUrl || existing.imageUrl),
       quantity: nextQty,
       countedById: currentUser.id,
       countedByName: currentUser.name,
@@ -849,6 +951,7 @@ export function QuickCountTab({
     nextQty: number,
     filterUser?: string
   ) => {
+    if (!canEditCounts) return;
     const safeQty = Math.max(0, Math.round(Number(nextQty) || 0));
     const currentBreakdown = { ...(item.userBreakdown || {}) };
     const entries = Object.entries(currentBreakdown).filter(([, q]) => q > 0);
@@ -899,7 +1002,8 @@ export function QuickCountTab({
     qty: number,
     existingItem: CountedItem | undefined
   ) => {
-    if (!activeSession || isArchived) return;
+    if (!activeSession || isArchived || !canCount) return;
+    if (existingItem && !canEditCounts) return;
     const safeQty = Math.max(0, Math.round(Number(qty) || 0));
     const effectiveShelf =
       (sysRow.shelf || '').trim() || (hasRestrictedShelves ? activeAssignedShelf : '');
@@ -915,6 +1019,7 @@ export function QuickCountTab({
         storeName: activeSession.clientName,
         name: sysRow.name || existingItem.name,
         shelf: effectiveShelf || existingItem.shelf || '',
+        imageUrl: sanitizeItemImageUrl(existingItem.imageUrl || sysRow.imageUrl),
         quantity: safeQty,
         countedById: currentUser.id,
         countedByName: currentUser.name,
@@ -937,6 +1042,7 @@ export function QuickCountTab({
         countedByName: currentUser.name,
         deviceUid: currentUser.authUid || currentUser.id,
         userBreakdown: { [currentUser.name]: safeQty },
+        imageUrl: sanitizeItemImageUrl(sysRow.imageUrl),
         updatedAt: Date.now(),
       };
       onUpsertCountedItem(created);
@@ -945,14 +1051,42 @@ export function QuickCountTab({
     onNotify(qc.savedToast(sysRow.name || sysRow.barcode, safeQty), 'success');
   };
 
+  const handleChecklistRowImage = (
+    row: {
+      item: SystemStockItem;
+      effectiveShelf: string;
+      matchedItem?: CountedItem;
+      isExtraAdded: boolean;
+    },
+    imageUrl: string
+  ) => {
+    if (!activeSession || isArchived || !canCount) return;
+    const clean = sanitizeItemImageUrl(imageUrl);
+    if (row.matchedItem) {
+      if (!canEditCounts) return;
+      onUpsertCountedItem({
+        ...row.matchedItem,
+        imageUrl: clean,
+        updatedAt: Date.now(),
+      });
+    }
+    if (!row.isExtraAdded) {
+      onUpdateSystemItemImage?.(row.item.barcode, row.effectiveShelf, clean);
+    }
+    onNotify(strings.picture.updatedToast, 'success');
+  };
+
   const sessionExcelChecklist = useMemo(() => {
-    const rawItems: SystemStockItem[] = isAwaitingNewExcel
-      ? []
-      : isOwner
-        ? mergedOwnerSystemStock
-        : hasDedicatedExcel && dedicatedDataset
-          ? dedicatedDataset.items
-          : systemStock;
+    const rawItems: SystemStockItem[] =
+      isAwaitingNewExcel || (!canCount && !isOwner && !isSupervisor)
+        ? []
+        : isOwner
+          ? mergedOwnerSystemStock
+          : isSupervisor
+            ? mergedOwnerSystemStock
+            : hasDedicatedExcel && dedicatedDataset
+              ? dedicatedDataset.items
+              : systemStock;
 
     const normShelf = (s: string) => s.trim().replace(/\s+/g, ' ').toLowerCase();
     const myNameLower = currentUser.name.trim().toLowerCase();
@@ -960,7 +1094,7 @@ export function QuickCountTab({
 
     // For a shared session-level Excel (no per-user file), scope to assigned shelves if any match
     let sourceItems = rawItems;
-    if (!isOwner && !hasDedicatedExcel && hasRestrictedShelves && restrictedSet.size > 0) {
+    if (isCounter && !hasDedicatedExcel && hasRestrictedShelves && restrictedSet.size > 0) {
       const matchingRestricted = rawItems.filter((it) =>
         restrictedSet.has(normShelf(it.shelf || ''))
       );
@@ -976,7 +1110,7 @@ export function QuickCountTab({
     for (const c of countedItems) {
       if (batchCutoffMs && c.updatedAt <= batchCutoffMs) continue;
       const k = `${c.barcode.trim()}::${normShelf(c.shelf || '')}`;
-      if (isOwner) {
+      if (canViewAllUsers) {
         teamTotalByKey.set(k, (teamTotalByKey.get(k) || 0) + (Number(c.quantity) || 0));
       }
       const isMine =
@@ -1001,7 +1135,7 @@ export function QuickCountTab({
       const matchedItem = myMatchedByKey.get(key) || myMatchedByKey.get(fallbackKey);
       if (matchedItem) matchedItemIds.add(matchedItem.id);
       const savedQty = matchedItem ? getUserQtyForItem(matchedItem, currentUser.name) : null;
-      const teamTotalQty = isOwner
+      const teamTotalQty = canViewAllUsers
         ? (teamTotalByKey.get(key) ?? teamTotalByKey.get(fallbackKey) ?? 0)
         : 0;
       return {
@@ -1016,7 +1150,7 @@ export function QuickCountTab({
     });
 
     // Include counter-added or manually scanned items not present in the uploaded Excel list
-    if (!isOwner && !isAwaitingNewExcel) {
+    if (isCounter && !isAwaitingNewExcel) {
       for (const c of myCountedList) {
         if (matchedItemIds.has(c.id)) continue;
         const effectiveShelf = (c.shelf || '').trim();
@@ -1030,6 +1164,7 @@ export function QuickCountTab({
             shelf: effectiveShelf,
             category: c.category || 'other',
             systemQty: 0,
+            ...(c.imageUrl ? { imageUrl: c.imageUrl } : {}),
           },
           effectiveShelf,
           matchedItem: c,
@@ -1100,7 +1235,7 @@ export function QuickCountTab({
         : systemFileName;
 
     return {
-      mode: isOwner
+      mode: canViewAllUsers
         ? ('owner' as const)
         : hasDedicatedExcel
           ? ('dedicated' as const)
@@ -1114,7 +1249,11 @@ export function QuickCountTab({
     };
   }, [
     isAwaitingNewExcel,
+    canCount,
     isOwner,
+    isSupervisor,
+    isCounter,
+    canViewAllUsers,
     mergedOwnerSystemStock,
     hasDedicatedExcel,
     dedicatedDataset,
@@ -1134,9 +1273,23 @@ export function QuickCountTab({
     qc.unnamedItem,
   ]);
 
+  const totalChecklistPages = Math.max(
+    1,
+    Math.ceil(sessionExcelChecklist.rows.length / ITEMS_PER_PAGE)
+  );
+  const safeChecklistPage = Math.min(checklistPage, totalChecklistPages);
+  const pagedChecklistRows = useMemo(() => {
+    const start = (safeChecklistPage - 1) * ITEMS_PER_PAGE;
+    return sessionExcelChecklist.rows.slice(start, start + ITEMS_PER_PAGE);
+  }, [sessionExcelChecklist.rows, safeChecklistPage, ITEMS_PER_PAGE]);
+
+  useEffect(() => {
+    setChecklistPage(1);
+  }, [dedicatedSearch, dedicatedShelfFilter, dedicatedStatusFilter, activeSession?.id]);
+
   const handleAddChecklistItem = (e: FormEvent) => {
     e.preventDefault();
-    if (!activeSession || isArchived) return;
+    if (!activeSession || isArchived || !canCount) return;
     const cleanName = newChecklistName.trim();
     const rawBarcode = newChecklistBarcode.trim();
     if (!rawBarcode && !cleanName) {
@@ -1164,12 +1317,15 @@ export function QuickCountTab({
         (it.shelf || '').trim().toLowerCase() === finalShelf.toLowerCase()
     );
 
+    const finalImageUrl = sanitizeItemImageUrl(newChecklistImageUrl);
+
     if (existing) {
       const updated: CountedItem = {
         ...existing,
         storeName: activeSession.clientName,
         name: cleanName || existing.name,
         shelf: finalShelf || existing.shelf || '',
+        imageUrl: finalImageUrl || sanitizeItemImageUrl(existing.imageUrl),
         quantity: safeQty,
         countedById: currentUser.id,
         countedByName: currentUser.name,
@@ -1196,6 +1352,7 @@ export function QuickCountTab({
         countedByName: currentUser.name,
         deviceUid: currentUser.authUid || currentUser.id,
         userBreakdown: { [currentUser.name]: safeQty },
+        imageUrl: finalImageUrl,
         updatedAt: Date.now(),
       };
       onUpsertCountedItem(created);
@@ -1206,6 +1363,7 @@ export function QuickCountTab({
     setNewChecklistName('');
     setNewChecklistShelf(activeAssignedShelf || '');
     setNewChecklistQty(1);
+    setNewChecklistImageUrl('');
     setShowAddChecklistForm(false);
   };
 
@@ -1216,7 +1374,7 @@ export function QuickCountTab({
     matchedItem?: CountedItem;
     isExtraAdded: boolean;
   }) => {
-    if (!activeSession || isArchived || isOwner) return;
+    if (!activeSession || isArchived || isOwner || !canEditCounts) return;
     if (row.matchedItem) {
       onDeleteCountedItem(row.matchedItem.id, activeSession.id);
     }
@@ -1266,7 +1424,7 @@ export function QuickCountTab({
   };
 
   const handleClickCompleteStocktake = async () => {
-    if (!activeSession || isArchived || isOwner || isSubmittingStocktake) return;
+    if (!activeSession || isArchived || !isCounter || !canCount || isSubmittingStocktake) return;
     setIsSubmittingStocktake(true);
     try {
       // Flush any typed but unsaved checklist quantities first
@@ -1326,6 +1484,7 @@ export function QuickCountTab({
       setDedicatedShelfFilter('ALL');
       setDedicatedStatusFilter('all');
       setShowAddChecklistForm(false);
+      setShowCompleteConfirmModal(false);
       setLookup({ mode: 'idle' });
       setBarcodeInput('');
     } finally {
@@ -1380,8 +1539,8 @@ export function QuickCountTab({
         activeSession && s.id === activeSession.id
           ? countedItems
           : sessionDatasets[s.id]?.countedItems ?? [];
-      const sessCutoff = !isOwner ? loadBatchCompletedAt(s.id, currentUser.id) : null;
-      const countForRole = isOwner
+      const sessCutoff = isCounter ? loadBatchCompletedAt(s.id, currentUser.id) : null;
+      const countForRole = canViewAllUsers
         ? raw.length
         : raw.filter(
             (item) =>
@@ -1403,7 +1562,8 @@ export function QuickCountTab({
     activeSession,
     countedItems,
     sessionDatasets,
-    isOwner,
+    canViewAllUsers,
+    isCounter,
     currentUser.id,
     currentUser.name,
     lastCompletedAt,
@@ -1411,7 +1571,7 @@ export function QuickCountTab({
 
   const sessionFilteredPool = useMemo(() => {
     const filterByCounterRound = (list: CountedItem[], sId: string): CountedItem[] => {
-      if (isOwner) return list;
+      if (canViewAllUsers) return list;
       const cutoff =
         activeSession && sId === activeSession.id
           ? batchCutoffMs
@@ -1443,7 +1603,7 @@ export function QuickCountTab({
     activeSession,
     countedItems,
     sessionDatasets,
-    isOwner,
+    canViewAllUsers,
     batchCutoffMs,
     currentUser.id,
   ]);
@@ -1461,9 +1621,9 @@ export function QuickCountTab({
     );
   }, [sessionFilteredPool, currentUser.id, currentUser.name]);
 
-  // Quick-filter user buttons for Owner: strictly scoped to users assigned to OR active in the selected session(s)
+  // Quick-filter user buttons for Owner / Supervisor / Viewer
   const userQuickFilters = useMemo(() => {
-    if (!isOwner) return [] as Array<{ name: string; count: number }>;
+    if (!canViewAllUsers) return [] as Array<{ name: string; count: number }>;
     const myLower = currentUser.name.trim().toLowerCase();
     const namesMap = new Map<string, string>();
     const accountNameById = new Map<string, string>();
@@ -1512,7 +1672,7 @@ export function QuickCountTab({
       count: sessionFilteredPool.filter((item) => itemBelongsToUserName(item, name)).length,
     }));
   }, [
-    isOwner,
+    canViewAllUsers,
     teamAccounts,
     filterableSessions,
     effectiveRecordSessionFilter,
@@ -1532,20 +1692,20 @@ export function QuickCountTab({
   }, [scopeFilter, userQuickFilters]);
 
   const activeFilterUserName = useMemo(() => {
-    if (!isOwner || scopeFilter.type === 'mine') return currentUser.name;
+    if (!canViewAllUsers || scopeFilter.type === 'mine') return currentUser.name;
     if (scopeFilter.type === 'user') return scopeFilter.userName;
     return undefined;
-  }, [isOwner, scopeFilter, currentUser.name]);
+  }, [canViewAllUsers, scopeFilter, currentUser.name]);
 
   const scopedPool = useMemo(() => {
-    if (!isOwner || scopeFilter.type === 'mine') return myCountedPool;
+    if (!canViewAllUsers || scopeFilter.type === 'mine') return myCountedPool;
     if (scopeFilter.type === 'user') {
       return sessionFilteredPool.filter((item) =>
         itemBelongsToUserName(item, scopeFilter.userName)
       );
     }
     return sessionFilteredPool;
-  }, [isOwner, scopeFilter, myCountedPool, sessionFilteredPool]);
+  }, [canViewAllUsers, scopeFilter, myCountedPool, sessionFilteredPool]);
 
   const usedCategoryIds = useMemo(() => {
     const set = new Set<string>();
@@ -1575,7 +1735,18 @@ export function QuickCountTab({
     });
   }, [scopedPool, categoryFilter, searchQuery, storeNameBySession]);
 
-  const defaultScopeType = isOwner ? 'all' : 'mine';
+  const totalRecordsPages = Math.max(1, Math.ceil(visibleItems.length / ITEMS_PER_PAGE));
+  const safeRecordsPage = Math.min(recordsPage, totalRecordsPages);
+  const pagedVisibleItems = useMemo(() => {
+    const start = (safeRecordsPage - 1) * ITEMS_PER_PAGE;
+    return visibleItems.slice(start, start + ITEMS_PER_PAGE);
+  }, [visibleItems, safeRecordsPage, ITEMS_PER_PAGE]);
+
+  useEffect(() => {
+    setRecordsPage(1);
+  }, [searchQuery, categoryFilter, scopeFilter, effectiveRecordSessionFilter]);
+
+  const defaultScopeType = canViewAllUsers ? 'all' : 'mine';
   const hasActiveRecordFilters =
     searchQuery.trim().length > 0 ||
     categoryFilter !== 'ALL' ||
@@ -1584,24 +1755,27 @@ export function QuickCountTab({
 
   const clearableVisibleItems = useMemo(
     () =>
-      visibleItems.filter((item) => {
-        const itemSession = filterableSessions.find((s) => s.id === item.sessionId);
-        const isItemSessionArchived = itemSession
-          ? itemSession.status === 'archived'
-          : isArchived;
-        if (isItemSessionArchived) return false;
-        return (
-          isOwner ||
-          item.countedById === currentUser.id ||
-          item.countedByName === currentUser.name ||
-          item.deviceUid === (currentUser.authUid || currentUser.id)
-        );
-      }),
+      !canEditCounts
+        ? []
+        : visibleItems.filter((item) => {
+            const itemSession = filterableSessions.find((s) => s.id === item.sessionId);
+            const isItemSessionArchived = itemSession
+              ? itemSession.status === 'archived'
+              : isArchived;
+            if (isItemSessionArchived) return false;
+            return (
+              canEditAllUsers ||
+              item.countedById === currentUser.id ||
+              item.countedByName === currentUser.name ||
+              item.deviceUid === (currentUser.authUid || currentUser.id)
+            );
+          }),
     [
+      canEditCounts,
       visibleItems,
       filterableSessions,
       isArchived,
-      isOwner,
+      canEditAllUsers,
       currentUser.id,
       currentUser.name,
       currentUser.authUid,
@@ -1621,7 +1795,7 @@ export function QuickCountTab({
   const handleResetRecordFilters = () => {
     setSearchQuery('');
     setCategoryFilter('ALL');
-    setScopeFilter(isOwner ? { type: 'all' } : { type: 'mine' });
+    setScopeFilter(canViewAllUsers ? { type: 'all' } : { type: 'mine' });
     setRecordSessionFilter(activeSession?.id || 'ALL');
     setConfirmClearRecords(false);
   };
@@ -1663,7 +1837,7 @@ export function QuickCountTab({
             (!activeSession || selectedFilterSession.id !== activeSession.id)
           ? ` (${selectedFilterSession.clientName})`
           : '';
-    if (!isOwner || scopeFilter.type === 'mine') {
+    if (!canViewAllUsers || scopeFilter.type === 'mine') {
       return locale === 'ar'
         ? `تصدير جرد ${currentUser.name}${storeSuffix}${catSuffix} (Excel)`
         : `Export ${currentUser.name}${storeSuffix}${catSuffix} (Excel)`;
@@ -1677,7 +1851,7 @@ export function QuickCountTab({
       ? `تصدير جميع المستخدمين${storeSuffix}${catSuffix} (Excel)`
       : `Export All Users${storeSuffix}${catSuffix} (Excel)`;
   }, [
-    isOwner,
+    canViewAllUsers,
     scopeFilter,
     currentUser.name,
     categoryFilter,
@@ -1704,7 +1878,7 @@ export function QuickCountTab({
 
   return (
     <div className="space-y-4">
-      {/* Counter Assigned Store Switcher (only shows stores assigned to this counter) */}
+      {/* Assigned Store Switcher for Non-Owner Roles */}
       {!isOwner && assignedSessions.length > 1 && onSelectAssignedSession && (
         <section className="rounded-2xl border border-[#F75D08]/40 bg-amber-50/40 dark:bg-amber-950/20 px-4 py-3 space-y-2">
           <p className="text-xs font-extrabold text-neutral-800 dark:text-neutral-200">
@@ -1736,6 +1910,19 @@ export function QuickCountTab({
       {isArchived && (
         <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-4 py-3 text-xs sm:text-sm font-bold text-amber-900 dark:text-amber-200">
           {qc.archivedBanner}
+        </div>
+      )}
+
+      {/* Role Mode Banners for Read-Only / Supervisor */}
+      {!canCount && (
+        <div className="rounded-xl border border-blue-200 dark:border-blue-800/80 bg-blue-50/70 dark:bg-blue-950/30 px-4 py-3 flex items-center gap-2 text-xs sm:text-sm font-bold text-blue-900 dark:text-blue-200">
+          <Eye className="w-4 h-4 shrink-0 text-blue-600 dark:text-blue-400" aria-hidden="true" />
+          <span>{qc.viewerReadOnlyHint}</span>
+        </div>
+      )}
+      {isSupervisor && canCount && (
+        <div className="rounded-xl border border-amber-200 dark:border-amber-800/80 bg-amber-50/70 dark:bg-amber-950/30 px-4 py-3 text-xs sm:text-sm font-bold text-amber-900 dark:text-amber-200">
+          {qc.supervisorEditHint}
         </div>
       )}
 
@@ -1801,7 +1988,7 @@ export function QuickCountTab({
             </span>
           </div>
 
-          {!isArchived && (
+          {!isArchived && perms.canUploadExcel && (
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               <input
                 ref={preStockUploadRef}
@@ -1834,7 +2021,7 @@ export function QuickCountTab({
       )}
 
       {/* Personal Excel Upload & Status for Counter Users (Strictly Gated by canCounterUploadExcel) */}
-      {!isOwner && onUploadMySystemStock && (canCounterUploadExcel || (!isAwaitingNewExcel && !hasDedicatedExcel && systemStock.length === 0)) && (
+      {isCounter && onUploadMySystemStock && (canCounterUploadExcel || (!isAwaitingNewExcel && !hasDedicatedExcel && systemStock.length === 0)) && (
         <div className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
           <div className="flex items-center gap-2 text-xs sm:text-sm min-w-0">
             <FileSpreadsheet
@@ -1898,7 +2085,7 @@ export function QuickCountTab({
       )}
 
       {/* Awaiting New Excel Banner after Counter clicked «تم الجرد» */}
-      {!isOwner && isAwaitingNewExcel && (
+      {isCounter && isAwaitingNewExcel && (
         <section className="rounded-2xl border-2 border-emerald-400 dark:border-emerald-700 bg-emerald-50/80 dark:bg-emerald-950/35 p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center gap-4 shadow-xs">
           <div className="w-12 h-12 rounded-2xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
             <CheckCircle2 className="w-7 h-7" aria-hidden="true" />
@@ -1914,24 +2101,28 @@ export function QuickCountTab({
         </section>
       )}
 
-      {/* Scanner & Barcode Entry Card */}
-      {!isArchived && !isAwaitingNewExcel && (
+      {/* Scanner & Enlarged Barcode Entry Card */}
+      {!isArchived && !isAwaitingNewExcel && canCount && (
         <section className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-4 sm:p-5 space-y-4 shadow-xs">
-          <div className="flex flex-col sm:flex-row gap-2.5">
+          <div className="flex flex-col sm:flex-row gap-3">
             <button
               type="button"
               onClick={() => {
                 unlockAudio();
                 setCameraOpen(true);
               }}
-              className="sm:w-auto min-h-[48px] px-5 rounded-xl bg-[#F75D08] hover:bg-[#e15306] text-white font-extrabold text-sm inline-flex items-center justify-center gap-2 transition-colors cursor-pointer shrink-0"
+              className="sm:w-auto min-h-[60px] px-5 rounded-2xl bg-[#F75D08] hover:bg-[#e15306] text-white font-extrabold text-sm sm:text-base inline-flex items-center justify-center gap-2 transition-colors cursor-pointer shrink-0 shadow-xs"
             >
               <Camera className="w-5 h-5" aria-hidden="true" />
               <span>{strings.camera.openButton}</span>
             </button>
 
-            <form onSubmit={handleBarcodeFormSubmit} className="flex-1 flex gap-2">
+            <form onSubmit={handleBarcodeFormSubmit} className="flex-1 flex gap-2.5">
               <div className="relative flex-1">
+                <ScanBarcode
+                  className="w-6 h-6 text-[#F75D08] absolute top-1/2 -translate-y-1/2 start-3.5 pointer-events-none"
+                  aria-hidden="true"
+                />
                 <input
                   ref={barcodeInputRef}
                   type="text"
@@ -1940,7 +2131,7 @@ export function QuickCountTab({
                   onChange={(e) => setBarcodeInput(e.target.value)}
                   placeholder={qc.barcodePlaceholder}
                   autoComplete="off"
-                  className="w-full min-h-[48px] ps-3.5 pe-9 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 font-mono text-sm text-neutral-900 dark:text-white focus:outline-none focus:border-[#F75D08]"
+                  className="w-full min-h-[60px] ps-12 pe-10 rounded-2xl border-2 border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 font-mono text-base sm:text-lg font-extrabold text-neutral-900 dark:text-white focus:outline-none focus:border-[#F75D08] shadow-xs"
                 />
                 {barcodeInput && (
                   <button
@@ -1949,9 +2140,9 @@ export function QuickCountTab({
                       setBarcodeInput('');
                       setLookup({ mode: 'idle' });
                     }}
-                    className="absolute inset-y-0 end-1.5 my-auto w-8 h-8 flex items-center justify-center text-neutral-400 hover:text-neutral-700 cursor-pointer"
+                    className="absolute inset-y-0 end-2 my-auto w-9 h-9 flex items-center justify-center text-neutral-400 hover:text-neutral-700 cursor-pointer"
                   >
-                    <X className="w-4 h-4" />
+                    <X className="w-5 h-5" />
                   </button>
                 )}
               </div>
@@ -1959,7 +2150,7 @@ export function QuickCountTab({
               <button
                 type="submit"
                 disabled={!barcodeInput.trim()}
-                className="min-h-[48px] px-4 rounded-xl bg-neutral-900 dark:bg-white text-white dark:text-neutral-950 font-bold text-sm hover:bg-[#F75D08] dark:hover:bg-[#F75D08] dark:hover:text-white disabled:opacity-40 cursor-pointer shrink-0"
+                className="min-h-[60px] px-5 rounded-2xl bg-neutral-900 dark:bg-white text-white dark:text-neutral-950 font-extrabold text-sm sm:text-base hover:bg-[#F75D08] dark:hover:bg-[#F75D08] dark:hover:text-white disabled:opacity-40 cursor-pointer shrink-0"
               >
                 {qc.lookupBtn}
               </button>
@@ -1989,12 +2180,12 @@ export function QuickCountTab({
                       </p>
                     </div>
 
-                    {isOwner && lookup.systemQty !== null && (
-                      <div className="rounded-xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 px-3 py-1.5 text-end">
-                        <span className="block text-[11px] text-neutral-500 dark:text-neutral-400">
-                          {qc.systemQtyLabel}
+                    {canViewSystemQty && lookup.systemQty !== null && (
+                      <div className="rounded-xl bg-white dark:bg-neutral-900 border border-[#F75D08]/40 px-3.5 py-2 text-end">
+                        <span className="block text-[11px] font-bold text-neutral-500 dark:text-neutral-400">
+                          {isOwner ? qc.systemQtyLabel : qc.autoSystemQtyOnScan}
                         </span>
-                        <span className="text-base font-extrabold font-mono tabular-nums">
+                        <span className="text-base sm:text-lg font-extrabold font-mono tabular-nums text-[#F75D08]">
                           {lookup.systemQty}
                         </span>
                       </div>
@@ -2028,12 +2219,12 @@ export function QuickCountTab({
                         {lookup.barcode}
                       </p>
                     </div>
-                    {isOwner && (
-                      <div className="rounded-xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 px-3 py-1.5 text-end">
-                        <span className="block text-[11px] text-neutral-500 dark:text-neutral-400">
+                    {canViewSystemQty && (
+                      <div className="rounded-xl bg-white dark:bg-neutral-900 border border-[#F75D08]/40 px-3.5 py-2 text-end">
+                        <span className="block text-[11px] font-bold text-neutral-500 dark:text-neutral-400">
                           {locale === 'ar' ? 'إجمالي كمية النظام' : 'Total System Qty'}
                         </span>
-                        <span className="text-base font-extrabold font-mono tabular-nums">
+                        <span className="text-base sm:text-lg font-extrabold font-mono tabular-nums text-[#F75D08]">
                           {lookup.matches.reduce(
                             (sum, m) => sum + (Number(m.systemQty) || 0),
                             0
@@ -2059,6 +2250,9 @@ export function QuickCountTab({
                           onClick={() => {
                             setEntryName(m.name || entryName);
                             setEntryShelf(m.shelf);
+                            if (m.imageUrl) {
+                              setEntryImageUrl(sanitizeItemImageUrl(m.imageUrl));
+                            }
                             setLookup((prev) =>
                               prev.mode === 'multi' ? { ...prev, selected: m } : prev
                             );
@@ -2077,9 +2271,9 @@ export function QuickCountTab({
                             />
                             <span>{m.shelf || qc.noShelf}</span>
                           </span>
-                          {isOwner && (
-                            <span className="text-xs font-mono font-bold tabular-nums opacity-90">
-                              {qc.systemQtyLabel}: {m.systemQty}
+                          {canViewSystemQty && (
+                            <span className="text-xs font-mono font-bold tabular-nums opacity-95">
+                              {isOwner ? qc.systemQtyLabel : qc.autoSystemQtyOnScan}: {m.systemQty}
                             </span>
                           )}
                         </button>
@@ -2209,6 +2403,67 @@ export function QuickCountTab({
                     )}
                   </div>
 
+                  {/* Upload Picture Box */}
+                  <div className="rounded-xl border border-dashed border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 px-3 py-2.5 flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
+                      {entryImageUrl ? (
+                        <button
+                          type="button"
+                          onClick={() => setPreviewImageUrl(entryImageUrl)}
+                          className="w-14 h-14 rounded-xl overflow-hidden border border-neutral-200 dark:border-neutral-700 shrink-0 cursor-pointer hover:opacity-90"
+                          title={strings.picture.previewTitle}
+                        >
+                          <img
+                            src={entryImageUrl}
+                            alt={entryName || lookup.barcode}
+                            className="w-full h-full object-cover"
+                          />
+                        </button>
+                      ) : (
+                        <div className="w-12 h-12 rounded-xl bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 flex items-center justify-center text-neutral-400 shrink-0">
+                          <ImagePlus className="w-5 h-5" aria-hidden="true" />
+                        </div>
+                      )}
+                      <div className="min-w-0">
+                        <p className="text-xs font-extrabold text-neutral-800 dark:text-neutral-200">
+                          {strings.picture.label}
+                        </p>
+                        <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                          {entryImageUrl ? strings.picture.previewTitle : strings.picture.noPicture}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      <label className="min-h-[38px] px-3 inline-flex items-center gap-1.5 rounded-xl border border-[#F75D08]/60 bg-amber-50/60 dark:bg-amber-950/30 text-[#F75D08] hover:bg-[#F75D08] hover:text-white text-xs font-extrabold transition-colors cursor-pointer">
+                        <ImagePlus className="w-4 h-4" aria-hidden="true" />
+                        <span>
+                          {entryImageUrl ? strings.picture.changeBtn : strings.picture.uploadBtn}
+                        </span>
+                        <input
+                          type="file"
+                          accept="image/*"
+                          onChange={(e) => {
+                            const f = e.target.files?.[0];
+                            e.target.value = '';
+                            void handlePickCompressedImage(f, (url) => setEntryImageUrl(url));
+                          }}
+                          className="hidden"
+                        />
+                      </label>
+                      {entryImageUrl && (
+                        <button
+                          type="button"
+                          onClick={() => setEntryImageUrl('')}
+                          className="min-h-[38px] px-2.5 inline-flex items-center gap-1 rounded-xl border border-rose-200 dark:border-rose-800 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 text-xs font-bold cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>{strings.picture.removeBtn}</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
                   {/* Quantity + Save */}
                   <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 pt-2">
                     <div className="flex items-center gap-2">
@@ -2266,8 +2521,10 @@ export function QuickCountTab({
         </section>
       )}
 
-      {/* Uploaded Excel Items & Locations List (Per-User Excel OR Session Excel; No systemQty exposed to counters!) */}
-      {!isAwaitingNewExcel && (sessionExcelChecklist.totalCount > 0 || (!isOwner && !isArchived)) && (
+      {/* Uploaded Excel Items & Locations List */}
+      {!isAwaitingNewExcel &&
+        (canCount || isOwner || isSupervisor) &&
+        (sessionExcelChecklist.totalCount > 0 || (isCounter && canCount && !isArchived)) && (
         <section className="rounded-2xl border border-[#F75D08]/50 bg-white dark:bg-neutral-900 p-4 sm:p-5 space-y-4 shadow-xs overflow-hidden">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <div className="min-w-0">
@@ -2300,7 +2557,7 @@ export function QuickCountTab({
             </div>
 
             <div className="flex flex-wrap items-center gap-2 shrink-0 self-start sm:self-auto">
-              {!isOwner && !isArchived && (
+              {!isOwner && canCount && !isArchived && (
                 <button
                   type="button"
                   onClick={() => {
@@ -2325,7 +2582,7 @@ export function QuickCountTab({
           </div>
 
           {/* Counter Inline Add New Item Form */}
-          {!isOwner && !isArchived && showAddChecklistForm && (
+          {!isOwner && canCount && !isArchived && showAddChecklistForm && (
             <form
               onSubmit={handleAddChecklistItem}
               className="rounded-xl border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 p-3.5 space-y-3"
@@ -2420,6 +2677,61 @@ export function QuickCountTab({
                   />
                 </div>
               </div>
+              <div className="rounded-xl border border-dashed border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 px-3 py-2 flex flex-wrap items-center justify-between gap-2.5">
+                <div className="flex items-center gap-2.5">
+                  {newChecklistImageUrl ? (
+                    <button
+                      type="button"
+                      onClick={() => setPreviewImageUrl(newChecklistImageUrl)}
+                      className="w-11 h-11 rounded-lg overflow-hidden border border-neutral-200 dark:border-neutral-700 shrink-0 cursor-pointer"
+                    >
+                      <img
+                        src={newChecklistImageUrl}
+                        alt={newChecklistName || qc.itemNameLabel}
+                        className="w-full h-full object-cover"
+                      />
+                    </button>
+                  ) : (
+                    <div className="w-10 h-10 rounded-lg bg-neutral-100 dark:bg-neutral-800 flex items-center justify-center text-neutral-400 shrink-0">
+                      <ImagePlus className="w-4 h-4" aria-hidden="true" />
+                    </div>
+                  )}
+                  <span className="text-xs font-bold text-neutral-700 dark:text-neutral-300">
+                    {strings.picture.label}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <label className="min-h-[34px] px-3 inline-flex items-center gap-1.5 rounded-lg border border-[#F75D08]/60 text-[#F75D08] hover:bg-[#F75D08] hover:text-white text-xs font-extrabold cursor-pointer transition-colors">
+                    <ImagePlus className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>
+                      {newChecklistImageUrl
+                        ? strings.picture.changeBtn
+                        : strings.picture.uploadBtn}
+                    </span>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        e.target.value = '';
+                        void handlePickCompressedImage(f, (url) =>
+                          setNewChecklistImageUrl(url)
+                        );
+                      }}
+                      className="hidden"
+                    />
+                  </label>
+                  {newChecklistImageUrl && (
+                    <button
+                      type="button"
+                      onClick={() => setNewChecklistImageUrl('')}
+                      className="min-h-[34px] px-2.5 rounded-lg border border-rose-200 dark:border-rose-800 text-rose-600 text-xs font-bold cursor-pointer"
+                    >
+                      {strings.picture.removeBtn}
+                    </button>
+                  )}
+                </div>
+              </div>
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="submit"
@@ -2500,183 +2812,275 @@ export function QuickCountTab({
                   {qc.sessionExcelEmptyFiltered}
                 </p>
               ) : (
-                <div className="grid grid-cols-1 gap-2.5 max-h-[520px] overflow-y-auto overflow-x-hidden">
-                  {sessionExcelChecklist.rows.map((row) => {
-                    const {
-                      key,
-                      item,
-                      effectiveShelf,
-                      matchedItem,
-                      savedQty,
-                      teamTotalQty,
-                      isExtraAdded,
-                    } = row;
-                    const isCounted = matchedItem !== undefined;
-                    const rawDraft =
-                      dedicatedDraftQty[key] !== undefined
-                        ? dedicatedDraftQty[key]
-                        : savedQty !== null
-                          ? String(savedQty)
-                          : '';
-                    const numericDraft =
-                      rawDraft.trim() === ''
-                        ? savedQty ?? 0
-                        : Math.max(0, Number.parseInt(rawDraft, 10) || 0);
-                    const dirty =
-                      rawDraft.trim() !== '' && (savedQty === null || numericDraft !== savedQty);
+                <>
+                  <div className="grid grid-cols-1 gap-2.5 overflow-x-hidden">
+                    {pagedChecklistRows.map((row) => {
+                      const {
+                        key,
+                        item,
+                        effectiveShelf,
+                        matchedItem,
+                        savedQty,
+                        teamTotalQty,
+                        isExtraAdded,
+                      } = row;
+                      const isCounted = matchedItem !== undefined;
+                      const rawDraft =
+                        dedicatedDraftQty[key] !== undefined
+                          ? dedicatedDraftQty[key]
+                          : savedQty !== null
+                            ? String(savedQty)
+                            : '';
+                      const numericDraft =
+                        rawDraft.trim() === ''
+                          ? savedQty ?? 0
+                          : Math.max(0, Number.parseInt(rawDraft, 10) || 0);
+                      const dirty =
+                        rawDraft.trim() !== '' && (savedQty === null || numericDraft !== savedQty);
 
-                    return (
-                      <article
-                        key={key}
-                        className={`rounded-xl border p-3.5 flex flex-col md:flex-row md:items-center justify-between gap-3 ${
-                          isCounted
-                            ? 'border-emerald-300 dark:border-emerald-800/80 bg-emerald-50/30 dark:bg-emerald-950/20'
-                            : 'border-neutral-200 dark:border-neutral-800 bg-neutral-50/50 dark:bg-neutral-950/40'
-                        }`}
-                      >
-                        <div className="min-w-0 flex-1 space-y-1.5">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span
-                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-extrabold shrink-0 ${
-                                isCounted
-                                  ? 'bg-emerald-600 text-white'
-                                  : 'bg-amber-100 text-amber-900 dark:bg-amber-950/60 dark:text-amber-300'
-                              }`}
-                            >
-                              {isCounted ? qc.dedicatedCountedBadge : qc.dedicatedPendingBadge}
-                            </span>
-                            {isExtraAdded && (
-                              <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-bold bg-blue-100 text-blue-800 dark:bg-blue-950/60 dark:text-blue-300 shrink-0">
-                                {qc.addedItemBadge}
-                              </span>
+                      const rowImage = sanitizeItemImageUrl(
+                        matchedItem?.imageUrl || item.imageUrl
+                      );
+
+                      return (
+                        <article
+                          key={key}
+                          className={`rounded-xl border p-3.5 flex flex-col md:flex-row md:items-center justify-between gap-3 ${
+                            isCounted
+                              ? 'border-emerald-300 dark:border-emerald-800/80 bg-emerald-50/30 dark:bg-emerald-950/20'
+                              : 'border-neutral-200 dark:border-neutral-800 bg-neutral-50/50 dark:bg-neutral-950/40'
+                          }`}
+                        >
+                          <div className="min-w-0 flex-1 flex items-start gap-3">
+                            {rowImage && (
+                              <div className="relative shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => setPreviewImageUrl(rowImage)}
+                                  className="w-12 h-12 rounded-xl overflow-hidden border border-neutral-200 dark:border-neutral-700 block cursor-pointer hover:opacity-90"
+                                  title={strings.picture.previewTitle}
+                                >
+                                  <img
+                                    src={rowImage}
+                                    alt={item.name || item.barcode}
+                                    className="w-full h-full object-cover"
+                                  />
+                                </button>
+                                {!isArchived && canCount && (!isCounted || canEditCounts) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleChecklistRowImage(row, '')}
+                                    title={strings.picture.removeBtn}
+                                    aria-label={strings.picture.removeBtn}
+                                    className="absolute -top-1.5 -end-1.5 w-5 h-5 rounded-full bg-rose-600 text-white flex items-center justify-center shadow-xs cursor-pointer"
+                                  >
+                                    <X className="w-3 h-3" aria-hidden="true" />
+                                  </button>
+                                )}
+                              </div>
                             )}
-                            <h4 className="text-sm font-extrabold text-neutral-900 dark:text-white break-words">
-                              {item.name || qc.unnamedItem}
-                            </h4>
+
+                            <div className="min-w-0 flex-1 space-y-1.5">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span
+                                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-extrabold shrink-0 ${
+                                    isCounted
+                                      ? 'bg-emerald-600 text-white'
+                                      : 'bg-amber-100 text-amber-900 dark:bg-amber-950/60 dark:text-amber-300'
+                                  }`}
+                                >
+                                  {isCounted ? qc.dedicatedCountedBadge : qc.dedicatedPendingBadge}
+                                </span>
+                                {isExtraAdded && (
+                                  <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-bold bg-blue-100 text-blue-800 dark:bg-blue-950/60 dark:text-blue-300 shrink-0">
+                                    {qc.addedItemBadge}
+                                  </span>
+                                )}
+                                <h4 className="text-sm font-extrabold text-neutral-900 dark:text-white break-words">
+                                  {item.name || qc.unnamedItem}
+                                </h4>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-2 text-xs">
+                                <span className="font-mono tabular-nums text-neutral-600 dark:text-neutral-300">
+                                  {item.barcode}
+                                </span>
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-amber-950 dark:text-amber-200 font-bold">
+                                  <MapPin className="w-3.5 h-3.5 text-[#F75D08]" aria-hidden="true" />
+                                  <span>{effectiveShelf || qc.noShelf}</span>
+                                </span>
+                                {!isExtraAdded && canViewSystemQty && (
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 font-mono font-bold text-neutral-700 dark:text-neutral-200">
+                                    {isOwner ? qc.ownerSystemQtyBadge : qc.autoSystemQtyOnScan}: {item.systemQty}
+                                  </span>
+                                )}
+                                {canViewAllUsers && teamTotalQty > 0 && (
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 font-mono font-bold text-emerald-700 dark:text-emerald-300">
+                                    {qc.ownerTeamCountedBadge}: {teamTotalQty}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
                           </div>
 
-                          <div className="flex flex-wrap items-center gap-2 text-xs">
-                            <span className="font-mono tabular-nums text-neutral-600 dark:text-neutral-300">
-                              {item.barcode}
-                            </span>
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-amber-950 dark:text-amber-200 font-bold">
-                              <MapPin className="w-3.5 h-3.5 text-[#F75D08]" aria-hidden="true" />
-                              <span>{effectiveShelf || qc.noShelf}</span>
-                            </span>
-                            {isOwner && !isExtraAdded && (
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 font-mono font-bold text-neutral-700 dark:text-neutral-200">
-                                {qc.ownerSystemQtyBadge}: {item.systemQty}
-                              </span>
-                            )}
-                            {isOwner && teamTotalQty > 0 && (
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 font-mono font-bold text-emerald-700 dark:text-emerald-300">
-                                {qc.ownerTeamCountedBadge}: {teamTotalQty}
-                              </span>
-                            )}
-                          </div>
-                        </div>
+                          {!isArchived && canCount && (!isCounted || canEditCounts) && (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <label
+                                title={rowImage ? strings.picture.changeBtn : strings.picture.uploadBtn}
+                                className="min-h-[36px] px-2.5 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 hover:border-[#F75D08] text-xs font-bold text-neutral-700 dark:text-neutral-200 inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <ImagePlus className="w-4 h-4 text-[#F75D08]" aria-hidden="true" />
+                                <span className="hidden sm:inline">
+                                  {rowImage ? strings.picture.changeBtn : strings.picture.uploadBtn}
+                                </span>
+                                <input
+                                  type="file"
+                                  accept="image/*"
+                                  onChange={(e) => {
+                                    const f = e.target.files?.[0];
+                                    e.target.value = '';
+                                    void handlePickCompressedImage(f, (url) =>
+                                      handleChecklistRowImage(row, url)
+                                    );
+                                  }}
+                                  className="hidden"
+                                />
+                              </label>
 
-                        {!isArchived && (
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <button
-                              type="button"
-                              disabled={numericDraft <= 0}
-                              onClick={() => {
-                                const next = Math.max(0, numericDraft - 1);
-                                handleSaveDedicatedRow(item, next, matchedItem);
-                              }}
-                              className="w-9 h-9 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 flex items-center justify-center disabled:opacity-40 cursor-pointer"
-                            >
-                              <Minus className="w-4 h-4" />
-                            </button>
+                              <button
+                                type="button"
+                                disabled={numericDraft <= 0}
+                                onClick={() => {
+                                  const next = Math.max(0, numericDraft - 1);
+                                  handleSaveDedicatedRow(item, next, matchedItem);
+                                }}
+                                className="w-9 h-9 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 flex items-center justify-center disabled:opacity-40 cursor-pointer"
+                              >
+                                <Minus className="w-4 h-4" />
+                              </button>
 
-                            <input
-                              type="number"
-                              min={0}
-                              step={1}
-                              value={rawDraft}
-                              placeholder="0"
-                              onChange={(e) =>
-                                setDedicatedDraftQty((prev) => ({
-                                  ...prev,
-                                  [key]: e.target.value,
-                                }))
-                              }
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter') {
-                                  e.preventDefault();
+                              <input
+                                type="number"
+                                min={0}
+                                step={1}
+                                value={rawDraft}
+                                placeholder="0"
+                                onChange={(e) =>
+                                  setDedicatedDraftQty((prev) => ({
+                                    ...prev,
+                                    [key]: e.target.value,
+                                  }))
+                                }
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    handleSaveDedicatedRow(
+                                      item,
+                                      rawDraft.trim() === '' ? savedQty ?? 0 : numericDraft,
+                                      matchedItem
+                                    );
+                                  }
+                                }}
+                                className="w-20 h-9 text-center font-mono text-sm font-extrabold tabular-nums rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 focus:outline-none focus:border-[#F75D08]"
+                              />
+
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const base = rawDraft.trim() === '' ? savedQty ?? 0 : numericDraft;
+                                  handleSaveDedicatedRow(item, base + 1, matchedItem);
+                                }}
+                                className="w-9 h-9 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 flex items-center justify-center cursor-pointer"
+                              >
+                                <Plus className="w-4 h-4" />
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() =>
                                   handleSaveDedicatedRow(
                                     item,
                                     rawDraft.trim() === '' ? savedQty ?? 0 : numericDraft,
                                     matchedItem
-                                  );
+                                  )
                                 }
-                              }}
-                              className="w-20 h-9 text-center font-mono text-sm font-extrabold tabular-nums rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 focus:outline-none focus:border-[#F75D08]"
-                            />
-
-                            <button
-                              type="button"
-                              onClick={() => {
-                                const base = rawDraft.trim() === '' ? savedQty ?? 0 : numericDraft;
-                                handleSaveDedicatedRow(item, base + 1, matchedItem);
-                              }}
-                              className="w-9 h-9 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 flex items-center justify-center cursor-pointer"
-                            >
-                              <Plus className="w-4 h-4" />
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={() =>
-                                handleSaveDedicatedRow(
-                                  item,
-                                  rawDraft.trim() === '' ? savedQty ?? 0 : numericDraft,
-                                  matchedItem
-                                )
-                              }
-                              className={`min-h-[36px] px-3 rounded-lg text-xs font-extrabold text-white cursor-pointer ${
-                                dirty || !isCounted
-                                  ? 'bg-emerald-600 hover:bg-emerald-700'
-                                  : 'bg-neutral-800 hover:bg-neutral-900'
-                              }`}
-                            >
-                              {qc.dedicatedSaveQtyBtn}
-                            </button>
-
-                            {(!isCounted || savedQty !== 0) && (
-                              <button
-                                type="button"
-                                onClick={() => handleSaveDedicatedRow(item, 0, matchedItem)}
-                                className="min-h-[36px] px-2.5 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-[11px] font-bold text-neutral-700 dark:text-neutral-300 hover:border-[#F75D08] cursor-pointer"
+                                className={`min-h-[36px] px-3 rounded-lg text-xs font-extrabold text-white cursor-pointer ${
+                                  dirty || !isCounted
+                                    ? 'bg-emerald-600 hover:bg-emerald-700'
+                                    : 'bg-neutral-800 hover:bg-neutral-900'
+                                }`}
                               >
-                                {qc.dedicatedZeroStockBtn}
+                                {qc.dedicatedSaveQtyBtn}
                               </button>
-                            )}
 
-                            {!isOwner && (
-                              <button
-                                type="button"
-                                onClick={() => handleDeleteChecklistRow(row)}
-                                aria-label={qc.deleteChecklistAria}
-                                title={qc.deleteChecklistAria}
-                                className="w-9 h-9 rounded-lg border border-rose-200 dark:border-rose-900/60 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 flex items-center justify-center cursor-pointer"
-                              >
-                                <Trash2 className="w-4 h-4" aria-hidden="true" />
-                              </button>
-                            )}
-                          </div>
+                              {(!isCounted || savedQty !== 0) && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleSaveDedicatedRow(item, 0, matchedItem)}
+                                  className="min-h-[36px] px-2.5 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-[11px] font-bold text-neutral-700 dark:text-neutral-300 hover:border-[#F75D08] cursor-pointer"
+                                >
+                                  {qc.dedicatedZeroStockBtn}
+                                </button>
+                              )}
+
+                              {!isOwner && canEditCounts && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteChecklistRow(row)}
+                                  aria-label={qc.deleteChecklistAria}
+                                  title={qc.deleteChecklistAria}
+                                  className="w-9 h-9 rounded-lg border border-rose-200 dark:border-rose-900/60 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 flex items-center justify-center cursor-pointer"
+                                >
+                                  <Trash2 className="w-4 h-4" aria-hidden="true" />
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </article>
+                      );
+                    })}
+                  </div>
+
+                  {totalChecklistPages > 1 && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-neutral-100 dark:border-neutral-800 text-xs font-bold">
+                      <span className="text-neutral-600 dark:text-neutral-300">
+                        {qc.paginationPageOf(
+                          safeChecklistPage,
+                          totalChecklistPages,
+                          sessionExcelChecklist.rows.length
                         )}
-                      </article>
-                    );
-                  })}
-                </div>
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={safeChecklistPage <= 1}
+                          onClick={() => setChecklistPage((p) => Math.max(1, p - 1))}
+                          className="min-h-[34px] px-3 inline-flex items-center gap-1 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 disabled:opacity-40 cursor-pointer"
+                        >
+                          <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>{qc.paginationPrev}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={safeChecklistPage >= totalChecklistPages}
+                          onClick={() =>
+                            setChecklistPage((p) => Math.min(totalChecklistPages, p + 1))
+                          }
+                          className="min-h-[34px] px-3 inline-flex items-center gap-1 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 disabled:opacity-40 cursor-pointer"
+                        >
+                          <span>{qc.paginationNext}</span>
+                          <ChevronLeft className="w-3.5 h-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </>
               )}
             </>
           )}
 
-          {/* Bottom «تم الجرد» Completion Bar for Counters */}
-          {!isOwner && !isArchived && (
+          {/* Bottom «تم الجرد» Completion Bar for Counters (opens Confirmation Modal) */}
+          {isCounter && canCount && !isArchived && (
             <div className="pt-3 border-t border-neutral-200 dark:border-neutral-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="space-y-0.5">
                 <p className="text-xs font-bold text-neutral-700 dark:text-neutral-300">
@@ -2695,7 +3099,7 @@ export function QuickCountTab({
               <button
                 type="button"
                 disabled={isSubmittingStocktake}
-                onClick={() => void handleClickCompleteStocktake()}
+                onClick={() => setShowCompleteConfirmModal(true)}
                 className="min-h-[46px] px-6 inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-extrabold shadow-sm disabled:opacity-50 cursor-pointer shrink-0"
               >
                 <CheckCircle2 className="w-5 h-5" aria-hidden="true" />
@@ -2711,8 +3115,8 @@ export function QuickCountTab({
       {/* Counted Items List Section (Vertical Stacked 1-Column List) */}
       <section className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-4 sm:p-5 space-y-4 shadow-xs">
         {/* Session / Store Filter Bar */}
-        {((isOwner && filterableSessions.length > 0) ||
-          (!isOwner && filterableSessions.length > 1)) && (
+        {((canViewAllUsers && filterableSessions.length > 0) ||
+          (!canViewAllUsers && filterableSessions.length > 1)) && (
           <div className="flex flex-wrap items-center gap-2 pb-2 border-b border-neutral-100 dark:border-neutral-800">
             <span className="inline-flex items-center gap-1.5 text-xs font-extrabold text-neutral-600 dark:text-neutral-300 me-1">
               <Store className="w-3.5 h-3.5 text-[#F75D08]" aria-hidden="true" />
@@ -2804,7 +3208,7 @@ export function QuickCountTab({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {isOwner && (
+            {canViewAllUsers && (
               <>
                 <button
                   type="button"
@@ -2864,7 +3268,7 @@ export function QuickCountTab({
               </>
             )}
 
-            {isOwner && (
+            {canExportExcel && (
               <button
                 type="button"
                 disabled={visibleItems.length === 0}
@@ -2947,17 +3351,19 @@ export function QuickCountTab({
             {qc.emptyItems}
           </p>
         ) : (
-          <div className="grid grid-cols-1 gap-3">
-            {visibleItems.map((item) => {
-              const itemSession = filterableSessions.find((s) => s.id === item.sessionId);
-              const isItemSessionArchived = itemSession
-                ? itemSession.status === 'archived'
-                : isArchived;
-              const isOwn =
-                isOwner ||
-                item.countedByName === currentUser.name ||
-                item.deviceUid === (currentUser.authUid || currentUser.id);
-              const canEdit = !isItemSessionArchived && isOwn;
+          <>
+            <div className="grid grid-cols-1 gap-3">
+              {pagedVisibleItems.map((item) => {
+                const itemSession = filterableSessions.find((s) => s.id === item.sessionId);
+                const isItemSessionArchived = itemSession
+                  ? itemSession.status === 'archived'
+                  : isArchived;
+                const isOwn =
+                  canEditAllUsers ||
+                  item.countedById === currentUser.id ||
+                  item.countedByName === currentUser.name ||
+                  item.deviceUid === (currentUser.authUid || currentUser.id);
+                const canEdit = canEditCounts && !isItemSessionArchived && isOwn;
               const activeContributors = Object.entries(item.userBreakdown || {}).filter(
                 ([, q]) => q > 0 || item.quantity === 0
               );
@@ -2974,6 +3380,8 @@ export function QuickCountTab({
               const itemStoreLabel =
                 item.storeName || storeNameBySession[item.sessionId] || activeSession.clientName;
 
+              const itemImage = sanitizeItemImageUrl(item.imageUrl);
+
               return (
                 <article
                   key={item.id}
@@ -2981,25 +3389,91 @@ export function QuickCountTab({
                 >
                   <div className="min-w-0 space-y-2 flex-1">
                     <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <h3 className="text-sm sm:text-base font-extrabold text-neutral-900 dark:text-white">
-                          {item.name || qc.unnamedItem}
-                        </h3>
-                        <p className="text-xs font-mono tabular-nums text-neutral-500 dark:text-neutral-400 mt-0.5">
-                          {qc.barcodeLabel.split(' ')[0]}: {item.barcode}
-                        </p>
+                      <div className="flex items-start gap-3 min-w-0">
+                        {itemImage && (
+                          <div className="relative shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => setPreviewImageUrl(itemImage)}
+                              className="w-12 h-12 rounded-xl overflow-hidden border border-neutral-200 dark:border-neutral-700 block cursor-pointer hover:opacity-90"
+                              title={strings.picture.previewTitle}
+                            >
+                              <img
+                                src={itemImage}
+                                alt={item.name || item.barcode}
+                                className="w-full h-full object-cover"
+                              />
+                            </button>
+                            {canEdit && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onUpsertCountedItem({
+                                    ...item,
+                                    imageUrl: '',
+                                    updatedAt: Date.now(),
+                                  });
+                                  onNotify(strings.picture.updatedToast, 'info');
+                                }}
+                                aria-label={strings.picture.removeBtn}
+                                title={strings.picture.removeBtn}
+                                className="absolute -top-1.5 -end-1.5 w-5 h-5 rounded-full bg-rose-600 text-white flex items-center justify-center shadow-xs cursor-pointer"
+                              >
+                                <X className="w-3 h-3" aria-hidden="true" />
+                              </button>
+                            )}
+                          </div>
+                        )}
+                        <div className="min-w-0">
+                          <h3 className="text-sm sm:text-base font-extrabold text-neutral-900 dark:text-white">
+                            {item.name || qc.unnamedItem}
+                          </h3>
+                          <p className="text-xs font-mono tabular-nums text-neutral-500 dark:text-neutral-400 mt-0.5">
+                            {qc.barcodeLabel.split(' ')[0]}: {item.barcode}
+                          </p>
+                        </div>
                       </div>
 
-                      {canEdit && (
-                        <button
-                          type="button"
-                          onClick={() => onDeleteCountedItem(item.id, item.sessionId)}
-                          aria-label={qc.deleteAria}
-                          className="w-9 h-9 rounded-lg border border-rose-200 dark:border-rose-900/60 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 flex items-center justify-center shrink-0 cursor-pointer"
-                        >
-                          <Trash2 className="w-4 h-4" aria-hidden="true" />
-                        </button>
-                      )}
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {canEdit && (
+                          <label
+                            title={itemImage ? strings.picture.changeBtn : strings.picture.uploadBtn}
+                            className="min-h-[36px] px-2.5 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-900 hover:border-[#F75D08] text-xs font-bold text-neutral-700 dark:text-neutral-200 inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <ImagePlus className="w-4 h-4 text-[#F75D08]" aria-hidden="true" />
+                            <span className="hidden sm:inline">
+                              {itemImage ? strings.picture.changeBtn : strings.picture.uploadBtn}
+                            </span>
+                            <input
+                              type="file"
+                              accept="image/*"
+                              onChange={(e) => {
+                                const f = e.target.files?.[0];
+                                e.target.value = '';
+                                void handlePickCompressedImage(f, (url) => {
+                                  onUpsertCountedItem({
+                                    ...item,
+                                    imageUrl: url,
+                                    updatedAt: Date.now(),
+                                  });
+                                  onNotify(strings.picture.updatedToast, 'success');
+                                });
+                              }}
+                              className="hidden"
+                            />
+                          </label>
+                        )}
+                        {canEdit && (
+                          <button
+                            type="button"
+                            onClick={() => onDeleteCountedItem(item.id, item.sessionId)}
+                            aria-label={qc.deleteAria}
+                            className="w-9 h-9 rounded-lg border border-rose-200 dark:border-rose-900/60 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 flex items-center justify-center shrink-0 cursor-pointer"
+                          >
+                            <Trash2 className="w-4 h-4" aria-hidden="true" />
+                          </button>
+                        )}
+                      </div>
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -3171,9 +3645,86 @@ export function QuickCountTab({
                 </article>
               );
             })}
-          </div>
+            </div>
+
+            {totalRecordsPages > 1 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-neutral-100 dark:border-neutral-800 text-xs font-bold">
+                <span className="text-neutral-600 dark:text-neutral-300">
+                  {qc.paginationPageOf(safeRecordsPage, totalRecordsPages, visibleItems.length)}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={safeRecordsPage <= 1}
+                    onClick={() => setRecordsPage((p) => Math.max(1, p - 1))}
+                    className="min-h-[34px] px-3 inline-flex items-center gap-1 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 disabled:opacity-40 cursor-pointer"
+                  >
+                    <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>{qc.paginationPrev}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={safeRecordsPage >= totalRecordsPages}
+                    onClick={() => setRecordsPage((p) => Math.min(totalRecordsPages, p + 1))}
+                    className="min-h-[34px] px-3 inline-flex items-center gap-1 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 disabled:opacity-40 cursor-pointer"
+                  >
+                    <span>{qc.paginationNext}</span>
+                    <ChevronLeft className="w-3.5 h-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+            )}
+          </>
         )}
       </section>
+
+      {/* Complete Stocktake Confirmation Modal */}
+      {showCompleteConfirmModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="complete-stocktake-confirm-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-xs p-4"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-5 space-y-4 shadow-xl">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400 flex items-center justify-center shrink-0">
+                <CheckCircle2 className="w-5 h-5" aria-hidden="true" />
+              </div>
+              <div className="space-y-1">
+                <h3
+                  id="complete-stocktake-confirm-title"
+                  className="text-base font-extrabold text-neutral-900 dark:text-white"
+                >
+                  {qc.completeConfirmTitle}
+                </h3>
+                <p className="text-xs sm:text-sm font-semibold text-neutral-600 dark:text-neutral-300">
+                  {qc.completeConfirmMessage}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={isSubmittingStocktake}
+                onClick={() => setShowCompleteConfirmModal(false)}
+                className="min-h-[40px] px-4 rounded-xl border border-neutral-300 dark:border-neutral-700 text-xs sm:text-sm font-bold text-neutral-700 dark:text-neutral-300 hover:bg-neutral-50 dark:hover:bg-neutral-800 cursor-pointer"
+              >
+                {qc.cancelBtn}
+              </button>
+              <button
+                type="button"
+                disabled={isSubmittingStocktake}
+                onClick={() => void handleClickCompleteStocktake()}
+                className="min-h-[40px] px-5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-extrabold disabled:opacity-50 cursor-pointer"
+              >
+                {isSubmittingStocktake ? qc.completingStocktakeBtn : qc.completeConfirmYes}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <BarcodeScannerModal
         isOpen={cameraOpen}
@@ -3193,6 +3744,42 @@ export function QuickCountTab({
         onConfirmAdd={handleConfirmDuplicateAdd}
         onCancel={() => setDuplicateCandidate(null)}
       />
+
+      {/* Item Picture Lightbox Preview Modal */}
+      {previewImageUrl && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setPreviewImageUrl(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-xs p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-4 space-y-3 shadow-2xl"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-sm font-extrabold text-neutral-900 dark:text-white">
+                {strings.picture.previewTitle}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setPreviewImageUrl(null)}
+                aria-label={strings.picture.closePreview}
+                className="p-1.5 rounded-lg text-neutral-500 hover:text-neutral-900 dark:hover:text-white cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="rounded-xl overflow-hidden bg-neutral-100 dark:bg-neutral-950 flex items-center justify-center max-h-[65vh]">
+              <img
+                src={previewImageUrl}
+                alt={strings.picture.previewTitle}
+                className="max-w-full max-h-[60vh] object-contain"
+              />
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

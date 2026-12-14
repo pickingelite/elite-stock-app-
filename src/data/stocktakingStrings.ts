@@ -9,6 +9,8 @@ export interface StocktakingStrings {
   themeToLight: string;
   roles: {
     owner: string;
+    supervisor: string;
+    viewer: string;
     counter: string;
   };
   tabs: {
@@ -80,6 +82,21 @@ export interface StocktakingStrings {
     starting: string;
     permissionError: string;
     notSupportedError: string;
+  };
+  picture: {
+    label: string;
+    uploadBtn: string;
+    changeBtn: string;
+    removeBtn: string;
+    previewTitle: string;
+    compressError: string;
+    excelPicturesBtn: (withPhotosCount: number, totalCount: number) => string;
+    excelPicturesTitle: string;
+    excelPicturesHint: string;
+    searchPicturesPlaceholder: string;
+    updatedToast: string;
+    noPicture: string;
+    closePreview: string;
   };
   quickCount: {
     noSessionTitle: string;
@@ -167,6 +184,15 @@ export interface StocktakingStrings {
     clearRecordsConfirm: (count: number, isFiltered: boolean) => string;
     resetFiltersBtn: string;
     clearedRecordsToast: (count: number) => string;
+    completeConfirmTitle: string;
+    completeConfirmMessage: string;
+    completeConfirmYes: string;
+    viewerReadOnlyHint: string;
+    supervisorEditHint: string;
+    autoSystemQtyOnScan: string;
+    paginationPrev: string;
+    paginationNext: string;
+    paginationPageOf: (page: number, totalPages: number, totalRows: number) => string;
   };
   duplicateModal: {
     title: string;
@@ -249,6 +275,14 @@ export interface StocktakingStrings {
     notesPlaceholder: string;
     emptyTitle: string;
     emptyBody: string;
+    deleteRowAria: string;
+    confirmDeleteRowBtn: string;
+    deletedRowToast: (label: string) => string;
+    clearFilteredBtn: string;
+    clearFilteredConfirm: (count: number, isFiltered: boolean) => string;
+    clearedBatchToast: (count: number) => string;
+    resetFiltersBtn: string;
+    readOnlyViewerHint: string;
   };
   owner: {
     sessionsTab: string;
@@ -351,6 +385,50 @@ export interface StocktakingStrings {
     addCategoryBtn: string;
     confirmDeleteAction: string;
     cancelAction: string;
+    cancelSessionBtn: string;
+    cancelSessionModalTitle: string;
+    cancelSessionModalHint: (storeName: string) => string;
+    cancelSessionPasswordLabel: string;
+    cancelSessionPasswordPlaceholder: string;
+    cancelSessionWrongPassword: string;
+    cancelSessionNoPasswordNotice: string;
+    cancelSessionConfirmBtn: string;
+    securityPasswordTitle: string;
+    securityPasswordHint: string;
+    securityPasswordInputLabel: string;
+    securityPasswordPlaceholder: string;
+    securityPasswordSaveBtn: string;
+    securityPasswordSavedToast: string;
+    securityPasswordMinLengthError: string;
+    securityPasswordConfiguredBadge: string;
+    securityPasswordUnsetBadge: string;
+    exportUserExcelBtn: string;
+    invitePasswordMinError: string;
+    inviteAuthWrongPasswordError: string;
+    inviteEmailPasswordHint: string;
+    permissionsMatrixTitle: string;
+    permissionsViewGroupTitle: string;
+    permissionsActionGroupTitle: string;
+    editPermissionsBtn: string;
+    savePermissionsBtn: string;
+    permissionsSummaryBadge: (enabledCount: number, totalCount: number) => string;
+    permissionsLabels: Record<
+      | 'viewQuickCount'
+      | 'viewComparison'
+      | 'viewOwnerDashboard'
+      | 'viewSystemQty'
+      | 'canCountItems'
+      | 'canEditDeleteCounts'
+      | 'canUploadExcel'
+      | 'canReviewComparison'
+      | 'canDeleteComparisonRows'
+      | 'canExportReports'
+      | 'canManageSessions'
+      | 'canCancelSessions'
+      | 'canManageTeam'
+      | 'canManageCatalog',
+      string
+    >;
   };
 }
 
@@ -364,6 +442,8 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
     themeToLight: 'الوضع الفاتح',
     roles: {
       owner: 'المالك',
+      supervisor: 'مشرف / مراجع',
+      viewer: 'مشاهدة فقط',
       counter: 'جارد',
     },
     tabs: {
@@ -438,6 +518,23 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
       starting: 'جارٍ تشغيل الكاميرا الخلفية...',
       permissionError: 'تعذر الوصول إلى الكاميرا. اسمح بالصلاحية أو استخدم الإدخال اليدوي.',
       notSupportedError: 'الكاميرا غير متوفرة. استخدم الإدخال اليدوي أو قارئ الليزر.',
+    },
+    picture: {
+      label: 'صورة الصنف (Upload Picture)',
+      uploadBtn: 'رفع صورة (Upload Picture)',
+      changeBtn: 'تغيير الصورة',
+      removeBtn: 'حذف الصورة',
+      previewTitle: 'معاينة صورة الصنف',
+      compressError: 'تعذر قراءة أو ضغط الصورة المختارة. جرّب صورة أخرى.',
+      excelPicturesBtn: (withPhotosCount, totalCount) =>
+        `صور أصناف الإكسل (${withPhotosCount} / ${totalCount})`,
+      excelPicturesTitle: 'صور أصناف ملف الإكسل المرفوع',
+      excelPicturesHint:
+        'يمكنك رفع أو تحديث صورة لأي صنف من ملف الإكسل المرفوع لتظهر فوراً للجاردين وفي تقرير المقارنة.',
+      searchPicturesPlaceholder: 'ابحث بالباركود أو الاسم أو الموقع لإضافة صورة...',
+      updatedToast: 'تم حفظ صورة الصنف بنجاح.',
+      noPicture: 'بدون صورة',
+      closePreview: 'إغلاق',
     },
     quickCount: {
       noSessionTitle: 'لا توجد جلسة جرد نشطة حالياً',
@@ -546,6 +643,16 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
           : `تأكيد مسح الكل (${count})`,
       resetFiltersBtn: 'إلغاء الفلتر',
       clearedRecordsToast: (count) => `تم مسح ${count} سجل من قائمة الجرد بنجاح.`,
+      completeConfirmTitle: 'تأكيد إنهاء الجرد',
+      completeConfirmMessage: 'هل أنت متأكد من إنهاء الجرد وترحيله للمالك؟',
+      completeConfirmYes: 'نعم، ترحيل وإرسال للمالك',
+      viewerReadOnlyHint: 'صلاحية «مشاهدة فقط» — يمكنك استعراض الكميات المجردة وتقرير المقارنة دون تعديل أو حذف.',
+      supervisorEditHint: 'صلاحية «مشرف / مراجع» — يمكنك تعديل الكميات المجردة ومراجعة ومقارنة الجرد.',
+      autoSystemQtyOnScan: 'كمية النظام المسجلة',
+      paginationPrev: 'السابق',
+      paginationNext: 'التالي',
+      paginationPageOf: (page, totalPages, totalRows) =>
+        `صفحة ${page.toLocaleString('en-US')} من ${totalPages.toLocaleString('en-US')} (${totalRows.toLocaleString('en-US')} سجل)`,
     },
     duplicateModal: {
       title: 'تنبيه: صنف مجرود مسبقاً',
@@ -634,6 +741,18 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
       notesPlaceholder: 'أضف ملاحظة...',
       emptyTitle: 'لا توجد بيانات مقارنة بعد',
       emptyBody: 'ارفع ملف الأصناف السابقة (Excel) أو قم بجرد أصناف في الجلسة لعرض المقارنة.',
+      deleteRowAria: 'حذف هذا الصنف من المقارنة',
+      confirmDeleteRowBtn: 'تأكيد الحذف',
+      deletedRowToast: (label) => `تم حذف (${label}) من المقارنة و Firebase نهائياً.`,
+      clearFilteredBtn: 'مسح الكل / المفلتر',
+      clearFilteredConfirm: (count, isFiltered) =>
+        isFiltered
+          ? `سيتم حذف (${count.toLocaleString('en-US')}) صنفاً مطابقاً للفلتر الحالي من المقارنة و Firebase نهائياً — تأكيد المسح؟`
+          : `سيتم مسح جميع الأصناف المعروضة (${count.toLocaleString('en-US')} صنفاً) من المقارنة و Firebase نهائياً — تأكيد المسح؟`,
+      clearedBatchToast: (count) =>
+        `تم حذف ${count.toLocaleString('en-US')} صنفاً من المقارنة و Firebase بنجاح.`,
+      resetFiltersBtn: 'إلغاء الفلتر',
+      readOnlyViewerHint: 'صلاحية «مشاهدة فقط» — عرض تقرير المقارنة فقط دون إمكانية التعديل أو الحذف.',
     },
     owner: {
       sessionsTab: 'الجلسات وملف قبل الجرد',
@@ -748,6 +867,55 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
       addCategoryBtn: 'إضافة تصنيف',
       confirmDeleteAction: 'تأكيد الحذف',
       cancelAction: 'تراجع',
+      cancelSessionBtn: 'إلغاء الجلسة بالكامل',
+      cancelSessionModalTitle: 'تأكيد إلغاء الجلسة بالكامل',
+      cancelSessionModalHint: (storeName) =>
+        `تحذير: سيؤدي إلغاء جلسة «${storeName}» إلى حذف جميع سجلات الجرد وملفات النظام والمراجعة المرتبطة بها نهائياً.`,
+      cancelSessionPasswordLabel: 'أدخل كلمة مرور إلغاء الجلسة',
+      cancelSessionPasswordPlaceholder: 'أدخل كلمة مرور الإلغاء أو رمز PIN المالك...',
+      cancelSessionWrongPassword: 'كلمة المرور غير صحيحة — تم إيقاف إلغاء الجلسة.',
+      cancelSessionNoPasswordNotice:
+        'لم يتم تعيين كلمة مرور مخصصة للإلغاء بعد — أدخل كلمة مرور جديدة (4 خانات فأكثر) لتفعيل الحماية وتنفيذ الإلغاء، أو أدخل رمز PIN المالك.',
+      cancelSessionConfirmBtn: 'تأكيد وإلغاء الجلسة بالكامل',
+      securityPasswordTitle: 'كلمة مرور إلغاء الجلسات بالكامل',
+      securityPasswordHint:
+        'حماية إلزامية عند الضغط على «إلغاء الجلسة بالكامل» لمنع حذف أي جلسة جرد بالخطأ.',
+      securityPasswordInputLabel: 'كلمة مرور الإلغاء الجديدة (4 خانات فأكثر)',
+      securityPasswordPlaceholder: 'أدخل كلمة مرور قوية...',
+      securityPasswordSaveBtn: 'حفظ كلمة المرور',
+      securityPasswordSavedToast: 'تم حفظ كلمة مرور إلغاء الجلسات بنجاح.',
+      securityPasswordMinLengthError: 'يجب أن تكون كلمة المرور 4 خانات على الأقل.',
+      securityPasswordConfiguredBadge: 'محمية بكلمة مرور',
+      securityPasswordUnsetBadge: 'غير معيّنة بعد',
+      exportUserExcelBtn: 'تصدير جرد المستخدم (Excel)',
+      invitePasswordMinError: 'كلمة مرور الحساب يجب أن تكون 6 أحرف/أرقام على الأقل (أو اتركها فارغة للدخول بحساب Google).',
+      inviteAuthWrongPasswordError:
+        'هذا البريد مسجّل مسبقاً بكلمة مرور مختلفة — اضغط «إرسال إعادة تعيين كلمة المرور» لتغييرها.',
+      inviteEmailPasswordHint:
+        'إذا أدخلت كلمة مرور (6 أحرف فأكثر)، يستطيع المستخدم الدخول فوراً بالبريد وكلمة المرور دون انتظار Google.',
+      permissionsMatrixTitle: 'تحديد الصلاحيات والخيارات (ضع علامة ✓ أمام ما يُسمح للمستخدم برؤيته أو فعله)',
+      permissionsViewGroupTitle: 'ما يراه المستخدم (الشاشات والبيانات)',
+      permissionsActionGroupTitle: 'ما يقدر المستخدم فعله (الإجراءات)',
+      editPermissionsBtn: 'تعديل الصلاحيات',
+      savePermissionsBtn: 'حفظ الصلاحيات',
+      permissionsSummaryBadge: (enabledCount, totalCount) =>
+        `${enabledCount} / ${totalCount} صلاحية`,
+      permissionsLabels: {
+        viewQuickCount: 'عرض شاشة «الجرد السريع»',
+        viewComparison: 'عرض شاشة «مقارنة الجرد»',
+        viewOwnerDashboard: 'عرض لوحة «إدارة المالك»',
+        viewSystemQty: 'رؤية «كمية النظام» والفروقات',
+        canCountItems: 'مسح وإدخال كميات الجرد',
+        canEditDeleteCounts: 'تعديل أو حذف الكميات المجردة',
+        canUploadExcel: 'رفع / تحديث ملفات Excel',
+        canReviewComparison: 'تأكيد المطابقة وكتابة الملاحظات',
+        canDeleteComparisonRows: 'حذف صفوف أو مسح فلتر المقارنة',
+        canExportReports: 'تصدير تقارير Excel',
+        canManageSessions: 'إنشاء وتعديل وأرشفة الجلسات',
+        canCancelSessions: 'إلغاء الجلسة بالكامل',
+        canManageTeam: 'إدارة الفريق والصلاحيات والدعوات',
+        canManageCatalog: 'إدارة الكتالوج والأقسام',
+      },
     },
   },
   en: {
@@ -759,6 +927,8 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
     themeToLight: 'Light mode',
     roles: {
       owner: 'Owner',
+      supervisor: 'Supervisor / Reviewer',
+      viewer: 'View Only',
       counter: 'Counter',
     },
     tabs: {
@@ -832,6 +1002,23 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
       starting: 'Starting rear camera...',
       permissionError: 'Camera permission denied. Allow access or use manual/laser entry.',
       notSupportedError: 'Camera unavailable. Use manual input or a laser barcode scanner.',
+    },
+    picture: {
+      label: 'Item Picture (Upload Picture)',
+      uploadBtn: 'Upload Picture',
+      changeBtn: 'Change Picture',
+      removeBtn: 'Remove',
+      previewTitle: 'Item Picture Preview',
+      compressError: 'Could not read or compress the selected image. Try another file.',
+      excelPicturesBtn: (withPhotosCount, totalCount) =>
+        `Excel Item Pictures (${withPhotosCount} / ${totalCount})`,
+      excelPicturesTitle: 'Uploaded Excel Item Pictures',
+      excelPicturesHint:
+        'Upload or update a picture for any uploaded Excel row so it shows immediately during stocktaking and in comparison.',
+      searchPicturesPlaceholder: 'Search by barcode, name, or location to upload a picture...',
+      updatedToast: 'Item picture saved successfully.',
+      noPicture: 'No picture',
+      closePreview: 'Close',
     },
     quickCount: {
       noSessionTitle: 'No active stocktake session',
@@ -941,6 +1128,16 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
           : `Confirm Clear All (${count})`,
       resetFiltersBtn: 'Reset Filters',
       clearedRecordsToast: (count) => `Cleared ${count} counted record(s).`,
+      completeConfirmTitle: 'Confirm Stocktake Completion',
+      completeConfirmMessage: 'Are you sure you want to finish this stocktake and submit it to the Owner?',
+      completeConfirmYes: 'Yes, Submit to Owner',
+      viewerReadOnlyHint: 'View-only access — review counted items and comparison reports without editing.',
+      supervisorEditHint: 'Supervisor access — view/edit counted quantities and review stock comparison.',
+      autoSystemQtyOnScan: 'Recorded System Qty',
+      paginationPrev: 'Previous',
+      paginationNext: 'Next',
+      paginationPageOf: (page, totalPages, totalRows) =>
+        `Page ${page.toLocaleString('en-US')} of ${totalPages.toLocaleString('en-US')} (${totalRows.toLocaleString('en-US')} rows)`,
     },
     duplicateModal: {
       title: 'Already Counted Item',
@@ -1030,6 +1227,18 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
       notesPlaceholder: 'Add note...',
       emptyTitle: 'No comparison rows yet',
       emptyBody: 'Upload a pre-stocktake Excel file or count items in the session.',
+      deleteRowAria: 'Delete this row from comparison',
+      confirmDeleteRowBtn: 'Confirm Delete',
+      deletedRowToast: (label) => `Deleted (${label}) from comparison and Firebase.`,
+      clearFilteredBtn: 'Clear All / Filtered',
+      clearFilteredConfirm: (count, isFiltered) =>
+        isFiltered
+          ? `This will permanently delete ${count.toLocaleString('en-US')} filtered item(s) from comparison and Firebase — confirm?`
+          : `This will permanently clear all ${count.toLocaleString('en-US')} displayed comparison item(s) from Firebase — confirm?`,
+      clearedBatchToast: (count) =>
+        `Deleted ${count.toLocaleString('en-US')} comparison item(s) from UI & Firebase.`,
+      resetFiltersBtn: 'Reset Filters',
+      readOnlyViewerHint: 'View-only access — comparison report is read-only.',
     },
     owner: {
       sessionsTab: 'Sessions & Pre-Stock File',
@@ -1144,6 +1353,56 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
       addCategoryBtn: 'Add Category',
       confirmDeleteAction: 'Confirm Delete',
       cancelAction: 'Cancel',
+      cancelSessionBtn: 'Cancel Session Completely',
+      cancelSessionModalTitle: 'Confirm Full Session Cancellation',
+      cancelSessionModalHint: (storeName) =>
+        `Warning: Cancelling "${storeName}" will permanently delete all counted records, system stock files, and reviews in this session.`,
+      cancelSessionPasswordLabel: 'Enter Session Cancellation Password',
+      cancelSessionPasswordPlaceholder: 'Enter cancellation password or Owner PIN...',
+      cancelSessionWrongPassword: 'Incorrect password — full session cancellation aborted.',
+      cancelSessionNoPasswordNotice:
+        'No custom cancellation password configured yet — enter a new password (4+ chars) to protect and confirm cancellation, or enter your Owner PIN.',
+      cancelSessionConfirmBtn: 'Confirm & Cancel Session',
+      securityPasswordTitle: 'Full Session Cancellation Password',
+      securityPasswordHint:
+        'Required when tapping "Cancel Session Completely" to prevent accidental session deletion.',
+      securityPasswordInputLabel: 'New Cancellation Password (4+ characters)',
+      securityPasswordPlaceholder: 'Enter strong password...',
+      securityPasswordSaveBtn: 'Save Cancellation Password',
+      securityPasswordSavedToast: 'Session cancellation password saved securely.',
+      securityPasswordMinLengthError: 'Password must be at least 4 characters.',
+      securityPasswordConfiguredBadge: 'Password Protected',
+      securityPasswordUnsetBadge: 'Not Configured',
+      exportUserExcelBtn: 'Export User Excel',
+      invitePasswordMinError:
+        'Account password must be at least 6 characters (or leave blank for Google sign-in).',
+      inviteAuthWrongPasswordError:
+        'This email already exists with a different password — click "Send Password Reset" to update it.',
+      inviteEmailPasswordHint:
+        'If you enter a password (6+ characters), the user can sign in immediately with email & password without needing Google.',
+      permissionsMatrixTitle: 'Granular Permissions (Check ✓ what this user can view or do)',
+      permissionsViewGroupTitle: 'Visibility (Screens & Data)',
+      permissionsActionGroupTitle: 'Actions & Controls',
+      editPermissionsBtn: 'Edit Permissions',
+      savePermissionsBtn: 'Save Permissions',
+      permissionsSummaryBadge: (enabledCount, totalCount) =>
+        `${enabledCount} / ${totalCount} perms`,
+      permissionsLabels: {
+        viewQuickCount: 'View "Quick Count" tab',
+        viewComparison: 'View "Comparison" tab',
+        viewOwnerDashboard: 'View "Owner Panel" tab',
+        viewSystemQty: 'View System Qty & variances',
+        canCountItems: 'Scan & enter counted quantities',
+        canEditDeleteCounts: 'Edit or delete counted records',
+        canUploadExcel: 'Upload / replace Excel files',
+        canReviewComparison: 'Confirm matches & edit notes',
+        canDeleteComparisonRows: 'Delete comparison rows / clear filtered',
+        canExportReports: 'Export Excel reports',
+        canManageSessions: 'Create, edit & archive sessions',
+        canCancelSessions: 'Cancel entire sessions',
+        canManageTeam: 'Manage team, permissions & invites',
+        canManageCatalog: 'Manage catalog & categories',
+      },
     },
   },
 };

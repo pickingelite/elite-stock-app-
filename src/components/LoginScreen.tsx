@@ -28,6 +28,7 @@ import {
   findMatchingTeamAccount,
   isUserAssignedToSession,
 } from '../utils/sessionAccess';
+import { resolveUserPermissions } from '../utils/permissions';
 import { BrandLogo } from './BrandLogo';
 
 interface LoginScreenProps {
@@ -80,8 +81,12 @@ export function LoginScreen({
   const previewAssignedSessions = useMemo(() => {
     if (liveAccountMatch.reason !== 'ok' || !liveAccountMatch.matched) return [];
     const matched = liveAccountMatch.matched;
-    if (matched.role === 'owner') {
-      return sessions.filter((s) => s.status === 'active');
+    const perms = resolveUserPermissions(matched);
+    if (matched.role === 'owner' || perms.viewOwnerDashboard || perms.viewComparison) {
+      const assigned = sessions.filter(
+        (s) => s.status === 'active' && isUserAssignedToSession(matched, s)
+      );
+      return assigned.length > 0 ? assigned : sessions.filter((s) => s.status === 'active');
     }
     return sessions.filter(
       (s) => s.status === 'active' && isUserAssignedToSession(matched, s)
@@ -105,12 +110,17 @@ export function LoginScreen({
     }
 
     const matched = lookup.matched;
+    const perms = resolveUserPermissions(matched);
+    const assignedDirect = sessions.filter(
+      (s) => s.status === 'active' && isUserAssignedToSession(matched, s)
+    );
     const assigned =
-      matched.role === 'owner'
+      matched.role === 'owner' ||
+      ((perms.viewOwnerDashboard || perms.viewComparison) &&
+        !matched.sessionId?.trim() &&
+        assignedDirect.length === 0)
         ? sessions.filter((s) => s.status === 'active')
-        : sessions.filter(
-            (s) => s.status === 'active' && isUserAssignedToSession(matched, s)
-          );
+        : assignedDirect;
     const preferredSessionId = assigned[0]?.id;
 
     setIsBusy(true);
@@ -157,6 +167,7 @@ export function LoginScreen({
         name: resolved.displayName,
         email: userEmail,
         role: resolved.role,
+        permissions: resolved.permissions,
         pin: '',
         isActive: true,
         createdAt: Date.now(),
@@ -204,6 +215,7 @@ export function LoginScreen({
         name: resolved.displayName,
         email: userEmail,
         role: resolved.role,
+        permissions: resolved.permissions,
         pin: '',
         isActive: true,
         createdAt: Date.now(),

@@ -1,13 +1,17 @@
-import { ChangeEvent, useMemo, useRef, useState } from 'react';
+import { ChangeEvent, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
   CheckSquare,
+  ChevronLeft,
+  ChevronRight,
   Download,
   FileSpreadsheet,
+  ImagePlus,
   Lock,
   MapPin,
   RefreshCw,
+  RotateCcw,
   Search,
   Square,
   Store,
@@ -28,6 +32,8 @@ import {
   ProductCategory,
   StocktakeSession,
   SystemStockItem,
+  UserPermissions,
+  UserRole,
   UserSystemStockDataset,
 } from '../types/stocktaking';
 import {
@@ -36,8 +42,12 @@ import {
   parseSystemStockExcelWithStores,
 } from '../utils/excelData';
 import { unwrapBarcodeText } from '../utils/excelHelper';
+import { sanitizeItemImageUrl } from '../utils/imageHelper';
 import { expandBarcodeCandidates } from '../utils/gs1';
+import { getDefaultPermissionsForRole } from '../utils/permissions';
 import { mergeSessionSystemStocks } from '../utils/sessionAccess';
+
+const COMPARISON_PAGE_SIZE = 50;
 
 export interface SessionComparisonDataset {
   countedItems: CountedItem[];
@@ -51,6 +61,8 @@ interface ComparisonTabProps {
   locale: Locale;
   strings: StocktakingStrings;
   isOwner?: boolean;
+  userRole?: UserRole;
+  permissions?: UserPermissions;
   currentUserName?: string;
   activeSession: StocktakeSession | null;
   allSessions: StocktakeSession[];
@@ -63,6 +75,8 @@ interface ComparisonTabProps {
   systemFileName: string;
   sessionReviews?: Record<string, ComparisonReview>;
   onUpsertComparisonReview?: (review: ComparisonReview) => void;
+  onDeleteComparisonRow?: (row: ComparisonRow) => Promise<void> | void;
+  onDeleteComparisonRowsBatch?: (rows: ComparisonRow[]) => Promise<void> | void;
   onUploadSystemStock: (items: SystemStockItem[], fileName: string) => void;
   onClearSystemStock: () => void;
   onUploadSystemStockForSession?: (
@@ -98,6 +112,7 @@ export function computeSessionComparisonRows(
     name: string;
     category: string;
     shelf: string;
+    imageUrl: string;
     systemQty: number;
     countedQty: number;
     hasSystemEntry: boolean;
@@ -123,6 +138,7 @@ export function computeSessionComparisonRows(
     if (!cleanBarcode) continue;
     const key = makeKey(cleanBarcode, sys.shelf);
     const existing = map.get(key);
+    const sysImg = sanitizeItemImageUrl(sys.imageUrl);
     if (!existing) {
       map.set(key, {
         key,
@@ -130,6 +146,7 @@ export function computeSessionComparisonRows(
         name: sys.name.trim(),
         category: sys.category || 'other',
         shelf: sys.shelf.trim(),
+        imageUrl: sysImg,
         systemQty: Number(sys.systemQty) || 0,
         countedQty: 0,
         hasSystemEntry: true,
@@ -139,6 +156,7 @@ export function computeSessionComparisonRows(
     } else {
       existing.systemQty += Number(sys.systemQty) || 0;
       if (!existing.name && sys.name.trim()) existing.name = sys.name.trim();
+      if (!existing.imageUrl && sysImg) existing.imageUrl = sysImg;
     }
   }
 
@@ -227,16 +245,22 @@ export function computeSessionComparisonRows(
       let combinedAcc = map.get(combinedKey);
       if (!combinedAcc) {
         let totalSys = 0;
+        let combinedImg = '';
         const shelfNames: string[] = [];
         for (const hit of sysHits) {
           const k = makeKey(hit.barcode, hit.shelf);
           const entry = map.get(k);
           if (entry) {
             totalSys += entry.systemQty;
+            if (!combinedImg && entry.imageUrl) {
+              combinedImg = entry.imageUrl;
+            }
             if (entry.shelf && !shelfNames.includes(entry.shelf)) {
               shelfNames.push(entry.shelf);
             }
             map.delete(k);
+          } else if (!combinedImg && hit.imageUrl) {
+            combinedImg = sanitizeItemImageUrl(hit.imageUrl);
           }
         }
         combinedAcc = {
@@ -245,6 +269,7 @@ export function computeSessionComparisonRows(
           name: sysHits[0].name.trim() || item.name.trim(),
           category: sysHits[0].category || item.category || 'other',
           shelf: shelfNames.join(locale === 'ar' ? '، ' : ', '),
+          imageUrl: combinedImg || sanitizeItemImageUrl(item.imageUrl),
           systemQty: totalSys,
           countedQty: 0,
           hasSystemEntry: true,
@@ -261,13 +286,16 @@ export function computeSessionComparisonRows(
         ? makeKey(resolvedCode, '__combined__')
         : makeKey(resolvedCode, resolvedShelf);
     let acc = map.get(key);
+    const countedImg = sanitizeItemImageUrl(item.imageUrl);
     if (!acc) {
+      const hitImg = sysHits.map((h) => sanitizeItemImageUrl(h.imageUrl)).find(Boolean) || '';
       acc = {
         key,
         barcode: resolvedCode,
         name: item.name.trim() || sysHits[0]?.name?.trim() || '',
         category: item.category || sysHits[0]?.category || 'other',
         shelf: resolvedShelf === '__combined__' ? '' : resolvedShelf,
+        imageUrl: countedImg || hitImg,
         systemQty: 0,
         countedQty: 0,
         hasSystemEntry: false,
@@ -278,6 +306,7 @@ export function computeSessionComparisonRows(
     } else {
       if (!acc.name && item.name.trim()) acc.name = item.name.trim();
       if (item.category && acc.category === 'other') acc.category = item.category;
+      if (countedImg) acc.imageUrl = countedImg;
     }
 
     acc.countedQty += item.quantity;
@@ -320,6 +349,7 @@ export function computeSessionComparisonRows(
       name: acc.name || unnamedLabel,
       category: acc.category || 'other',
       shelf: acc.shelf,
+      ...(acc.imageUrl ? { imageUrl: acc.imageUrl } : {}),
       systemQty: acc.systemQty,
       countedQty: acc.countedQty,
       difference,
@@ -339,6 +369,8 @@ export function ComparisonTab({
   locale,
   strings,
   isOwner = false,
+  userRole,
+  permissions,
   currentUserName = '',
   activeSession,
   allSessions,
@@ -351,6 +383,8 @@ export function ComparisonTab({
   systemFileName,
   sessionReviews = {},
   onUpsertComparisonReview,
+  onDeleteComparisonRow,
+  onDeleteComparisonRowsBatch,
   onUploadSystemStock,
   onClearSystemStock,
   onUploadSystemStockForSession,
@@ -358,6 +392,15 @@ export function ComparisonTab({
   onNotify,
 }: ComparisonTabProps) {
   const cp = strings.comparison;
+  const effectiveRole: UserRole = userRole ?? (isOwner ? 'owner' : 'counter');
+  const perms: UserPermissions = permissions ?? getDefaultPermissionsForRole(effectiveRole);
+  const canUploadSystem = perms.canUploadExcel || perms.canManageSessions;
+  const canReview = perms.canReviewComparison;
+  const canDeleteRows = perms.canDeleteComparisonRows;
+  const canViewSysQty = perms.viewSystemQty;
+  const canExport = perms.canExportReports;
+  const isReadOnlyComparison = !canReview && !canDeleteRows && !canUploadSystem;
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [sessionScope, setSessionScope] = useState<string>('ALL');
@@ -367,6 +410,11 @@ export function ComparisonTab({
   const [searchQuery, setSearchQuery] = useState('');
   const [notesDraftByKey, setNotesDraftByKey] = useState<Record<string, string>>({});
   const [uploadSummaryBanner, setUploadSummaryBanner] = useState<string | null>(null);
+  const [confirmDeleteRowKey, setConfirmDeleteRowKey] = useState<string | null>(null);
+  const [confirmClearBatchOpen, setConfirmClearBatchOpen] = useState(false);
+  const [isDeletingBatch, setIsDeletingBatch] = useState(false);
+  const [currentPage, setCurrentPage] = useState(1);
+  const [previewImageUrl, setPreviewImageUrl] = useState<string | null>(null);
 
   const scopedSessions = useMemo(() => {
     if (allSessions.length === 0) return activeSession ? [activeSession] : [];
@@ -451,7 +499,7 @@ export function ComparisonTab({
   const handleFileUpload = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
-    if (!file) return;
+    if (!file || !canUploadSystem) return;
     try {
       const parsed = await parseSystemStockExcelWithStores(file);
       if (parsed.items.length === 0) {
@@ -471,6 +519,7 @@ export function ComparisonTab({
           const shelfNorm = (row.shelf || '').trim().replace(/\s+/g, ' ').toLowerCase();
           const k = `${code}::${shelfNorm}`;
           const prev = deduped.get(k);
+          const cleanImg = sanitizeItemImageUrl(row.imageUrl);
           if (!prev) {
             deduped.set(k, {
               barcode: code,
@@ -478,11 +527,13 @@ export function ComparisonTab({
               shelf: row.shelf.trim(),
               category: row.category,
               systemQty: Number(row.systemQty) || 0,
+              ...(cleanImg ? { imageUrl: cleanImg } : {}),
             });
           } else {
             prev.systemQty += Number(row.systemQty) || 0;
             if (!prev.name && row.name) prev.name = row.name;
             if (!prev.category && row.category) prev.category = row.category;
+            if (!prev.imageUrl && cleanImg) prev.imageUrl = cleanImg;
           }
         }
         return Array.from(deduped.values());
@@ -726,8 +777,58 @@ export function ComparisonTab({
     });
   }, [comparisonRows, statusFilter, shelfFilter, userFilter, searchQuery]);
 
+  const hasActiveFilter =
+    effectiveScope !== 'ALL' ||
+    statusFilter !== 'all' ||
+    shelfFilter !== 'ALL' ||
+    userFilter !== 'ALL' ||
+    searchQuery.trim() !== '';
+
+  const totalPages = Math.max(1, Math.ceil(filteredRows.length / COMPARISON_PAGE_SIZE));
+  const safePage = Math.min(currentPage, totalPages);
+  const paginatedRows = useMemo(() => {
+    const start = (safePage - 1) * COMPARISON_PAGE_SIZE;
+    return filteredRows.slice(start, start + COMPARISON_PAGE_SIZE);
+  }, [filteredRows, safePage]);
+
+  useEffect(() => {
+    setCurrentPage(1);
+    setConfirmClearBatchOpen(false);
+    setConfirmDeleteRowKey(null);
+  }, [effectiveScope, statusFilter, shelfFilter, userFilter, searchQuery]);
+
+  const handleResetFilters = () => {
+    setSessionScope('ALL');
+    setStatusFilter('all');
+    setShelfFilter('ALL');
+    setUserFilter('ALL');
+    setSearchQuery('');
+    setCurrentPage(1);
+    setConfirmClearBatchOpen(false);
+  };
+
+  const handleConfirmSingleDelete = async (row: ComparisonRow) => {
+    if (!canDeleteRows || !onDeleteComparisonRow) return;
+    setConfirmDeleteRowKey(null);
+    await onDeleteComparisonRow(row);
+    onNotify(cp.deletedRowToast(row.name || row.barcode), 'info');
+  };
+
+  const handleConfirmClearBatch = async () => {
+    if (!canDeleteRows || !onDeleteComparisonRowsBatch || filteredRows.length === 0) return;
+    setIsDeletingBatch(true);
+    const countToDelete = filteredRows.length;
+    try {
+      await onDeleteComparisonRowsBatch(filteredRows);
+      setConfirmClearBatchOpen(false);
+      onNotify(cp.clearedBatchToast(countToDelete), 'info');
+    } finally {
+      setIsDeletingBatch(false);
+    }
+  };
+
   const handleToggleMatched = (r: ComparisonRow) => {
-    if (!isOwner || !onUpsertComparisonReview || !r.sessionId) return;
+    if (!canReview || !onUpsertComparisonReview || !r.sessionId) return;
     const rowKey = r.rowKey || r.key.slice(r.sessionId.length + 2);
     const nextMatched = !r.matched;
     const draftNotes = Object.prototype.hasOwnProperty.call(notesDraftByKey, r.key)
@@ -745,7 +846,7 @@ export function ComparisonTab({
   };
 
   const commitNotes = (r: ComparisonRow) => {
-    if (!isOwner || !onUpsertComparisonReview || !r.sessionId) return;
+    if (!canReview || !onUpsertComparisonReview || !r.sessionId) return;
     if (!Object.prototype.hasOwnProperty.call(notesDraftByKey, r.key)) return;
     const nextNotes = (notesDraftByKey[r.key] ?? '').trim();
     const existingNotes = (r.notes ?? '').trim();
@@ -886,7 +987,7 @@ export function ComparisonTab({
               onChange={handleFileUpload}
               className="hidden"
             />
-            {targetSession && (
+            {canUploadSystem && targetSession && (
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
@@ -913,7 +1014,7 @@ export function ComparisonTab({
               <span>{cp.downloadSampleBtn}</span>
             </button>
 
-            {targetHasBaseline && (
+            {canUploadSystem && targetHasBaseline && (
               <button
                 type="button"
                 onClick={handleClearTargetSystemStock}
@@ -924,25 +1025,27 @@ export function ComparisonTab({
               </button>
             )}
 
-            <button
-              type="button"
-              disabled={filteredRows.length === 0}
-              onClick={() =>
-                exportComparisonExcel({
-                  storeName: isAllStoresScope ? '' : targetSession?.clientName || '',
-                  rows: filteredRows,
-                  categories,
-                  locale,
-                  isAllStores: isAllStoresScope,
-                })
-              }
-              className="min-h-[44px] px-4 inline-flex items-center gap-2 text-xs sm:text-sm font-extrabold rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-40 cursor-pointer"
-            >
-              <Download className="w-4 h-4" aria-hidden="true" />
-              <span>
-                {isAllStoresScope ? cp.exportAllComparisonBtn : cp.exportComparisonBtn}
-              </span>
-            </button>
+            {canExport && (
+              <button
+                type="button"
+                disabled={filteredRows.length === 0}
+                onClick={() =>
+                  exportComparisonExcel({
+                    storeName: isAllStoresScope ? '' : targetSession?.clientName || '',
+                    rows: filteredRows,
+                    categories,
+                    locale,
+                    isAllStores: isAllStoresScope,
+                  })
+                }
+                className="min-h-[44px] px-4 inline-flex items-center gap-2 text-xs sm:text-sm font-extrabold rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-40 cursor-pointer"
+              >
+                <Download className="w-4 h-4" aria-hidden="true" />
+                <span>
+                  {isAllStoresScope ? cp.exportAllComparisonBtn : cp.exportComparisonBtn}
+                </span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -997,6 +1100,13 @@ export function ComparisonTab({
                 <span>{cp.refreshAllStoresBtn}</span>
               </button>
             )}
+          </div>
+        )}
+
+        {isReadOnlyComparison && (
+          <div className="pt-2 text-xs font-bold text-amber-700 dark:text-amber-300 flex items-center gap-1.5">
+            <Lock className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span>{cp.readOnlyViewerHint}</span>
           </div>
         )}
       </section>
@@ -1072,47 +1182,101 @@ export function ComparisonTab({
           ))}
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-          <div className="relative">
-            <Search
-              className="w-4 h-4 text-neutral-400 absolute top-1/2 -translate-y-1/2 start-3 pointer-events-none"
-              aria-hidden="true"
-            />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder={cp.searchPlaceholder}
-              className="w-full min-h-[42px] ps-9 pe-3 rounded-xl border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-xs sm:text-sm focus:outline-none focus:border-[#F75D08]"
-            />
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 flex-1">
+            <div className="relative">
+              <Search
+                className="w-4 h-4 text-neutral-400 absolute top-1/2 -translate-y-1/2 start-3 pointer-events-none"
+                aria-hidden="true"
+              />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder={cp.searchPlaceholder}
+                className="w-full min-h-[42px] ps-9 pe-3 rounded-xl border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-xs sm:text-sm focus:outline-none focus:border-[#F75D08]"
+              />
+            </div>
+
+            <select
+              value={shelfFilter}
+              onChange={(e) => setShelfFilter(e.target.value)}
+              className="min-h-[42px] px-3 rounded-xl border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-xs sm:text-sm font-semibold"
+            >
+              <option value="ALL">{cp.shelfFilterAll}</option>
+              {uniqueShelves.map((s) => (
+                <option key={s} value={s}>
+                  {s}
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={userFilter}
+              onChange={(e) => setUserFilter(e.target.value)}
+              className="min-h-[42px] px-3 rounded-xl border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-xs sm:text-sm font-semibold"
+            >
+              <option value="ALL">{cp.userFilterAll}</option>
+              {uniqueUsers.map((u) => (
+                <option key={u} value={u}>
+                  {u}
+                </option>
+              ))}
+            </select>
           </div>
 
-          <select
-            value={shelfFilter}
-            onChange={(e) => setShelfFilter(e.target.value)}
-            className="min-h-[42px] px-3 rounded-xl border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-xs sm:text-sm font-semibold"
-          >
-            <option value="ALL">{cp.shelfFilterAll}</option>
-            {uniqueShelves.map((s) => (
-              <option key={s} value={s}>
-                {s}
-              </option>
-            ))}
-          </select>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {hasActiveFilter && (
+              <button
+                type="button"
+                onClick={handleResetFilters}
+                className="min-h-[42px] px-3 inline-flex items-center gap-1.5 text-xs font-bold rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 hover:border-[#F75D08] cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5 text-[#F75D08]" aria-hidden="true" />
+                <span>{cp.resetFiltersBtn}</span>
+              </button>
+            )}
 
-          <select
-            value={userFilter}
-            onChange={(e) => setUserFilter(e.target.value)}
-            className="min-h-[42px] px-3 rounded-xl border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-xs sm:text-sm font-semibold"
-          >
-            <option value="ALL">{cp.userFilterAll}</option>
-            {uniqueUsers.map((u) => (
-              <option key={u} value={u}>
-                {u}
-              </option>
-            ))}
-          </select>
+            {canDeleteRows && onDeleteComparisonRowsBatch && filteredRows.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setConfirmClearBatchOpen((prev) => !prev)}
+                className="min-h-[42px] px-3.5 inline-flex items-center gap-1.5 text-xs font-extrabold rounded-xl border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300 hover:bg-rose-600 hover:text-white transition-colors cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>
+                  {cp.clearFilteredBtn} ({filteredRows.length.toLocaleString('en-US')})
+                </span>
+              </button>
+            )}
+          </div>
         </div>
+
+        {confirmClearBatchOpen && canDeleteRows && filteredRows.length > 0 && (
+          <div className="rounded-xl border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 p-3 flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs sm:text-sm font-bold text-rose-800 dark:text-rose-200">
+              {cp.clearFilteredConfirm(filteredRows.length, hasActiveFilter)}
+            </p>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={isDeletingBatch}
+                onClick={handleConfirmClearBatch}
+                className="min-h-[36px] px-3.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold disabled:opacity-50 cursor-pointer"
+              >
+                {cp.confirmDeleteRowBtn}
+              </button>
+              <button
+                type="button"
+                disabled={isDeletingBatch}
+                onClick={() => setConfirmClearBatchOpen(false)}
+                className="min-h-[36px] px-3 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-xs font-bold cursor-pointer"
+              >
+                {strings.owner.cancelAction}
+              </button>
+            </div>
+          </div>
+        )}
 
         {filteredRows.length === 0 ? (
           <div className="py-10 text-center space-y-1">
@@ -1122,136 +1286,274 @@ export function ComparisonTab({
             <p className="text-xs text-neutral-500">{cp.emptyBody}</p>
           </div>
         ) : (
-          <div className="overflow-x-auto rounded-xl border border-neutral-200 dark:border-neutral-800">
-            <table className="w-full text-xs sm:text-sm text-start border-collapse">
-              <thead className="bg-neutral-50 dark:bg-neutral-950 text-xs font-bold text-neutral-600 dark:text-neutral-400 border-b border-neutral-200 dark:border-neutral-800">
-                <tr>
-                  <th className="py-3 px-3 text-start whitespace-nowrap">{cp.columns.barcode}</th>
-                  <th className="py-3 px-3 text-start">{cp.columns.name}</th>
-                  <th className="py-3 px-3 text-start whitespace-nowrap">{cp.columns.shelf}</th>
-                  <th className="py-3 px-3 text-center whitespace-nowrap">{cp.columns.systemQty}</th>
-                  <th className="py-3 px-3 text-center whitespace-nowrap">{cp.columns.countedQty}</th>
-                  <th className="py-3 px-3 text-center whitespace-nowrap">{cp.columns.difference}</th>
-                  <th className="py-3 px-3 text-start">{cp.columns.users}</th>
-                  <th className="py-3 px-3 text-start whitespace-nowrap">
-                    {locale === 'ar' ? 'اسم المحل / العميل' : 'Store / Client'}
-                  </th>
-                  <th className="py-3 px-3 text-start whitespace-nowrap">{cp.columns.status}</th>
-                  <th className="py-3 px-3 text-center whitespace-nowrap">
-                    <span className="inline-flex items-center gap-1">
-                      <Lock className="w-3 h-3 text-[#F75D08]" aria-hidden="true" />
-                      <span>{cp.columns.reconciled}</span>
-                    </span>
-                  </th>
-                  <th className="py-3 px-3 text-start whitespace-nowrap min-w-[180px]">
-                    {cp.columns.notes}
-                  </th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
-                {filteredRows.map((r) => {
-                  const draftNote = Object.prototype.hasOwnProperty.call(notesDraftByKey, r.key)
-                    ? notesDraftByKey[r.key]
-                    : r.notes || '';
-                  return (
-                    <tr
-                      key={r.key}
-                      className={`hover:bg-neutral-50/70 dark:hover:bg-neutral-800/30 ${
-                        r.matched ? 'bg-emerald-50/30 dark:bg-emerald-950/10' : ''
-                      }`}
-                    >
-                      <td className="py-3 px-3 font-mono text-xs tabular-nums whitespace-nowrap">
-                        {r.barcode}
-                      </td>
-                      <td className="py-3 px-3">
-                        <p className="font-bold text-neutral-900 dark:text-white">{r.name}</p>
-                        <p className="text-[11px] text-neutral-500">
-                          {getCategoryLabel(r.category, categories, locale)}
-                        </p>
-                      </td>
-                      <td className="py-3 px-3 whitespace-nowrap">
-                        {r.shelf ? (
-                          <span className="inline-flex items-center gap-1 font-bold text-amber-800 dark:text-amber-300">
-                            <MapPin className="w-3.5 h-3.5 text-[#F75D08]" />
-                            {r.shelf}
-                          </span>
-                        ) : (
-                          '—'
-                        )}
-                      </td>
-                      <td className="py-3 px-3 text-center font-mono font-bold tabular-nums">
-                        {r.systemQty}
-                      </td>
-                      <td className="py-3 px-3 text-center font-mono font-extrabold tabular-nums">
-                        {r.countedQty}
-                      </td>
-                      <td className="py-3 px-3 text-center font-mono font-extrabold tabular-nums">
-                        {r.difference > 0 ? `+${r.difference}` : r.difference}
-                      </td>
-                      <td className="py-3 px-3 text-xs text-neutral-600 dark:text-neutral-300">
-                        {r.usersLabel || '—'}
-                      </td>
-                      <td className="py-3 px-3 text-xs font-bold text-neutral-700 dark:text-neutral-200 whitespace-nowrap">
-                        {r.storeName || targetSession?.clientName || '—'}
-                      </td>
-                      <td className="py-3 px-3 whitespace-nowrap">{renderStatusBadge(r)}</td>
-                      <td className="py-3 px-3 text-center whitespace-nowrap">
-                        <button
-                          type="button"
-                          disabled={!isOwner || !onUpsertComparisonReview}
-                          onClick={() => handleToggleMatched(r)}
-                          title={cp.ownerOnlyMatchHint}
-                          aria-pressed={Boolean(r.matched)}
-                          className={`min-h-[34px] px-2.5 inline-flex items-center gap-1.5 rounded-lg border text-xs font-extrabold transition ${
-                            r.matched
-                              ? 'bg-emerald-600 text-white border-emerald-600 hover:bg-emerald-700'
-                              : 'bg-neutral-50 dark:bg-neutral-950 text-neutral-700 dark:text-neutral-300 border-neutral-300 dark:border-neutral-700 hover:border-emerald-500'
-                          } disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer`}
-                        >
-                          {r.matched ? (
-                            <CheckSquare className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+          <>
+            <div className="overflow-x-auto rounded-xl border border-neutral-200 dark:border-neutral-800">
+              <table className="w-full text-xs sm:text-sm text-start border-collapse">
+                <thead className="bg-neutral-50 dark:bg-neutral-950 text-xs font-bold text-neutral-600 dark:text-neutral-400 border-b border-neutral-200 dark:border-neutral-800">
+                  <tr>
+                    <th className="py-3 px-3 text-start whitespace-nowrap">{cp.columns.barcode}</th>
+                    <th className="py-3 px-3 text-start">{cp.columns.name}</th>
+                    <th className="py-3 px-3 text-start whitespace-nowrap">{cp.columns.shelf}</th>
+                    {canViewSysQty && (
+                      <th className="py-3 px-3 text-center whitespace-nowrap">{cp.columns.systemQty}</th>
+                    )}
+                    <th className="py-3 px-3 text-center whitespace-nowrap">{cp.columns.countedQty}</th>
+                    {canViewSysQty && (
+                      <th className="py-3 px-3 text-center whitespace-nowrap">{cp.columns.difference}</th>
+                    )}
+                    <th className="py-3 px-3 text-start">{cp.columns.users}</th>
+                    <th className="py-3 px-3 text-start whitespace-nowrap">
+                      {locale === 'ar' ? 'اسم المحل / العميل' : 'Store / Client'}
+                    </th>
+                    <th className="py-3 px-3 text-start whitespace-nowrap">{cp.columns.status}</th>
+                    <th className="py-3 px-3 text-center whitespace-nowrap">
+                      <span className="inline-flex items-center gap-1">
+                        <Lock className="w-3 h-3 text-[#F75D08]" aria-hidden="true" />
+                        <span>{cp.columns.reconciled}</span>
+                      </span>
+                    </th>
+                    <th className="py-3 px-3 text-start whitespace-nowrap min-w-[180px]">
+                      {cp.columns.notes}
+                    </th>
+                    {canDeleteRows && onDeleteComparisonRow && (
+                      <th className="py-3 px-3 text-center whitespace-nowrap">
+                        {locale === 'ar' ? 'حذف' : 'Delete'}
+                      </th>
+                    )}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
+                  {paginatedRows.map((r) => {
+                    const draftNote = Object.prototype.hasOwnProperty.call(notesDraftByKey, r.key)
+                      ? notesDraftByKey[r.key]
+                      : r.notes || '';
+                    const isConfirmingRow = confirmDeleteRowKey === r.key;
+                    return (
+                      <tr
+                        key={r.key}
+                        className={`hover:bg-neutral-50/70 dark:hover:bg-neutral-800/30 ${
+                          r.matched ? 'bg-emerald-50/30 dark:bg-emerald-950/10' : ''
+                        }`}
+                      >
+                        <td className="py-3 px-3 font-mono text-xs tabular-nums whitespace-nowrap">
+                          {r.barcode}
+                        </td>
+                        <td className="py-3 px-3">
+                          <div className="flex items-center gap-2.5">
+                            {sanitizeItemImageUrl(r.imageUrl) ? (
+                              <button
+                                type="button"
+                                onClick={() => setPreviewImageUrl(sanitizeItemImageUrl(r.imageUrl))}
+                                title={strings.picture.previewTitle}
+                                className="w-10 h-10 rounded-lg overflow-hidden border border-neutral-200 dark:border-neutral-700 bg-white shrink-0 cursor-pointer hover:ring-2 hover:ring-[#F75D08]"
+                              >
+                                <img
+                                  src={sanitizeItemImageUrl(r.imageUrl)}
+                                  alt={r.name}
+                                  className="w-full h-full object-cover"
+                                />
+                              </button>
+                            ) : (
+                              <span
+                                title={strings.picture.noPicture}
+                                className="w-10 h-10 rounded-lg border border-dashed border-neutral-200 dark:border-neutral-700 text-neutral-300 dark:text-neutral-700 inline-flex items-center justify-center shrink-0"
+                              >
+                                <ImagePlus className="w-4 h-4" aria-hidden="true" />
+                              </span>
+                            )}
+                            <div className="min-w-0">
+                              <p className="font-bold text-neutral-900 dark:text-white">{r.name}</p>
+                              <p className="text-[11px] text-neutral-500">
+                                {getCategoryLabel(r.category, categories, locale)}
+                              </p>
+                            </div>
+                          </div>
+                        </td>
+                        <td className="py-3 px-3 whitespace-nowrap">
+                          {r.shelf ? (
+                            <span className="inline-flex items-center gap-1 font-bold text-amber-800 dark:text-amber-300">
+                              <MapPin className="w-3.5 h-3.5 text-[#F75D08]" />
+                              {r.shelf}
+                            </span>
                           ) : (
-                            <Square className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                            '—'
                           )}
-                          <span>{r.matched ? cp.reconciledYes : cp.reconciledNo}</span>
-                        </button>
-                      </td>
-                      <td className="py-2.5 px-3 min-w-[180px]">
-                        <input
-                          type="text"
-                          maxLength={500}
-                          disabled={!isOwner || !onUpsertComparisonReview}
-                          value={draftNote}
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            setNotesDraftByKey((prev) => ({ ...prev, [r.key]: val }));
-                          }}
-                          onBlur={() => commitNotes(r)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') {
-                              e.currentTarget.blur();
-                            } else if (e.key === 'Escape') {
-                              setNotesDraftByKey((prev) => {
-                                const copy = { ...prev };
-                                delete copy[r.key];
-                                return copy;
-                              });
-                              e.currentTarget.blur();
-                            }
-                          }}
-                          placeholder={cp.notesPlaceholder}
-                          aria-label={cp.columns.notes}
-                          className="w-full min-h-[34px] px-2.5 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-xs focus:outline-none focus:border-[#F75D08] disabled:opacity-60"
-                        />
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+                        </td>
+                        {canViewSysQty && (
+                          <td className="py-3 px-3 text-center font-mono font-bold tabular-nums">
+                            {r.systemQty}
+                          </td>
+                        )}
+                        <td className="py-3 px-3 text-center font-mono font-extrabold tabular-nums">
+                          {r.countedQty}
+                        </td>
+                        {canViewSysQty && (
+                          <td className="py-3 px-3 text-center font-mono font-extrabold tabular-nums">
+                            {r.difference > 0 ? `+${r.difference}` : r.difference}
+                          </td>
+                        )}
+                        <td className="py-3 px-3 text-xs text-neutral-600 dark:text-neutral-300">
+                          {r.usersLabel || '—'}
+                        </td>
+                        <td className="py-3 px-3 text-xs font-bold text-neutral-700 dark:text-neutral-200 whitespace-nowrap">
+                          {r.storeName || targetSession?.clientName || '—'}
+                        </td>
+                        <td className="py-3 px-3 whitespace-nowrap">{renderStatusBadge(r)}</td>
+                        <td className="py-3 px-3 text-center whitespace-nowrap">
+                          <button
+                            type="button"
+                            disabled={!canReview || !onUpsertComparisonReview}
+                            onClick={() => handleToggleMatched(r)}
+                            title={cp.ownerOnlyMatchHint}
+                            aria-pressed={Boolean(r.matched)}
+                            className={`min-h-[34px] px-2.5 inline-flex items-center gap-1.5 rounded-lg border text-xs font-extrabold transition ${
+                              r.matched
+                                ? 'bg-emerald-600 text-white border-emerald-600 hover:bg-emerald-700'
+                                : 'bg-neutral-50 dark:bg-neutral-950 text-neutral-700 dark:text-neutral-300 border-neutral-300 dark:border-neutral-700 hover:border-emerald-500'
+                            } disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer`}
+                          >
+                            {r.matched ? (
+                              <CheckSquare className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                            ) : (
+                              <Square className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                            )}
+                            <span>{r.matched ? cp.reconciledYes : cp.reconciledNo}</span>
+                          </button>
+                        </td>
+                        <td className="py-2.5 px-3 min-w-[180px]">
+                          <input
+                            type="text"
+                            maxLength={500}
+                            disabled={!canReview || !onUpsertComparisonReview}
+                            value={draftNote}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              setNotesDraftByKey((prev) => ({ ...prev, [r.key]: val }));
+                            }}
+                            onBlur={() => commitNotes(r)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.currentTarget.blur();
+                              } else if (e.key === 'Escape') {
+                                setNotesDraftByKey((prev) => {
+                                  const copy = { ...prev };
+                                  delete copy[r.key];
+                                  return copy;
+                                });
+                                e.currentTarget.blur();
+                              }
+                            }}
+                            placeholder={cp.notesPlaceholder}
+                            aria-label={cp.columns.notes}
+                            className="w-full min-h-[34px] px-2.5 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-xs focus:outline-none focus:border-[#F75D08] disabled:opacity-60"
+                          />
+                        </td>
+                        {canDeleteRows && onDeleteComparisonRow && (
+                          <td className="py-2.5 px-3 text-center whitespace-nowrap">
+                            {isConfirmingRow ? (
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => void handleConfirmSingleDelete(r)}
+                                  className="min-h-[30px] px-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-extrabold cursor-pointer"
+                                >
+                                  {cp.confirmDeleteRowBtn}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteRowKey(null)}
+                                  aria-label={strings.owner.cancelAction}
+                                  className="min-h-[30px] min-w-[30px] inline-flex items-center justify-center rounded-lg border border-neutral-300 dark:border-neutral-700 text-neutral-500 hover:text-neutral-800 cursor-pointer"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteRowKey(r.key)}
+                                aria-label={cp.deleteRowAria}
+                                title={cp.deleteRowAria}
+                                className="min-h-[34px] min-w-[34px] inline-flex items-center justify-center rounded-lg border border-rose-200 dark:border-rose-900/60 text-rose-600 dark:text-rose-400 hover:bg-rose-600 hover:text-white transition-colors cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                              </button>
+                            )}
+                          </td>
+                        )}
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            {filteredRows.length > COMPARISON_PAGE_SIZE && (
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+                <p className="text-xs font-bold text-neutral-600 dark:text-neutral-400">
+                  {strings.quickCount.paginationPageOf(safePage, totalPages, filteredRows.length)}
+                </p>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={safePage <= 1}
+                    onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                    className="min-h-[36px] px-3 inline-flex items-center gap-1 rounded-xl border border-neutral-200 dark:border-neutral-700 text-xs font-bold disabled:opacity-40 cursor-pointer"
+                  >
+                    <ChevronRight className="w-3.5 h-3.5 rtl:rotate-0 ltr:rotate-180" aria-hidden="true" />
+                    <span>{strings.quickCount.paginationPrev}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={safePage >= totalPages}
+                    onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                    className="min-h-[36px] px-3 inline-flex items-center gap-1 rounded-xl border border-neutral-200 dark:border-neutral-700 text-xs font-bold disabled:opacity-40 cursor-pointer"
+                  >
+                    <span>{strings.quickCount.paginationNext}</span>
+                    <ChevronLeft className="w-3.5 h-3.5 rtl:rotate-0 ltr:rotate-180" aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+            )}
+          </>
         )}
       </section>
+
+      {previewImageUrl && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={strings.picture.previewTitle}
+          onClick={() => setPreviewImageUrl(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="relative max-w-lg w-full rounded-2xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 p-3 space-y-2.5 shadow-2xl"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-sm font-extrabold text-neutral-900 dark:text-white">
+                {strings.picture.previewTitle}
+              </p>
+              <button
+                type="button"
+                onClick={() => setPreviewImageUrl(null)}
+                aria-label={strings.picture.closePreview}
+                className="w-8 h-8 rounded-lg border border-neutral-200 dark:border-neutral-700 inline-flex items-center justify-center text-neutral-500 hover:text-neutral-900 dark:hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="rounded-xl overflow-hidden bg-neutral-100 dark:bg-neutral-950 flex items-center justify-center max-h-[70vh]">
+              <img
+                src={previewImageUrl}
+                alt={strings.picture.previewTitle}
+                className="max-h-[70vh] w-auto object-contain"
+              />
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

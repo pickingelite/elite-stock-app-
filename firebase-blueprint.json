@@ -18,10 +18,14 @@
         },
         "role": {
           "type": "string",
-          "enum": ["owner", "counter"]
+          "enum": ["owner", "supervisor", "viewer", "counter"]
         },
         "isActive": {
           "type": "boolean"
+        },
+        "permissions": {
+          "type": "object",
+          "description": "Granular feature and visibility boolean flags customized by the Owner."
         },
         "createdAt": {
           "type": "string",
@@ -80,10 +84,19 @@
         },
         "role": {
           "type": "string",
-          "enum": ["owner", "counter"]
+          "enum": ["owner", "supervisor", "viewer", "counter"]
         },
         "isActive": {
           "type": "boolean"
+        },
+        "permissions": {
+          "type": "object",
+          "description": "Granular feature and visibility boolean flags customized by the Owner."
+        },
+        "provisionedUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]*$"
         },
         "addedByUid": {
           "type": "string",
@@ -120,7 +133,7 @@
         },
         "role": {
           "type": "string",
-          "enum": ["owner", "counter"]
+          "enum": ["owner", "supervisor", "viewer", "counter"]
         },
         "pin": {
           "type": "string",
@@ -146,6 +159,10 @@
         "canUploadExcel": {
           "type": "boolean",
           "description": "Whether this counter user is allowed to upload or replace their own Excel file."
+        },
+        "permissions": {
+          "type": "object",
+          "description": "Granular feature and visibility boolean flags customized by the Owner."
         },
         "clientCreatedAt": {
           "type": "number"
@@ -338,6 +355,12 @@
           "type": "string",
           "maxLength": 800000
         },
+        "chunkIndex": {
+          "type": "number"
+        },
+        "chunkCount": {
+          "type": "number"
+        },
         "uploadedAtMs": {
           "type": "number"
         },
@@ -422,6 +445,10 @@
         "userBreakdown": {
           "type": "object"
         },
+        "imageUrl": {
+          "type": "string",
+          "maxLength": 35000
+        },
         "clientUpdatedAt": {
           "type": "number"
         },
@@ -480,6 +507,10 @@
         "shelf": {
           "type": "string",
           "maxLength": 80
+        },
+        "imageUrl": {
+          "type": "string",
+          "maxLength": 35000
         },
         "source": {
           "type": "string",
@@ -632,6 +663,40 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "AppSecuritySetting": {
+      "title": "AppSecuritySetting",
+      "description": "Salted SHA-256 hash configuration for protecting full session cancellation.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "cancelPasswordHash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64
+        },
+        "cancelPasswordSalt": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 64
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "cancelPasswordHash", "cancelPasswordSalt", "updatedByUid", "updatedAt"]
     }
   },
   "firestore": {
@@ -700,6 +765,12 @@
         "$ref": "#/entities/CatalogItem"
       },
       "description": "Shared imported and learned SKU catalog entries synchronized across team devices."
+    },
+    "/appSettings/{settingId}": {
+      "schema": {
+        "$ref": "#/entities/AppSecuritySetting"
+      },
+      "description": "Owner-configured security settings including hashed session cancellation password."
     }
   }
 }
