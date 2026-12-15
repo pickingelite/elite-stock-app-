@@ -44,8 +44,16 @@ import {
 import { unwrapBarcodeText } from '../utils/excelHelper';
 import { sanitizeItemImageUrl } from '../utils/imageHelper';
 import { expandBarcodeCandidates } from '../utils/gs1';
+import {
+  EMPTY_HIERARCHY_FILTER,
+  HierarchyFilterState,
+  itemMatchesHierarchyFilter,
+} from '../utils/hierarchy';
 import { getDefaultPermissionsForRole } from '../utils/permissions';
+import { SecurityPasswordRecord } from '../utils/securityCrypto';
 import { mergeSessionSystemStocks } from '../utils/sessionAccess';
+import { HierarchicalFilterBar } from './HierarchicalFilterBar';
+import { OwnerSecretCodeModal } from './OwnerSecretCodeModal';
 
 const COMPARISON_PAGE_SIZE = 50;
 
@@ -63,6 +71,7 @@ interface ComparisonTabProps {
   isOwner?: boolean;
   userRole?: UserRole;
   permissions?: UserPermissions;
+  securityConfig?: SecurityPasswordRecord | null;
   currentUserName?: string;
   activeSession: StocktakeSession | null;
   allSessions: StocktakeSession[];
@@ -113,6 +122,16 @@ export function computeSessionComparisonRows(
     name: string;
     category: string;
     shelf: string;
+    actualCategory?: string;
+    actualLocation?: string;
+    traxLocation?: string;
+    traxCategory?: string;
+    bin?: string;
+    pn?: string;
+    sn?: string;
+    excelActualQty?: number;
+    excelVariance?: number;
+    excelNote?: string;
     imageUrl: string;
     systemQty: number;
     countedQty: number;
@@ -132,21 +151,56 @@ export function computeSessionComparisonRows(
 
   const map = new Map<string, Acc>();
   const normShelf = (s: string) => s.trim().replace(/\s+/g, ' ').toLowerCase();
-  const makeKey = (b: string, s: string) => `${unwrapBarcodeText(b)}::${normShelf(s)}`;
+  const makeFullKey = (
+    b: string,
+    sh: string,
+    loc = '',
+    trax = '',
+    pn = '',
+    sn = ''
+  ) =>
+    [
+      unwrapBarcodeText(b),
+      normShelf(loc),
+      normShelf(trax),
+      normShelf(sh),
+      normShelf(pn),
+      normShelf(sn),
+    ].join('::');
+
+  const keyForSys = (sys: SystemStockItem) =>
+    makeFullKey(
+      sys.barcode,
+      sys.bin || sys.shelf || '',
+      sys.actualLocation || '',
+      sys.traxLocation || '',
+      sys.pn || '',
+      sys.sn || ''
+    );
 
   for (const sys of systemStock) {
     const cleanBarcode = unwrapBarcodeText(sys.barcode);
     if (!cleanBarcode) continue;
-    const key = makeKey(cleanBarcode, sys.shelf);
+    const key = keyForSys(sys);
     const existing = map.get(key);
     const sysImg = sanitizeItemImageUrl(sys.imageUrl);
     if (!existing) {
       map.set(key, {
         key,
         barcode: cleanBarcode,
-        name: sys.name.trim(),
+        name: (sys.description || sys.name || '').trim(),
         category: sys.category || 'other',
-        shelf: sys.shelf.trim(),
+        shelf: (sys.bin || sys.shelf || sys.traxLocation || sys.actualLocation || '').trim(),
+        ...(sys.actualCategory ? { actualCategory: sys.actualCategory } : {}),
+        ...(sys.actualLocation ? { actualLocation: sys.actualLocation } : {}),
+        ...(sys.traxLocation ? { traxLocation: sys.traxLocation } : {}),
+        ...(sys.traxCategory ? { traxCategory: sys.traxCategory } : {}),
+        ...(sys.bin ? { bin: sys.bin } : {}),
+        ...(sys.pn ? { pn: sys.pn } : {}),
+        ...(sys.sn ? { sn: sys.sn } : {}),
+        ...(sys.actualQty !== undefined ? { excelActualQty: sys.actualQty } : {}),
+        ...(sys.variance !== undefined ? { excelVariance: sys.variance } : {}),
+        ...(sys.note ? { excelNote: sys.note } : {}),
         imageUrl: sysImg,
         systemQty: Number(sys.systemQty) || 0,
         countedQty: 0,
@@ -164,12 +218,12 @@ export function computeSessionComparisonRows(
   // Track which multi-location barcodes have at least one location-specific count
   const multiLocHasShelfCount = new Set<string>();
   for (const item of countedItems) {
-    const sNorm = normShelf(item.shelf || '');
+    const sNorm = normShelf(item.bin || item.shelf || '');
     if (!sNorm) continue;
     const rawCode = unwrapBarcodeText(item.barcode);
     for (const candidate of expandBarcodeCandidates(rawCode)) {
       const hits = systemByBarcode.get(candidate);
-      if (hits && hits.some((h) => normShelf(h.shelf) === sNorm)) {
+      if (hits && hits.some((h) => normShelf(h.bin || h.shelf) === sNorm)) {
         multiLocHasShelfCount.add(candidate);
         break;
       }
@@ -177,12 +231,12 @@ export function computeSessionComparisonRows(
   }
 
   // Track single-entry system SKUs whose shelf may be adopted from the first counted row
-  const singleSysResolvedShelf = new Map<string, string>();
+  const singleSysResolvedKey = new Map<string, string>();
 
   for (const item of countedItems) {
     const rawCode = unwrapBarcodeText(item.barcode);
     let resolvedCode = rawCode;
-    let resolvedShelf = (item.shelf || '').trim();
+    let resolvedShelf = (item.bin || item.shelf || '').trim();
 
     const exactHit = systemByBarcode.get(rawCode);
     let sysHits: SystemStockItem[] = exactHit && exactHit.length > 0 ? exactHit : [];
@@ -198,13 +252,14 @@ export function computeSessionComparisonRows(
       }
     }
 
+    let resolvedAccKey = '';
+
     if (sysHits.length === 1) {
       const onlyHit = sysHits[0];
-      const prevMovedShelf = singleSysResolvedShelf.get(resolvedCode);
-      if (prevMovedShelf !== undefined) {
-        if (!onlyHit.shelf.trim() && resolvedShelf) {
-          const movedKey = makeKey(resolvedCode, prevMovedShelf);
-          const sysEntry = map.get(movedKey);
+      const prevMovedKey = singleSysResolvedKey.get(resolvedCode);
+      if (prevMovedKey !== undefined) {
+        if (!(onlyHit.bin || onlyHit.shelf || '').trim() && resolvedShelf) {
+          const sysEntry = map.get(prevMovedKey);
           if (sysEntry) {
             const sep = locale === 'ar' ? '، ' : ', ';
             const existingShelves = sysEntry.shelf
@@ -216,86 +271,142 @@ export function computeSessionComparisonRows(
             }
           }
         }
-        resolvedShelf = prevMovedShelf;
+        resolvedAccKey = prevMovedKey;
       } else {
-        const exactKey = makeKey(resolvedCode, resolvedShelf);
-        const sysKey = makeKey(onlyHit.barcode, onlyHit.shelf);
-
+        const sysKey = keyForSys(onlyHit);
         if (!resolvedShelf) {
-          resolvedShelf = onlyHit.shelf.trim();
-        } else if (!map.has(exactKey) && map.has(sysKey)) {
+          resolvedAccKey = sysKey;
+        } else if (map.has(sysKey)) {
           const sysEntry = map.get(sysKey)!;
-          if (!onlyHit.shelf.trim()) {
+          if (!(onlyHit.bin || onlyHit.shelf || '').trim()) {
+            const nextKey = makeFullKey(
+              resolvedCode,
+              resolvedShelf,
+              onlyHit.actualLocation || item.actualLocation || '',
+              onlyHit.traxLocation || item.traxLocation || '',
+              onlyHit.pn || item.pn || '',
+              onlyHit.sn || item.sn || ''
+            );
             map.delete(sysKey);
-            sysEntry.key = exactKey;
+            sysEntry.key = nextKey;
             sysEntry.shelf = resolvedShelf;
-            map.set(exactKey, sysEntry);
-            singleSysResolvedShelf.set(resolvedCode, resolvedShelf);
+            map.set(nextKey, sysEntry);
+            singleSysResolvedKey.set(resolvedCode, nextKey);
+            resolvedAccKey = nextKey;
+          } else if (normShelf(onlyHit.bin || onlyHit.shelf) === normShelf(resolvedShelf)) {
+            resolvedAccKey = sysKey;
+            singleSysResolvedKey.set(resolvedCode, sysKey);
           } else {
-            resolvedShelf = onlyHit.shelf.trim();
-            singleSysResolvedShelf.set(resolvedCode, resolvedShelf);
+            resolvedAccKey = makeFullKey(
+              resolvedCode,
+              resolvedShelf,
+              item.actualLocation || '',
+              item.traxLocation || '',
+              item.pn || '',
+              item.sn || ''
+            );
           }
         }
       }
-    } else if (
-      sysHits.length > 1 &&
-      !resolvedShelf &&
-      !multiLocHasShelfCount.has(resolvedCode)
-    ) {
-      const combinedKey = makeKey(resolvedCode, '__combined__');
-      let combinedAcc = map.get(combinedKey);
-      if (!combinedAcc) {
-        let totalSys = 0;
-        let combinedImg = '';
-        const shelfNames: string[] = [];
-        for (const hit of sysHits) {
-          const k = makeKey(hit.barcode, hit.shelf);
-          const entry = map.get(k);
-          if (entry) {
-            totalSys += entry.systemQty;
-            if (!combinedImg && entry.imageUrl) {
-              combinedImg = entry.imageUrl;
+    } else if (sysHits.length > 1) {
+      if (!resolvedShelf && !multiLocHasShelfCount.has(resolvedCode)) {
+        const combinedKey = makeFullKey(resolvedCode, '__combined__');
+        let combinedAcc = map.get(combinedKey);
+        if (!combinedAcc) {
+          let totalSys = 0;
+          let combinedImg = '';
+          const shelfNames: string[] = [];
+          for (const hit of sysHits) {
+            const k = keyForSys(hit);
+            const entry = map.get(k);
+            if (entry) {
+              totalSys += entry.systemQty;
+              if (!combinedImg && entry.imageUrl) {
+                combinedImg = entry.imageUrl;
+              }
+              if (entry.shelf && !shelfNames.includes(entry.shelf)) {
+                shelfNames.push(entry.shelf);
+              }
+              map.delete(k);
+            } else if (!combinedImg && hit.imageUrl) {
+              combinedImg = sanitizeItemImageUrl(hit.imageUrl);
             }
-            if (entry.shelf && !shelfNames.includes(entry.shelf)) {
-              shelfNames.push(entry.shelf);
-            }
-            map.delete(k);
-          } else if (!combinedImg && hit.imageUrl) {
-            combinedImg = sanitizeItemImageUrl(hit.imageUrl);
           }
+          combinedAcc = {
+            key: combinedKey,
+            barcode: resolvedCode,
+            name: sysHits[0].name.trim() || item.name.trim(),
+            category: sysHits[0].category || item.category || 'other',
+            shelf: shelfNames.join(locale === 'ar' ? '، ' : ', '),
+            ...(sysHits[0].actualCategory ? { actualCategory: sysHits[0].actualCategory } : {}),
+            ...(sysHits[0].actualLocation ? { actualLocation: sysHits[0].actualLocation } : {}),
+            ...(sysHits[0].traxLocation ? { traxLocation: sysHits[0].traxLocation } : {}),
+            ...(sysHits[0].traxCategory ? { traxCategory: sysHits[0].traxCategory } : {}),
+            ...(sysHits[0].pn ? { pn: sysHits[0].pn } : {}),
+            imageUrl: combinedImg || sanitizeItemImageUrl(item.imageUrl),
+            systemQty: totalSys,
+            countedQty: 0,
+            hasSystemEntry: true,
+            userBreakdown: {},
+            updatedAt: 0,
+          };
+          map.set(combinedKey, combinedAcc);
         }
-        combinedAcc = {
-          key: combinedKey,
-          barcode: resolvedCode,
-          name: sysHits[0].name.trim() || item.name.trim(),
-          category: sysHits[0].category || item.category || 'other',
-          shelf: shelfNames.join(locale === 'ar' ? '، ' : ', '),
-          imageUrl: combinedImg || sanitizeItemImageUrl(item.imageUrl),
-          systemQty: totalSys,
-          countedQty: 0,
-          hasSystemEntry: true,
-          userBreakdown: {},
-          updatedAt: 0,
-        };
-        map.set(combinedKey, combinedAcc);
+        resolvedAccKey = combinedKey;
+      } else {
+        // Match against the exact hierarchy hit if available
+        const exactHierarchyHit = sysHits.find((h) => {
+          if (item.actualLocation && normShelf(h.actualLocation || '') !== normShelf(item.actualLocation)) {
+            return false;
+          }
+          if (item.traxLocation && normShelf(h.traxLocation || '') !== normShelf(item.traxLocation)) {
+            return false;
+          }
+          if (resolvedShelf && normShelf(h.bin || h.shelf || '') !== normShelf(resolvedShelf)) {
+            return false;
+          }
+          if (item.pn && h.pn && normShelf(h.pn) !== normShelf(item.pn)) return false;
+          if (item.sn && h.sn && normShelf(h.sn) !== normShelf(item.sn)) return false;
+          return true;
+        });
+        const shelfOnlyHit =
+          exactHierarchyHit ??
+          sysHits.find((h) => normShelf(h.bin || h.shelf || '') === normShelf(resolvedShelf));
+        if (shelfOnlyHit) {
+          resolvedAccKey = keyForSys(shelfOnlyHit);
+        }
       }
-      resolvedShelf = '__combined__';
     }
 
     const key =
-      resolvedShelf === '__combined__'
-        ? makeKey(resolvedCode, '__combined__')
-        : makeKey(resolvedCode, resolvedShelf);
+      resolvedAccKey ||
+      makeFullKey(
+        resolvedCode,
+        resolvedShelf,
+        item.actualLocation || '',
+        item.traxLocation || '',
+        item.pn || '',
+        item.sn || ''
+      );
+
     let acc = map.get(key);
     const countedImg = sanitizeItemImageUrl(item.imageUrl);
     if (!acc) {
       const hitImg = sysHits.map((h) => sanitizeItemImageUrl(h.imageUrl)).find(Boolean) || '';
+      const refHit = sysHits[0];
       acc = {
         key,
         barcode: resolvedCode,
-        name: item.name.trim() || sysHits[0]?.name?.trim() || '',
-        category: item.category || sysHits[0]?.category || 'other',
-        shelf: resolvedShelf === '__combined__' ? '' : resolvedShelf,
+        name: item.name.trim() || refHit?.name?.trim() || '',
+        category: item.category || refHit?.category || 'other',
+        shelf: resolvedShelf,
+        actualCategory: item.actualCategory || refHit?.actualCategory,
+        actualLocation: item.actualLocation || refHit?.actualLocation,
+        traxLocation: item.traxLocation || refHit?.traxLocation,
+        traxCategory: item.traxCategory || refHit?.traxCategory,
+        bin: item.bin || resolvedShelf || refHit?.bin,
+        pn: item.pn || refHit?.pn,
+        sn: item.sn || refHit?.sn,
         imageUrl: countedImg || hitImg,
         systemQty: 0,
         countedQty: 0,
@@ -307,6 +418,13 @@ export function computeSessionComparisonRows(
     } else {
       if (!acc.name && item.name.trim()) acc.name = item.name.trim();
       if (item.category && acc.category === 'other') acc.category = item.category;
+      if (!acc.actualCategory && item.actualCategory) acc.actualCategory = item.actualCategory;
+      if (!acc.actualLocation && item.actualLocation) acc.actualLocation = item.actualLocation;
+      if (!acc.traxLocation && item.traxLocation) acc.traxLocation = item.traxLocation;
+      if (!acc.traxCategory && item.traxCategory) acc.traxCategory = item.traxCategory;
+      if (!acc.bin && item.bin) acc.bin = item.bin;
+      if (!acc.pn && item.pn) acc.pn = item.pn;
+      if (!acc.sn && item.sn) acc.sn = item.sn;
       if (countedImg) acc.imageUrl = countedImg;
     }
 
@@ -350,6 +468,16 @@ export function computeSessionComparisonRows(
       name: acc.name || unnamedLabel,
       category: acc.category || 'other',
       shelf: acc.shelf,
+      ...(acc.actualCategory ? { actualCategory: acc.actualCategory } : {}),
+      ...(acc.actualLocation ? { actualLocation: acc.actualLocation } : {}),
+      ...(acc.traxLocation ? { traxLocation: acc.traxLocation } : {}),
+      ...(acc.traxCategory ? { traxCategory: acc.traxCategory } : {}),
+      ...(acc.bin ? { bin: acc.bin } : {}),
+      ...(acc.pn ? { pn: acc.pn } : {}),
+      ...(acc.sn ? { sn: acc.sn } : {}),
+      ...(acc.excelActualQty !== undefined ? { excelActualQty: acc.excelActualQty } : {}),
+      ...(acc.excelVariance !== undefined ? { excelVariance: acc.excelVariance } : {}),
+      ...(acc.excelNote ? { excelNote: acc.excelNote } : {}),
       ...(acc.imageUrl ? { imageUrl: acc.imageUrl } : {}),
       systemQty: acc.systemQty,
       countedQty: acc.countedQty,
@@ -372,6 +500,7 @@ export function ComparisonTab({
   isOwner = false,
   userRole,
   permissions,
+  securityConfig,
   currentUserName = '',
   activeSession,
   allSessions,
@@ -412,7 +541,9 @@ export function ComparisonTab({
 
   const [sessionScope, setSessionScope] = useState<string>('ALL');
   const [statusFilter, setStatusFilter] = useState<FilterStatus>('all');
-  const [shelfFilter, setShelfFilter] = useState<string>('ALL');
+  const [hierarchyFilter, setHierarchyFilter] = useState<HierarchyFilterState>(
+    EMPTY_HIERARCHY_FILTER
+  );
   const [userFilter, setUserFilter] = useState<string>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
   const [notesDraftByKey, setNotesDraftByKey] = useState<Record<string, string>>({});
@@ -424,6 +555,19 @@ export function ComparisonTab({
   const [isDeletingBatch, setIsDeletingBatch] = useState(false);
   const [currentPage, setCurrentPage] = useState(1);
   const [previewImageUrl, setPreviewImageUrl] = useState<string | null>(null);
+  const [pendingSecretAction, setPendingSecretAction] = useState<
+    | {
+        type: 'replace-system';
+        grouped: Array<{ session: StocktakeSession; items: SystemStockItem[] }>;
+        fileName: string;
+        summaryMsg: string;
+      }
+    | { type: 'clear-system' }
+    | { type: 'delete-row'; row: ComparisonRow }
+    | { type: 'clear-batch'; rows: ComparisonRow[] }
+    | { type: 'zero-qty'; row: ComparisonRow; newQty: number }
+    | null
+  >(null);
 
   useEffect(() => {
     if (!previewImageUrl) return;
@@ -529,28 +673,38 @@ export function ComparisonTab({
       }
 
       const normStore = (s: string) => s.trim().replace(/\s+/g, ' ').toLowerCase();
+      const normKeyPart = (s: string) => s.trim().replace(/\s+/g, ' ').toLowerCase();
       const dedupeSystemItems = (rows: SystemStockItem[]): SystemStockItem[] => {
         const deduped = new Map<string, SystemStockItem>();
         for (const row of rows) {
           const code = unwrapBarcodeText(row.barcode);
           if (!code) continue;
-          const shelfNorm = (row.shelf || '').trim().replace(/\s+/g, ' ').toLowerCase();
-          const k = `${code}::${shelfNorm}`;
+          const k = [
+            code,
+            normKeyPart(row.actualLocation || ''),
+            normKeyPart(row.traxLocation || ''),
+            normKeyPart(row.bin || row.shelf || ''),
+            normKeyPart(row.pn || ''),
+            normKeyPart(row.sn || ''),
+          ].join('::');
           const prev = deduped.get(k);
           const cleanImg = sanitizeItemImageUrl(row.imageUrl);
           if (!prev) {
             deduped.set(k, {
+              ...row,
               barcode: code,
               name: row.name,
-              shelf: row.shelf.trim(),
+              shelf: (row.bin || row.shelf || row.traxLocation || row.actualLocation || '').trim(),
               category: row.category,
               systemQty: Number(row.systemQty) || 0,
               ...(cleanImg ? { imageUrl: cleanImg } : {}),
             });
           } else {
             prev.systemQty += Number(row.systemQty) || 0;
+            if (prev.allQty !== undefined) prev.allQty = prev.systemQty;
             if (!prev.name && row.name) prev.name = row.name;
             if (!prev.category && row.category) prev.category = row.category;
+            if (!prev.actualCategory && row.actualCategory) prev.actualCategory = row.actualCategory;
             if (!prev.imageUrl && cleanImg) prev.imageUrl = cleanImg;
           }
         }
@@ -619,6 +773,8 @@ export function ComparisonTab({
       let totalUpdatedCounted = 0;
       let totalMatchedEqual = 0;
       let totalVariances = 0;
+      let replacesExistingStock = false;
+      const preparedGroups: Array<{ session: StocktakeSession; items: SystemStockItem[] }> = [];
 
       for (const { session: sess, rows: rawRows } of groupedBySessionId.values()) {
         const cleanItems = dedupeSystemItems(rawRows);
@@ -630,6 +786,10 @@ export function ComparisonTab({
           (activeSession && sess.id === activeSession.id
             ? { countedItems, systemStock, systemFileName, reviews: sessionReviews }
             : { countedItems: [], systemStock: [], systemFileName: '', reviews: {} });
+
+        if (existingDs.systemStock.length > 0) {
+          replacesExistingStock = true;
+        }
 
         const nextMerged = mergeSessionSystemStocks(cleanItems, existingDs.userSystemStocks);
         const nextRows = computeSessionComparisonRows(
@@ -648,11 +808,7 @@ export function ComparisonTab({
           }
         }
 
-        if (onUploadSystemStockForSession) {
-          onUploadSystemStockForSession(sess.id, cleanItems, file.name);
-        } else {
-          onUploadSystemStock(cleanItems, file.name);
-        }
+        preparedGroups.push({ session: sess, items: cleanItems });
       }
 
       const summaryMsg =
@@ -663,16 +819,36 @@ export function ComparisonTab({
               updatedCounted: totalUpdatedCounted,
               matchedCount: totalMatchedEqual,
               varianceCount: totalVariances,
-              storesCount: groupedBySessionId.size,
+              storesCount: preparedGroups.length,
             })
           : cp.uploadSummaryNoCounted(
               file.name,
               totalUploadedRows,
-              groupedBySessionId.size
+              preparedGroups.length
             );
 
-      setUploadSummaryBanner(summaryMsg);
-      onNotify(summaryMsg, 'success');
+      const commitPreparedGroups = () => {
+        for (const { session: sess, items: cleanItems } of preparedGroups) {
+          if (onUploadSystemStockForSession) {
+            onUploadSystemStockForSession(sess.id, cleanItems, file.name);
+          } else {
+            onUploadSystemStock(cleanItems, file.name);
+          }
+        }
+        setUploadSummaryBanner(summaryMsg);
+        onNotify(summaryMsg, 'success');
+      };
+
+      if (replacesExistingStock) {
+        setPendingSecretAction({
+          type: 'replace-system',
+          grouped: preparedGroups,
+          fileName: file.name,
+          summaryMsg,
+        });
+      } else {
+        commitPreparedGroups();
+      }
     } catch {
       onNotify(
         locale === 'ar' ? 'تعذر قراءة الملف.' : 'Could not read Excel/CSV file.',
@@ -682,11 +858,7 @@ export function ComparisonTab({
   };
 
   const handleClearTargetSystemStock = () => {
-    if (targetSession && onClearSystemStockForSession) {
-      onClearSystemStockForSession(targetSession.id);
-    } else {
-      onClearSystemStock();
-    }
+    setPendingSecretAction({ type: 'clear-system' });
   };
 
   const comparisonRows = useMemo<ComparisonRow[]>(() => {
@@ -732,14 +904,6 @@ export function ComparisonTab({
     strings.quickCount.unnamedItem,
   ]);
 
-  const uniqueShelves = useMemo(() => {
-    const set = new Set<string>();
-    for (const r of comparisonRows) {
-      if (r.shelf) set.add(r.shelf);
-    }
-    return Array.from(set).sort();
-  }, [comparisonRows]);
-
   const uniqueUsers = useMemo(() => {
     const set = new Set<string>();
     for (const r of comparisonRows) {
@@ -781,24 +945,33 @@ export function ComparisonTab({
       ) {
         return false;
       }
-      if (shelfFilter !== 'ALL' && row.shelf !== shelfFilter) return false;
+      if (!itemMatchesHierarchyFilter(row, hierarchyFilter)) return false;
       if (userFilter !== 'ALL' && !(row.userBreakdown[userFilter] > 0)) return false;
       if (!q) return true;
       return (
         row.barcode.toLowerCase().includes(q) ||
         row.name.toLowerCase().includes(q) ||
         row.shelf.toLowerCase().includes(q) ||
+        (row.actualCategory || '').toLowerCase().includes(q) ||
+        (row.actualLocation || '').toLowerCase().includes(q) ||
+        (row.traxLocation || '').toLowerCase().includes(q) ||
+        (row.bin || '').toLowerCase().includes(q) ||
+        (row.pn || '').toLowerCase().includes(q) ||
+        (row.sn || '').toLowerCase().includes(q) ||
         (row.storeName || '').toLowerCase().includes(q) ||
         row.usersLabel.toLowerCase().includes(q) ||
         (row.notes || '').toLowerCase().includes(q)
       );
     });
-  }, [comparisonRows, statusFilter, shelfFilter, userFilter, searchQuery]);
+  }, [comparisonRows, statusFilter, hierarchyFilter, userFilter, searchQuery]);
 
   const hasActiveFilter =
     effectiveScope !== 'ALL' ||
     statusFilter !== 'all' ||
-    shelfFilter !== 'ALL' ||
+    hierarchyFilter.actualCategory !== 'ALL' ||
+    hierarchyFilter.actualLocation !== 'ALL' ||
+    hierarchyFilter.traxLocation !== 'ALL' ||
+    hierarchyFilter.bin !== 'ALL' ||
     userFilter !== 'ALL' ||
     searchQuery.trim() !== '';
 
@@ -813,36 +986,28 @@ export function ComparisonTab({
     setCurrentPage(1);
     setConfirmClearBatchOpen(false);
     setConfirmDeleteRowKey(null);
-  }, [effectiveScope, statusFilter, shelfFilter, userFilter, searchQuery]);
+  }, [effectiveScope, statusFilter, hierarchyFilter, userFilter, searchQuery]);
 
   const handleResetFilters = () => {
     setSessionScope('ALL');
     setStatusFilter('all');
-    setShelfFilter('ALL');
+    setHierarchyFilter(EMPTY_HIERARCHY_FILTER);
     setUserFilter('ALL');
     setSearchQuery('');
     setCurrentPage(1);
     setConfirmClearBatchOpen(false);
   };
 
-  const handleConfirmSingleDelete = async (row: ComparisonRow) => {
+  const handleConfirmSingleDelete = (row: ComparisonRow) => {
     if (!canDeleteRows || !onDeleteComparisonRow) return;
     setConfirmDeleteRowKey(null);
-    await onDeleteComparisonRow(row);
-    onNotify(cp.deletedRowToast(row.name || row.barcode), 'info');
+    setPendingSecretAction({ type: 'delete-row', row });
   };
 
-  const handleConfirmClearBatch = async () => {
+  const handleConfirmClearBatch = () => {
     if (!canDeleteRows || !onDeleteComparisonRowsBatch || filteredRows.length === 0) return;
-    setIsDeletingBatch(true);
-    const countToDelete = filteredRows.length;
-    try {
-      await onDeleteComparisonRowsBatch(filteredRows);
-      setConfirmClearBatchOpen(false);
-      onNotify(cp.clearedBatchToast(countToDelete), 'info');
-    } finally {
-      setIsDeletingBatch(false);
-    }
+    setConfirmClearBatchOpen(false);
+    setPendingSecretAction({ type: 'clear-batch', rows: [...filteredRows] });
   };
 
   const handleToggleMatched = (r: ComparisonRow) => {
@@ -898,6 +1063,10 @@ export function ComparisonTab({
     if (!raw) return;
     const parsed = Number.parseInt(raw, 10);
     if (Number.isNaN(parsed) || parsed < 0 || parsed === r.countedQty) return;
+    if (parsed === 0) {
+      setPendingSecretAction({ type: 'zero-qty', row: r, newQty: 0 });
+      return;
+    }
     setSavingQtyKey(r.key);
     try {
       await onInlineEditCountedQty(r, parsed);
@@ -974,30 +1143,37 @@ export function ComparisonTab({
                   : `Consolidated mode: ${loadedStoresStats.withSystem}/${loadedStoresStats.totalStores} stores have a system file (${loadedStoresStats.totalSysRows.toLocaleString('en-US')} rows)`}
               </p>
             ) : (
-              <p
-                className={`text-xs font-bold pt-1 ${
-                  targetHasSystem
-                    ? 'text-emerald-700 dark:text-emerald-400'
-                    : 'text-neutral-500 dark:text-neutral-400'
-                }`}
-              >
-                {targetHasSystem
-                  ? targetUserFilesCount > 0 && !targetHasBaseline
-                    ? locale === 'ar'
-                      ? `تم دمج ${targetMergedSystemStock.length.toLocaleString('en-US')} سجل من ملفات ${targetUserFilesCount} مستخدم`
-                      : `Merged ${targetMergedSystemStock.length.toLocaleString('en-US')} rows from ${targetUserFilesCount} user Excel file(s)`
-                    : `${cp.loadedSystemInfo(
-                        targetMergedSystemStock.length,
-                        targetDataset.systemFileName
-                      )}${
-                        targetUserFilesCount > 0
-                          ? locale === 'ar'
-                            ? ` + (${targetUserFilesCount} ملفات مستخدمين)`
-                            : ` + (${targetUserFilesCount} user files)`
-                          : ''
-                      }`
-                  : cp.noSystemInfo}
-              </p>
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <p
+                  className={`text-xs font-bold ${
+                    targetHasSystem
+                      ? 'text-emerald-700 dark:text-emerald-400'
+                      : 'text-neutral-500 dark:text-neutral-400'
+                  }`}
+                >
+                  {targetHasSystem
+                    ? targetUserFilesCount > 0 && !targetHasBaseline
+                      ? locale === 'ar'
+                        ? `تم دمج ${targetMergedSystemStock.length.toLocaleString('en-US')} سجل من ملفات ${targetUserFilesCount} مستخدم`
+                        : `Merged ${targetMergedSystemStock.length.toLocaleString('en-US')} rows from ${targetUserFilesCount} user Excel file(s)`
+                      : `${cp.loadedSystemInfo(
+                          targetMergedSystemStock.length,
+                          targetDataset.systemFileName
+                        )}${
+                          targetUserFilesCount > 0
+                            ? locale === 'ar'
+                              ? ` + (${targetUserFilesCount} ملفات مستخدمين)`
+                              : ` + (${targetUserFilesCount} user files)`
+                            : ''
+                        }`
+                    : cp.noSystemInfo}
+                </p>
+                {targetHasSystem && (
+                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-extrabold bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-800">
+                    {strings.owner.lockedCatalogBadge}
+                  </span>
+                )}
+              </div>
             )}
             <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
               {cp.reUploadHint}
@@ -1108,7 +1284,7 @@ export function ComparisonTab({
               value={effectiveScope}
               onChange={(e) => {
                 setSessionScope(e.target.value);
-                setShelfFilter('ALL');
+                setHierarchyFilter(EMPTY_HIERARCHY_FILTER);
                 setUserFilter('ALL');
               }}
               className="min-h-[40px] px-3 rounded-xl border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-xs sm:text-sm font-bold focus:outline-none focus:border-[#F75D08]"
@@ -1226,8 +1402,16 @@ export function ComparisonTab({
           ))}
         </div>
 
+        <HierarchicalFilterBar
+          locale={locale}
+          strings={strings}
+          items={comparisonRows}
+          value={hierarchyFilter}
+          onChange={setHierarchyFilter}
+        />
+
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 flex-1">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 flex-1">
             <div className="relative">
               <Search
                 className="w-4 h-4 text-neutral-400 absolute top-1/2 -translate-y-1/2 start-3 pointer-events-none"
@@ -1241,19 +1425,6 @@ export function ComparisonTab({
                 className="w-full min-h-[42px] ps-9 pe-3 rounded-xl border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-xs sm:text-sm focus:outline-none focus:border-[#F75D08]"
               />
             </div>
-
-            <select
-              value={shelfFilter}
-              onChange={(e) => setShelfFilter(e.target.value)}
-              className="min-h-[42px] px-3 rounded-xl border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-xs sm:text-sm font-semibold"
-            >
-              <option value="ALL">{cp.shelfFilterAll}</option>
-              {uniqueShelves.map((s) => (
-                <option key={s} value={s}>
-                  {s}
-                </option>
-              ))}
-            </select>
 
             <select
               value={userFilter}
@@ -1405,19 +1576,26 @@ export function ComparisonTab({
                                 <ImagePlus className="w-4 h-4" aria-hidden="true" />
                               </span>
                             )}
-                            <div className="min-w-0">
+                            <div className="min-w-0 space-y-0.5">
                               <p className="font-bold text-neutral-900 dark:text-white">{r.name}</p>
                               <p className="text-[11px] text-neutral-500">
-                                {getCategoryLabel(r.category, categories, locale)}
+                                {r.actualCategory || getCategoryLabel(r.category, categories, locale)}
+                                {r.pn ? ` • PN: ${r.pn}` : ''}
+                                {r.sn ? ` • SN: ${r.sn}` : ''}
                               </p>
+                              {(r.actualLocation || r.traxLocation) && (
+                                <p className="text-[10px] font-semibold text-neutral-500 dark:text-neutral-400">
+                                  {[r.actualLocation, r.traxLocation].filter(Boolean).join(' ➔ ')}
+                                </p>
+                              )}
                             </div>
                           </div>
                         </td>
                         <td className="py-3 px-3 whitespace-nowrap">
-                          {r.shelf ? (
+                          {r.bin || r.shelf ? (
                             <span className="inline-flex items-center gap-1 font-bold text-amber-800 dark:text-amber-300">
                               <MapPin className="w-3.5 h-3.5 text-[#F75D08]" />
-                              {r.shelf}
+                              {r.bin || r.shelf}
                             </span>
                           ) : (
                             '—'
@@ -1632,6 +1810,69 @@ export function ComparisonTab({
           </div>
         </div>
       )}
+
+      <OwnerSecretCodeModal
+        isOpen={pendingSecretAction !== null}
+        strings={strings}
+        securityConfig={securityConfig}
+        actionDescription={
+          pendingSecretAction?.type === 'replace-system'
+            ? strings.owner.secretCodeActionReplaceExcel
+            : pendingSecretAction?.type === 'clear-system'
+              ? strings.owner.secretCodeActionClearCatalog
+              : strings.owner.secretCodeActionZeroOrDelete
+        }
+        onClose={() => setPendingSecretAction(null)}
+        onVerified={async () => {
+          const action = pendingSecretAction;
+          if (!action) return;
+          if (action.type === 'replace-system') {
+            for (const { session: sess, items: cleanItems } of action.grouped) {
+              if (onUploadSystemStockForSession) {
+                onUploadSystemStockForSession(sess.id, cleanItems, action.fileName);
+              } else {
+                onUploadSystemStock(cleanItems, action.fileName);
+              }
+            }
+            setUploadSummaryBanner(action.summaryMsg);
+            onNotify(action.summaryMsg, 'success');
+          } else if (action.type === 'clear-system') {
+            if (targetSession && onClearSystemStockForSession) {
+              onClearSystemStockForSession(targetSession.id);
+            } else {
+              onClearSystemStock();
+            }
+          } else if (action.type === 'delete-row') {
+            if (onDeleteComparisonRow) {
+              await onDeleteComparisonRow(action.row);
+              onNotify(cp.deletedRowToast(action.row.name || action.row.barcode), 'info');
+            }
+          } else if (action.type === 'clear-batch') {
+            if (onDeleteComparisonRowsBatch && action.rows.length > 0) {
+              setIsDeletingBatch(true);
+              try {
+                await onDeleteComparisonRowsBatch(action.rows);
+                onNotify(cp.clearedBatchToast(action.rows.length), 'info');
+              } finally {
+                setIsDeletingBatch(false);
+              }
+            }
+          } else if (action.type === 'zero-qty' && onInlineEditCountedQty) {
+            setSavingQtyKey(action.row.key);
+            try {
+              await onInlineEditCountedQty(action.row, action.newQty);
+              onNotify(
+                locale === 'ar'
+                  ? `تم تحديث الكمية المجرودة للصنف (${action.row.name || action.row.barcode}) إلى ${action.newQty}`
+                  : `Updated counted quantity for (${action.row.name || action.row.barcode}) to ${action.newQty}`,
+                'success'
+              );
+            } finally {
+              setSavingQtyKey((cur) => (cur === action.row.key ? null : cur));
+            }
+          }
+        }}
+      />
     </div>
   );
 }

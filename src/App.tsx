@@ -30,8 +30,10 @@ import {
   UserSystemStockDataset,
 } from './types/stocktaking';
 import {
+  clearCatalogDb,
   deleteCatalogItemsByBarcodes,
   ensurePreloadedCatalogSeeded,
+  getAllCatalogItems,
   syncCatalogFromCloudSnapshot,
   upsertCatalogItems,
 } from './utils/catalogDb';
@@ -60,6 +62,7 @@ import {
   syncOrQueueMutation,
   upsertOwnerInviteCloud,
 } from './utils/cloudSync';
+import { convertSystemStockToCatalogItems } from './utils/excelData';
 import { unwrapBarcodeText } from './utils/excelHelper';
 import {
   auth,
@@ -99,6 +102,8 @@ import {
   saveActiveSessionId,
   saveActiveTab,
   saveBatchCompletedAt,
+  saveCachedOwnerInvites,
+  saveCatalogMeta,
   saveCategories,
   saveCurrentUser,
   saveLocale,
@@ -110,6 +115,7 @@ import {
   saveStocktakeNotifications,
   saveTeamAccounts,
   saveTheme,
+  stripLegacyDemoAccounts,
 } from './utils/storage';
 import { getPendingOutbox } from './utils/syncOutbox';
 
@@ -262,9 +268,15 @@ export default function App() {
     }
     const before = getPendingOutbox().length;
     if (before > 0) setSyncStatus('syncing');
-    const remaining = await flushPendingOutbox();
-    setPendingCount(remaining);
-    setSyncStatus(remaining > 0 ? 'pending' : 'synced');
+    try {
+      const remaining = await flushPendingOutbox();
+      setPendingCount(remaining);
+      setSyncStatus(remaining > 0 ? 'pending' : 'synced');
+    } catch {
+      const remaining = getPendingOutbox().length;
+      setPendingCount(remaining);
+      setSyncStatus(remaining > 0 ? 'pending' : 'synced');
+    }
   }, [isOnline]);
 
   useEffect(() => {
@@ -426,7 +438,7 @@ export default function App() {
       );
       if (cloudTeam.length === 0 && !hasTeamOutbox) return;
       const map = new Map<string, AppUser>();
-      for (const acc of cloudTeam) map.set(acc.id, acc);
+      for (const acc of stripLegacyDemoAccounts(cloudTeam)) map.set(acc.id, acc);
       for (const mut of pending) {
         if (mut.type === 'upsert-team-account') {
           const acc = mut.payload as AppUser;
@@ -435,7 +447,11 @@ export default function App() {
           map.delete(mut.docId);
         }
       }
-      setTeamAccounts(Array.from(map.values()).sort((a, b) => a.createdAt - b.createdAt));
+      setTeamAccounts(
+        stripLegacyDemoAccounts(Array.from(map.values())).sort(
+          (a, b) => a.createdAt - b.createdAt
+        )
+      );
     });
 
     let unsubCats: (() => void) | undefined;
@@ -490,7 +506,10 @@ export default function App() {
           currentUser.isCloudAccount &&
           auth.currentUser
       );
-      unsubInvites = subscribeToOwnerInvites(isVerifiedOwner, setOwnerInvites);
+      unsubInvites = subscribeToOwnerInvites(isVerifiedOwner, (invites) => {
+        setOwnerInvites(invites);
+        saveCachedOwnerInvites(invites);
+      });
 
       if (currentUser.role === 'owner' || currentUserPerms?.canCancelSessions) {
         unsubSecurity = subscribeToSecuritySettings((cfg) => {
@@ -907,6 +926,37 @@ export default function App() {
     sessionReviews,
   ]);
 
+  // Automatically split & store uploaded Excel into the 4-category catalog & hierarchy tree
+  const autoOrganizeUploadedExcelToCatalog = useCallback(
+    async (
+      items: SystemStockItem[],
+      fileName: string,
+      uploadedAt: number,
+      updateMeta = true
+    ) => {
+      if (!items || items.length === 0) return;
+      const catalogRows = convertSystemStockToCatalogItems(items);
+      if (catalogRows.length === 0) return;
+      try {
+        await upsertCatalogItems(catalogRows);
+        if (updateMeta && fileName) {
+          saveCatalogMeta({
+            fileName,
+            itemCount: items.length,
+            lockedAtMs: uploadedAt,
+          });
+        }
+        setCatalogVersion((v) => v + 1);
+        queueCatalogBatchUpserts(catalogRows);
+        setPendingCount(getPendingOutbox().length);
+        void runFlush();
+      } catch {
+        // Keep UI non-blocking if local IDB or cloud quota fails
+      }
+    },
+    [runFlush]
+  );
+
   // Handlers
   const handleSignOut = async () => {
     setCurrentUser(null);
@@ -1040,6 +1090,7 @@ export default function App() {
       setSystemStock(attachedItems);
       setSystemFileName(attachedFileName);
       setSystemUploadedAtMs(now);
+      void autoOrganizeUploadedExcelToCatalog(attachedItems, attachedFileName, now);
     }
 
     if (Object.keys(userStocksMap).length > 0) {
@@ -1216,6 +1267,9 @@ export default function App() {
       uploadedAtMs: uploadedAt,
     });
     saveSessionSystemStock(targetSessionId, fileName, items, uploadedAt);
+    if (items.length > 0) {
+      void autoOrganizeUploadedExcelToCatalog(items, fileName, uploadedAt);
+    }
 
     if (targetSessionId === effectiveActiveSessionId) {
       setSystemStock(items);
@@ -1346,6 +1400,9 @@ export default function App() {
       delete nextMap[targetUserId];
     }
     saveSessionUserSystemStocks(targetSessionId, nextMap);
+    if (items.length > 0) {
+      void autoOrganizeUploadedExcelToCatalog(items, fileName, uploadedAt, false);
+    }
 
     if (targetSessionId === effectiveActiveSessionId) {
       setUserSystemStocks(nextMap);
@@ -1757,6 +1814,36 @@ export default function App() {
       }
     }
   };
+
+  const handleClearLocalCatalog = useCallback(async () => {
+    const existing = await getAllCatalogItems().catch(() => [] as CatalogItem[]);
+    const barcodes = existing.map((i) => i.barcode.trim()).filter(Boolean);
+    for (const code of barcodes) {
+      inFlightCatalogUpsertsRef.current.delete(code);
+      inFlightCatalogDeletesRef.current.add(code);
+    }
+    await clearCatalogDb();
+    saveCatalogMeta(null);
+    setCatalogVersion((v) => v + 1);
+    try {
+      if (barcodes.length > 0) {
+        if (navigator.onLine && auth.currentUser) {
+          await batchDeleteCatalogFromCloud(barcodes);
+        } else {
+          queueCatalogBatchDeletes(barcodes);
+        }
+      }
+    } catch {
+      if (barcodes.length > 0) {
+        queueCatalogBatchDeletes(barcodes);
+      }
+    } finally {
+      for (const code of barcodes) {
+        inFlightCatalogDeletesRef.current.delete(code);
+      }
+      setPendingCount(getPendingOutbox().length);
+    }
+  }, []);
 
   const handleSaveCategory = (cat: ProductCategory) => {
     setCategories((prev) => {
@@ -2235,7 +2322,12 @@ export default function App() {
           if (preferredSessionId) {
             setActiveSessionId(preferredSessionId);
           }
-          setActiveTab('quick-count');
+          const perms = resolveUserPermissions(user);
+          setActiveTab(
+            user.role === 'owner' || perms.viewOwnerDashboard
+              ? 'owner'
+              : 'quick-count'
+          );
         }}
       />
     );
@@ -2393,6 +2485,7 @@ export default function App() {
             onDeleteCountedItem={handleDeleteCountedItem}
             onDeleteCountedItemsBatch={handleDeleteCountedItemsBatch}
             onCompleteStocktake={handleCompleteUserStocktake}
+            securityConfig={securityConfig}
             onNotify={notify}
           />
         )}
@@ -2423,6 +2516,7 @@ export default function App() {
             onClearSystemStock={handleClearSystemStock}
             onUploadSystemStockForSession={handleUploadSystemStockForSession}
             onClearSystemStockForSession={handleClearSystemStockForSession}
+            securityConfig={securityConfig}
             onNotify={notify}
           />
         )}
@@ -2462,6 +2556,7 @@ export default function App() {
             }}
             onSyncCatalogItems={handleSyncCatalogItems}
             onDeleteCatalogItems={handleDeleteCatalogItems}
+            onClearLocalCatalog={handleClearLocalCatalog}
             catalogVersion={catalogVersion}
             onSaveCategory={handleSaveCategory}
             onDeleteCategory={handleDeleteCategory}

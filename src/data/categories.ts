@@ -1,6 +1,14 @@
 import { Locale, ProductCategory } from '../types/stocktaking';
 
+export const AVIATION_CORE_CATEGORIES: ProductCategory[] = [
+  { id: 'expendables', nameAr: 'Expendables (مستهلكات طيران)', nameEn: 'Expendables', isBuiltin: true },
+  { id: 'rotables', nameAr: 'Rotables (قطع دوارة)', nameEn: 'Rotables', isBuiltin: true },
+  { id: 'consumables', nameAr: 'Consumables (مواد استهلاكية)', nameEn: 'Consumables', isBuiltin: true },
+  { id: 'tools', nameAr: 'Tools (عدد وأدوات)', nameEn: 'Tools', isBuiltin: true },
+];
+
 export const BUILTIN_CATEGORIES: ProductCategory[] = [
+  ...AVIATION_CORE_CATEGORIES,
   { id: 'pharmacy', nameAr: 'أدوية', nameEn: 'Pharmacy', isBuiltin: true },
   { id: 'grocery', nameAr: 'بقالة ومواد غذائية', nameEn: 'Grocery & Food', isBuiltin: true },
   { id: 'beverages', nameAr: 'مشروبات', nameEn: 'Beverages', isBuiltin: true },
@@ -10,6 +18,30 @@ export const BUILTIN_CATEGORIES: ProductCategory[] = [
   { id: 'stationery', nameAr: 'قرطاسية', nameEn: 'Stationery', isBuiltin: true },
   { id: 'other', nameAr: 'أخرى', nameEn: 'Other', isBuiltin: true },
 ];
+
+export function normalizeAviationCategoryLabel(raw: string | undefined | null): string {
+  const clean = String(raw || '').trim();
+  if (!clean) return '';
+  const lower = clean.toLowerCase();
+  if (/^expend/.test(lower) || lower === 'exp') return 'Expendables';
+  if (/^rotab/.test(lower) || lower === 'rot') return 'Rotables';
+  if (/^consum/.test(lower) || lower === 'con') return 'Consumables';
+  if (/^tool/.test(lower) || lower === 'tl') return 'Tools';
+  return clean;
+}
+
+export function normalizeAviationCategoryId(raw: string | undefined | null): string {
+  const label = normalizeAviationCategoryLabel(raw);
+  if (!label) return 'other';
+  const lower = label.toLowerCase();
+  const hit = BUILTIN_CATEGORIES.find(
+    (c) =>
+      c.id.toLowerCase() === lower ||
+      c.nameEn.toLowerCase() === lower ||
+      c.nameAr.toLowerCase() === lower
+  );
+  return hit ? hit.id : label;
+}
 
 export function getCategoryLabel(
   categoryId: string,
@@ -22,7 +54,7 @@ export function getCategoryLabel(
   }
   const match = categories.find(
     (c) =>
-      c.id === clean ||
+      c.id.toLowerCase() === clean.toLowerCase() ||
       c.nameAr.toLowerCase() === clean.toLowerCase() ||
       c.nameEn.toLowerCase() === clean.toLowerCase()
   );

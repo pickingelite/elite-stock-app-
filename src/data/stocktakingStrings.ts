@@ -429,6 +429,32 @@ export interface StocktakingStrings {
       | 'canManageCatalog',
       string
     >;
+    lockedCatalogBadge: string;
+    clearLocalCatalogBtn: string;
+    secretCodeModalTitle: string;
+    secretCodeModalInputLabel: string;
+    secretCodeModalPlaceholder: string;
+    secretCodeWrongError: string;
+    secretCodeDefaultHint: string;
+    secretCodeConfirmBtn: string;
+    secretCodeActionReplaceExcel: string;
+    secretCodeActionClearCatalog: string;
+    secretCodeActionZeroOrDelete: string;
+  };
+  hierarchy: {
+    title: string;
+    level1Label: string;
+    level2Label: string;
+    level3Label: string;
+    level4Label: string;
+    allOption: string;
+    resetBtn: string;
+    treeTitle: string;
+    treeSearchPlaceholder: string;
+    treeEmptyHint: string;
+    treeSelectedCount: (count: number) => string;
+    treeClearBtn: string;
+    treeSelectAllBtn: string;
   };
 }
 
@@ -476,7 +502,7 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
       pinModeLabel: 'أدخل الاسم ورمز PIN أو الكود السري',
       secretCodePlaceholder: 'الكود السري (مثال: 1234)',
       usernameLabel: 'اسم المستخدم (اختياري مع الكود المميز)',
-      usernamePlaceholder: 'مثال: أحمد',
+      usernamePlaceholder: 'أدخل اسم الجارد...',
       pinLabel: 'رمز PIN / الكود السري',
       pinPlaceholder: 'أدخل رمز PIN...',
       teamSignInBtn: 'دخول للجرد',
@@ -872,22 +898,22 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
       cancelSessionModalTitle: 'تأكيد إلغاء الجلسة بالكامل',
       cancelSessionModalHint: (storeName) =>
         `تحذير: سيؤدي إلغاء جلسة «${storeName}» إلى حذف جميع سجلات الجرد وملفات النظام والمراجعة المرتبطة بها نهائياً.`,
-      cancelSessionPasswordLabel: 'أدخل كلمة مرور إلغاء الجلسة',
-      cancelSessionPasswordPlaceholder: 'أدخل كلمة مرور الإلغاء أو رمز PIN المالك...',
-      cancelSessionWrongPassword: 'كلمة المرور غير صحيحة — تم إيقاف إلغاء الجلسة.',
+      cancelSessionPasswordLabel: 'أدخل كود المالك السري',
+      cancelSessionPasswordPlaceholder: 'أدخل كود المالك السري (الافتراضي 0000)...',
+      cancelSessionWrongPassword: 'كود المالك السري غير صحيح — تم إيقاف الإجراء.',
       cancelSessionNoPasswordNotice:
-        'لم يتم تعيين كلمة مرور مخصصة للإلغاء بعد — أدخل كلمة مرور جديدة (4 خانات فأكثر) لتفعيل الحماية وتنفيذ الإلغاء، أو أدخل رمز PIN المالك.',
+        'الكود السري الافتراضي للمالك هو (0000) حتى تقوم بتغييره من إعدادات لوحة المالك.',
       cancelSessionConfirmBtn: 'تأكيد وإلغاء الجلسة بالكامل',
-      securityPasswordTitle: 'كلمة مرور إلغاء الجلسات بالكامل',
+      securityPasswordTitle: 'كود المالك السري لحماية الكتالوج والجلسات',
       securityPasswordHint:
-        'حماية إلزامية عند الضغط على «إلغاء الجلسة بالكامل» لمنع حذف أي جلسة جرد بالخطأ.',
-      securityPasswordInputLabel: 'كلمة مرور الإلغاء الجديدة (4 خانات فأكثر)',
-      securityPasswordPlaceholder: 'أدخل كلمة مرور قوية...',
-      securityPasswordSaveBtn: 'حفظ كلمة المرور',
-      securityPasswordSavedToast: 'تم حفظ كلمة مرور إلغاء الجلسات بنجاح.',
-      securityPasswordMinLengthError: 'يجب أن تكون كلمة المرور 4 خانات على الأقل.',
-      securityPasswordConfiguredBadge: 'محمية بكلمة مرور',
-      securityPasswordUnsetBadge: 'غير معيّنة بعد',
+        'يُطلب كود المالك السري قبل حذف الكتالوج المحلي أو استبدال ملف الإكسل أو تصفير الكميات أو إلغاء الجلسات. الكود الافتراضي هو 0000 حتى تغيّره المالكة.',
+      securityPasswordInputLabel: 'تعيين / تغيير كود المالك السري (4 خانات فأكثر)',
+      securityPasswordPlaceholder: 'أدخل كود المالك السري الجديد...',
+      securityPasswordSaveBtn: 'حفظ كود المالك',
+      securityPasswordSavedToast: 'تم حفظ كود المالك السري بنجاح.',
+      securityPasswordMinLengthError: 'يجب أن يكون كود المالك 4 خانات على الأقل.',
+      securityPasswordConfiguredBadge: 'كود مخصص مُفعّل 🔒',
+      securityPasswordUnsetBadge: 'الكود الافتراضي (0000) 🔒',
       exportUserExcelBtn: 'تصدير جرد المستخدم (Excel)',
       invitePasswordMinError: 'كلمة مرور الحساب يجب أن تكون 6 أحرف/أرقام على الأقل (أو اتركها فارغة للدخول بحساب Google).',
       inviteAuthWrongPasswordError:
@@ -917,6 +943,33 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
         canManageTeam: 'إدارة الفريق والصلاحيات والدعوات',
         canManageCatalog: 'إدارة الكتالوج والأقسام',
       },
+      lockedCatalogBadge: 'كتالوج معتمد ومقفل بكود المالك 🔒',
+      clearLocalCatalogBtn: 'حذف الكتالوج المحلي بالكامل',
+      secretCodeModalTitle: 'التحقق بكود المالك السري',
+      secretCodeModalInputLabel: 'أدخل كود المالك السري للمتابعة',
+      secretCodeModalPlaceholder: 'أدخل الكود السري...',
+      secretCodeWrongError: 'كود المالك السري غير صحيح — تم رفض الإجراء.',
+      secretCodeDefaultHint: 'تنبيه: الكود الافتراضي للمالك هو (0000) ما لم تقم بتغييره من إعدادات لوحة المالك.',
+      secretCodeConfirmBtn: 'تحقق وتنفيذ الإجراء',
+      secretCodeActionReplaceExcel: 'استبدال ملف الإكسل / الكتالوج المعتمد الحالي بملف جديد',
+      secretCodeActionClearCatalog: 'مسح ملف النظام / الكتالوج المحلي بالكامل',
+      secretCodeActionZeroOrDelete: 'حذف الأصناف أو تصفير الكميات المجردة',
+    },
+    hierarchy: {
+      title: 'التصفية الهرمية الحية (4 مستويات)',
+      level1Label: '1. التصنيف الفعلي (Actual Category)',
+      level2Label: '2. الموقع الفعلي (Actual Location)',
+      level3Label: '3. موقع Trax (Trax location)',
+      level4Label: '4. الرف (bin)',
+      allOption: 'الكل',
+      resetBtn: 'إعادة ضبط التسلسل',
+      treeTitle: 'شجرة اختيار المواقع والرفوف المخصصة للجارد',
+      treeSearchPlaceholder: 'ابحث عن تصنيف أو موقع أو رف bin...',
+      treeEmptyHint: 'ارفع ملف إكسل (أو كتالوج) ليتم استخراج شجرة المواقع والرفوف تلقائياً.',
+      treeSelectedCount: (count) =>
+        count > 0 ? `تم تحديد ${count} موقع/رف bin` : 'بدون تقييد (كامل المستودع)',
+      treeClearBtn: 'مسح التحديد',
+      treeSelectAllBtn: 'تحديد الكل',
     },
   },
   en: {
@@ -962,7 +1015,7 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
       pinModeLabel: 'Enter username and PIN or secret code',
       secretCodePlaceholder: 'Secret code (e.g., 1234)',
       usernameLabel: 'Username (optional with unique PIN)',
-      usernamePlaceholder: 'e.g., Ahmed',
+      usernamePlaceholder: 'Enter counter name...',
       pinLabel: 'PIN / Secret Code',
       pinPlaceholder: 'Enter PIN...',
       teamSignInBtn: 'Start Counting',
@@ -1359,22 +1412,22 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
       cancelSessionModalTitle: 'Confirm Full Session Cancellation',
       cancelSessionModalHint: (storeName) =>
         `Warning: Cancelling "${storeName}" will permanently delete all counted records, system stock files, and reviews in this session.`,
-      cancelSessionPasswordLabel: 'Enter Session Cancellation Password',
-      cancelSessionPasswordPlaceholder: 'Enter cancellation password or Owner PIN...',
-      cancelSessionWrongPassword: 'Incorrect password — full session cancellation aborted.',
+      cancelSessionPasswordLabel: 'Enter Owner Secret Code',
+      cancelSessionPasswordPlaceholder: 'Enter Owner Secret Code (default 0000)...',
+      cancelSessionWrongPassword: 'Incorrect Owner Secret Code — action aborted.',
       cancelSessionNoPasswordNotice:
-        'No custom cancellation password configured yet — enter a new password (4+ chars) to protect and confirm cancellation, or enter your Owner PIN.',
+        'Default Owner Secret Code is (0000) until changed in Owner Panel settings.',
       cancelSessionConfirmBtn: 'Confirm & Cancel Session',
-      securityPasswordTitle: 'Full Session Cancellation Password',
+      securityPasswordTitle: 'Owner Secret Code (Catalog & Session Lock)',
       securityPasswordHint:
-        'Required when tapping "Cancel Session Completely" to prevent accidental session deletion.',
-      securityPasswordInputLabel: 'New Cancellation Password (4+ characters)',
-      securityPasswordPlaceholder: 'Enter strong password...',
-      securityPasswordSaveBtn: 'Save Cancellation Password',
-      securityPasswordSavedToast: 'Session cancellation password saved securely.',
-      securityPasswordMinLengthError: 'Password must be at least 4 characters.',
-      securityPasswordConfiguredBadge: 'Password Protected',
-      securityPasswordUnsetBadge: 'Not Configured',
+        'Required before deleting local catalog, replacing Excel files, zeroing/clearing counts, or cancelling sessions. Default code is 0000 until changed by the owner.',
+      securityPasswordInputLabel: 'Set / Change Owner Secret Code (4+ characters)',
+      securityPasswordPlaceholder: 'Enter new Owner Secret Code...',
+      securityPasswordSaveBtn: 'Save Owner Code',
+      securityPasswordSavedToast: 'Owner Secret Code saved securely.',
+      securityPasswordMinLengthError: 'Owner Secret Code must be at least 4 characters.',
+      securityPasswordConfiguredBadge: 'Custom Code Active 🔒',
+      securityPasswordUnsetBadge: 'Default Code (0000) 🔒',
       exportUserExcelBtn: 'Export User Excel',
       invitePasswordMinError:
         'Account password must be at least 6 characters (or leave blank for Google sign-in).',
@@ -1405,6 +1458,33 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
         canManageTeam: 'Manage team, permissions & invites',
         canManageCatalog: 'Manage catalog & categories',
       },
+      lockedCatalogBadge: 'Approved Catalog · Locked with Owner Code 🔒',
+      clearLocalCatalogBtn: 'Clear Local Catalog',
+      secretCodeModalTitle: 'Owner Secret Code Required',
+      secretCodeModalInputLabel: 'Enter Owner Secret Code to continue',
+      secretCodeModalPlaceholder: 'Enter secret code...',
+      secretCodeWrongError: 'Incorrect Owner Secret Code — action blocked.',
+      secretCodeDefaultHint: 'Note: The default Owner Secret Code is (0000) until changed in Owner Panel settings.',
+      secretCodeConfirmBtn: 'Verify & Proceed',
+      secretCodeActionReplaceExcel: 'Replace existing approved catalog / Excel file',
+      secretCodeActionClearCatalog: 'Clear system stock / local catalog',
+      secretCodeActionZeroOrDelete: 'Delete items or zero counted quantities',
+    },
+    hierarchy: {
+      title: 'Live Hierarchical Filter (4 Levels)',
+      level1Label: '1. Actual Category',
+      level2Label: '2. Actual Location',
+      level3Label: '3. Trax location',
+      level4Label: '4. bin',
+      allOption: 'All',
+      resetBtn: 'Reset Hierarchy',
+      treeTitle: 'Interactive Location & Bin Tree',
+      treeSearchPlaceholder: 'Search category, location, Trax, or bin...',
+      treeEmptyHint: 'Upload an Excel file (or catalog) to populate the location & bin tree automatically.',
+      treeSelectedCount: (count) =>
+        count > 0 ? `${count} bin/location(s) selected` : 'Unrestricted (all locations)',
+      treeClearBtn: 'Clear Selection',
+      treeSelectAllBtn: 'Select All',
     },
   },
 };

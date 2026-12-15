@@ -46,10 +46,16 @@ import {
   parseSystemStockExcel,
 } from '../utils/excelData';
 import { expandBarcodeCandidates, parseGs1Barcode } from '../utils/gs1';
+import {
+  EMPTY_HIERARCHY_FILTER,
+  HierarchyFilterState,
+  itemMatchesAssignedShelves,
+  itemMatchesHierarchyFilter,
+} from '../utils/hierarchy';
 import { compressImageFileToDataUrl, sanitizeItemImageUrl } from '../utils/imageHelper';
 import { resolveUserPermissions } from '../utils/permissions';
+import { SecurityPasswordRecord } from '../utils/securityCrypto';
 import {
-  extractUniqueShelves,
   mergeSessionSystemStocks,
   resolveUserAssignedShelves,
   resolveUserDedicatedStock,
@@ -58,12 +64,15 @@ import { loadBatchCompletedAt, saveBatchCompletedAt } from '../utils/storage';
 import { BarcodeScannerModal } from './BarcodeScannerModal';
 import { SessionComparisonDataset } from './ComparisonTab';
 import { DuplicateAlertModal } from './DuplicateAlertModal';
+import { HierarchicalFilterBar } from './HierarchicalFilterBar';
+import { OwnerSecretCodeModal } from './OwnerSecretCodeModal';
 
 interface QuickCountTabProps {
   locale: Locale;
   strings: StocktakingStrings;
   currentUser: AppUser;
   teamAccounts: AppUser[];
+  securityConfig?: SecurityPasswordRecord | null;
   activeSession: StocktakeSession | null;
   allSessions?: StocktakeSession[];
   sessionDatasets?: Record<string, SessionComparisonDataset>;
@@ -101,6 +110,13 @@ type LookupState =
       name: string;
       shelf: string;
       category: string;
+      actualCategory?: string;
+      actualLocation?: string;
+      traxLocation?: string;
+      traxCategory?: string;
+      bin?: string;
+      pn?: string;
+      sn?: string;
       systemQty: number | null;
       fromPreStock: boolean;
       expiryDate: string;
@@ -127,6 +143,7 @@ export function QuickCountTab({
   strings,
   currentUser,
   teamAccounts,
+  securityConfig,
   activeSession,
   allSessions = [],
   sessionDatasets = {},
@@ -183,7 +200,10 @@ export function QuickCountTab({
   const [entryImageUrl, setEntryImageUrl] = useState('');
 
   const [dedicatedSearch, setDedicatedSearch] = useState('');
-  const [dedicatedShelfFilter, setDedicatedShelfFilter] = useState('ALL');
+  const [checklistHierarchyFilter, setChecklistHierarchyFilter] =
+    useState<HierarchyFilterState>(EMPTY_HIERARCHY_FILTER);
+  const [recordsHierarchyFilter, setRecordsHierarchyFilter] =
+    useState<HierarchyFilterState>(EMPTY_HIERARCHY_FILTER);
   const [dedicatedStatusFilter, setDedicatedStatusFilter] = useState<
     'all' | 'pending' | 'counted'
   >('all');
@@ -205,6 +225,34 @@ export function QuickCountTab({
       : null
   );
   const [confirmClearRecords, setConfirmClearRecords] = useState(false);
+
+  const [pendingSecretAction, setPendingSecretAction] = useState<
+    | { type: 'replace-prestock'; items: SystemStockItem[]; fileName: string }
+    | { type: 'replace-my-excel'; items: SystemStockItem[]; fileName: string }
+    | {
+        type: 'zero-checklist';
+        sysRow: SystemStockItem;
+        existingItem?: CountedItem;
+      }
+    | {
+        type: 'zero-counted';
+        item: CountedItem;
+        filterUser?: string;
+      }
+    | {
+        type: 'delete-checklist';
+        row: {
+          key: string;
+          item: SystemStockItem;
+          effectiveShelf: string;
+          matchedItem?: CountedItem;
+          isExtraAdded: boolean;
+        };
+      }
+    | { type: 'delete-counted'; itemId: string; sessionId: string }
+    | { type: 'clear-records'; targets: Array<{ id: string; sessionId: string }> }
+    | null
+  >(null);
 
   const [duplicateCandidate, setDuplicateCandidate] = useState<{
     existing: CountedItem;
@@ -314,6 +362,22 @@ export function QuickCountTab({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [showCompleteConfirmModal, isSubmittingStocktake, previewImageUrl]);
 
+  const concreteAssignedShelves = useMemo(
+    () => userAssignedShelves.filter((t) => !t.startsWith('@')),
+    [userAssignedShelves]
+  );
+
+  const formatAssignedTokenLabel = (token: string): string => {
+    if (token.startsWith('@cat:')) return token.slice(5);
+    if (token.startsWith('@loc:')) return token.slice(5);
+    if (token.startsWith('@trax:')) {
+      const body = token.slice(6);
+      const idx = body.indexOf('|');
+      return idx !== -1 ? `${body.slice(0, idx)} ➔ ${body.slice(idx + 1)}` : body;
+    }
+    return token;
+  };
+
   const [selectedAssignedShelf, setSelectedAssignedShelf] = useState<string>('');
 
   useEffect(() => {
@@ -322,12 +386,14 @@ export function QuickCountTab({
       return;
     }
     setSelectedAssignedShelf((prev) =>
-      prev && userAssignedShelves.includes(prev) ? prev : userAssignedShelves[0]
+      prev && concreteAssignedShelves.includes(prev)
+        ? prev
+        : concreteAssignedShelves[0] || ''
     );
-  }, [hasRestrictedShelves, userAssignedShelves, activeSession?.id]);
+  }, [hasRestrictedShelves, concreteAssignedShelves, activeSession?.id]);
 
   const activeAssignedShelf = hasRestrictedShelves
-    ? selectedAssignedShelf || userAssignedShelves[0] || ''
+    ? selectedAssignedShelf || concreteAssignedShelves[0] || ''
     : '';
 
   useEffect(() => {
@@ -335,7 +401,8 @@ export function QuickCountTab({
     setLookup({ mode: 'idle' });
     setBarcodeInput('');
     setDedicatedSearch('');
-    setDedicatedShelfFilter('ALL');
+    setChecklistHierarchyFilter(EMPTY_HIERARCHY_FILTER);
+    setRecordsHierarchyFilter(EMPTY_HIERARCHY_FILTER);
     setDedicatedStatusFilter('all');
     setDedicatedDraftQty({});
     setShowAddChecklistForm(false);
@@ -378,7 +445,7 @@ export function QuickCountTab({
   }, [canViewAllUsers, mergedOwnerSystemStock, hasDedicatedExcel, dedicatedDataset, systemStock]);
 
   useEffect(() => {
-    setDedicatedShelfFilter('ALL');
+    setChecklistHierarchyFilter(EMPTY_HIERARCHY_FILTER);
   }, [
     isOwner,
     hasDedicatedExcel,
@@ -429,14 +496,9 @@ export function QuickCountTab({
       activeSession.defaultCategory ||
       'other';
 
-    const assignedShelfSet = new Set(
-      userAssignedShelves.map((s) => s.trim().toLowerCase()).filter(Boolean)
-    );
     const scopedPreMatches =
       hasRestrictedShelves && preMatches.length > 0
-        ? preMatches.filter((m) =>
-            assignedShelfSet.has((m.shelf || '').trim().toLowerCase())
-          )
+        ? preMatches.filter((m) => itemMatchesAssignedShelves(m, userAssignedShelves))
         : preMatches;
 
     setEntryQty(1);
@@ -455,6 +517,13 @@ export function QuickCountTab({
         name: itemName,
         shelf: activeAssignedShelf,
         category: resolvedCategory,
+        actualCategory: preMatches[0].actualCategory,
+        actualLocation: preMatches[0].actualLocation,
+        traxLocation: preMatches[0].traxLocation,
+        traxCategory: preMatches[0].traxCategory,
+        bin: preMatches[0].bin,
+        pn: preMatches[0].pn,
+        sn: preMatches[0].sn,
         systemQty: null,
         fromPreStock: false,
         expiryDate: parsed.expiryDate || '',
@@ -476,8 +545,8 @@ export function QuickCountTab({
       const hit = scopedPreMatches[0];
       const itemName = hit.name || catalogName || '';
       const shelfVal = hasRestrictedShelves
-        ? hit.shelf || activeAssignedShelf
-        : hit.shelf || catalogHit?.shelf || '';
+        ? hit.bin || hit.shelf || activeAssignedShelf
+        : hit.bin || hit.shelf || catalogHit?.shelf || '';
       setEntryName(itemName);
       setEntryShelf(shelfVal);
       setEntryImageUrl(sanitizeItemImageUrl(hit.imageUrl || catalogHit?.imageUrl));
@@ -487,6 +556,13 @@ export function QuickCountTab({
         name: itemName,
         shelf: shelfVal,
         category: resolvedCategory,
+        actualCategory: hit.actualCategory,
+        actualLocation: hit.actualLocation,
+        traxLocation: hit.traxLocation,
+        traxCategory: hit.traxCategory,
+        bin: hit.bin,
+        pn: hit.pn,
+        sn: hit.sn,
         systemQty: hit.systemQty,
         fromPreStock: true,
         expiryDate: parsed.expiryDate || '',
@@ -528,7 +604,9 @@ export function QuickCountTab({
 
     if (catalogHit) {
       playScanBeep();
-      const shelfVal = hasRestrictedShelves ? activeAssignedShelf : catalogHit.shelf || '';
+      const shelfVal = hasRestrictedShelves
+        ? catalogHit.bin || catalogHit.shelf || activeAssignedShelf
+        : catalogHit.bin || catalogHit.shelf || '';
       setEntryName(catalogName);
       setEntryShelf(shelfVal);
       setEntryImageUrl(sanitizeItemImageUrl(catalogHit.imageUrl));
@@ -538,6 +616,13 @@ export function QuickCountTab({
         name: catalogName,
         shelf: shelfVal,
         category: resolvedCategory,
+        actualCategory: catalogHit.actualCategory,
+        actualLocation: catalogHit.actualLocation,
+        traxLocation: catalogHit.traxLocation,
+        traxCategory: catalogHit.traxCategory,
+        bin: catalogHit.bin,
+        pn: catalogHit.pn,
+        sn: catalogHit.sn,
         systemQty: null,
         fromPreStock: false,
         expiryDate: parsed.expiryDate || '',
@@ -554,14 +639,15 @@ export function QuickCountTab({
     const trimmedRaw = rawCode.trim();
     if (trimmedRaw.length >= 2 && !/^\d+$/.test(trimmedRaw)) {
       const qLower = trimmedRaw.toLowerCase();
-      const sysByName = effectiveSystemStockSource.filter((s) =>
-        s.name.toLowerCase().includes(qLower)
+      const sysByName = effectiveSystemStockSource.filter(
+        (s) =>
+          s.name.toLowerCase().includes(qLower) ||
+          (s.pn || '').toLowerCase().includes(qLower) ||
+          (s.sn || '').toLowerCase().includes(qLower)
       );
       const scopedSysByName =
         hasRestrictedShelves && sysByName.length > 0
-          ? sysByName.filter((s) =>
-              assignedShelfSet.has((s.shelf || '').trim().toLowerCase())
-            )
+          ? sysByName.filter((s) => itemMatchesAssignedShelves(s, userAssignedShelves))
           : sysByName;
 
       if (sysByName.length > 0 && hasRestrictedShelves && scopedSysByName.length === 0) {
@@ -577,6 +663,13 @@ export function QuickCountTab({
           name: hit.name,
           shelf: activeAssignedShelf,
           category: hit.category || activeSession.defaultCategory || 'other',
+          actualCategory: hit.actualCategory,
+          actualLocation: hit.actualLocation,
+          traxLocation: hit.traxLocation,
+          traxCategory: hit.traxCategory,
+          bin: hit.bin,
+          pn: hit.pn,
+          sn: hit.sn,
           systemQty: null,
           fromPreStock: false,
           expiryDate: '',
@@ -588,8 +681,8 @@ export function QuickCountTab({
       if (scopedSysByName.length === 1) {
         const hit = scopedSysByName[0];
         const shelfVal = hasRestrictedShelves
-          ? hit.shelf || activeAssignedShelf
-          : hit.shelf;
+          ? hit.bin || hit.shelf || activeAssignedShelf
+          : hit.bin || hit.shelf;
         playScanBeep();
         setEntryName(hit.name);
         setEntryShelf(shelfVal);
@@ -601,6 +694,13 @@ export function QuickCountTab({
           name: hit.name,
           shelf: shelfVal,
           category: hit.category || activeSession.defaultCategory || 'other',
+          actualCategory: hit.actualCategory,
+          actualLocation: hit.actualLocation,
+          traxLocation: hit.traxLocation,
+          traxCategory: hit.traxCategory,
+          bin: hit.bin,
+          pn: hit.pn,
+          sn: hit.sn,
           systemQty: hit.systemQty,
           fromPreStock: true,
           expiryDate: '',
@@ -752,6 +852,10 @@ export function QuickCountTab({
         );
         return;
       }
+      if (systemStock.length > 0) {
+        setPendingSecretAction({ type: 'replace-prestock', items, fileName: file.name });
+        return;
+      }
       onUploadSystemStock(items, file.name);
       onNotify(qc.preStockBannerTitle(items.length, file.name), 'success');
     } catch {
@@ -775,9 +879,13 @@ export function QuickCountTab({
         );
         return;
       }
+      if (hasDedicatedExcel) {
+        setPendingSecretAction({ type: 'replace-my-excel', items, fileName: file.name });
+        return;
+      }
       onUploadMySystemStock(items, file.name);
       setDedicatedSearch('');
-      setDedicatedShelfFilter('ALL');
+      setChecklistHierarchyFilter(EMPTY_HIERARCHY_FILTER);
       setDedicatedStatusFilter('all');
       setDedicatedDraftQty({});
       onNotify(qc.myExcelLoadedTitle(items.length, file.name), 'success');
@@ -907,6 +1015,29 @@ export function QuickCountTab({
       return;
     }
 
+    const aviationFields =
+      lookup.mode === 'multi' && lookup.selected
+        ? {
+            actualCategory: lookup.selected.actualCategory,
+            actualLocation: lookup.selected.actualLocation,
+            traxLocation: lookup.selected.traxLocation,
+            traxCategory: lookup.selected.traxCategory,
+            bin: lookup.selected.bin,
+            pn: lookup.selected.pn,
+            sn: lookup.selected.sn,
+          }
+        : lookup.mode === 'single'
+          ? {
+              actualCategory: lookup.actualCategory,
+              actualLocation: lookup.actualLocation,
+              traxLocation: lookup.traxLocation,
+              traxCategory: lookup.traxCategory,
+              bin: lookup.bin,
+              pn: lookup.pn,
+              sn: lookup.sn,
+            }
+          : {};
+
     const savedItem: CountedItem = {
       id: `item_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
       sessionId: activeSession.id,
@@ -915,6 +1046,13 @@ export function QuickCountTab({
       name: finalName,
       category: entryCategory || activeSession.defaultCategory || 'other',
       shelf: finalShelf,
+      ...(aviationFields.actualCategory ? { actualCategory: aviationFields.actualCategory } : {}),
+      ...(aviationFields.actualLocation ? { actualLocation: aviationFields.actualLocation } : {}),
+      ...(aviationFields.traxLocation ? { traxLocation: aviationFields.traxLocation } : {}),
+      ...(aviationFields.traxCategory ? { traxCategory: aviationFields.traxCategory } : {}),
+      ...(aviationFields.bin ? { bin: aviationFields.bin } : {}),
+      ...(aviationFields.pn ? { pn: aviationFields.pn } : {}),
+      ...(aviationFields.sn ? { sn: aviationFields.sn } : {}),
       expiryDate: finalExpiry,
       batchNumber: finalBatch,
       quantity: qty,
@@ -994,10 +1132,15 @@ export function QuickCountTab({
   const handleRowQuantityChange = (
     item: CountedItem,
     nextQty: number,
-    filterUser?: string
+    filterUser?: string,
+    bypassZeroLock = false
   ) => {
     if (!canEditCounts) return;
     const safeQty = Math.max(0, Math.round(Number(nextQty) || 0));
+    if (safeQty === 0 && !bypassZeroLock) {
+      setPendingSecretAction({ type: 'zero-counted', item, filterUser });
+      return;
+    }
     const currentBreakdown = { ...(item.userBreakdown || {}) };
     const entries = Object.entries(currentBreakdown).filter(([, q]) => q > 0);
 
@@ -1045,14 +1188,27 @@ export function QuickCountTab({
   const handleSaveDedicatedRow = (
     sysRow: SystemStockItem,
     qty: number,
-    existingItem: CountedItem | undefined
+    existingItem: CountedItem | undefined,
+    bypassZeroLock = false
   ) => {
     if (!activeSession || isArchived || !canCount) return;
     if (existingItem && !canEditCounts) return;
     const safeQty = Math.max(0, Math.round(Number(qty) || 0));
+    if (safeQty === 0 && !bypassZeroLock) {
+      setPendingSecretAction({ type: 'zero-checklist', sysRow, existingItem });
+      return;
+    }
     const effectiveShelf =
-      (sysRow.shelf || '').trim() || (hasRestrictedShelves ? activeAssignedShelf : '');
-    const rowKey = `${sysRow.barcode.trim()}::${effectiveShelf.replace(/\s+/g, ' ').toLowerCase()}`;
+      (sysRow.bin || sysRow.shelf || '').trim() ||
+      (hasRestrictedShelves ? activeAssignedShelf : '');
+    const rowKey = [
+      sysRow.barcode.trim(),
+      (sysRow.actualLocation || '').trim().toLowerCase(),
+      (sysRow.traxLocation || '').trim().toLowerCase(),
+      effectiveShelf.replace(/\s+/g, ' ').toLowerCase(),
+      (sysRow.pn || '').trim().toLowerCase(),
+      (sysRow.sn || '').trim().toLowerCase(),
+    ].join('::');
 
     if (existingItem) {
       const nextBreakdown = {
@@ -1064,6 +1220,13 @@ export function QuickCountTab({
         storeName: activeSession.clientName,
         name: sysRow.name || existingItem.name,
         shelf: effectiveShelf || existingItem.shelf || '',
+        ...(sysRow.actualCategory ? { actualCategory: sysRow.actualCategory } : {}),
+        ...(sysRow.actualLocation ? { actualLocation: sysRow.actualLocation } : {}),
+        ...(sysRow.traxLocation ? { traxLocation: sysRow.traxLocation } : {}),
+        ...(sysRow.traxCategory ? { traxCategory: sysRow.traxCategory } : {}),
+        ...(sysRow.bin ? { bin: sysRow.bin } : {}),
+        ...(sysRow.pn ? { pn: sysRow.pn } : {}),
+        ...(sysRow.sn ? { sn: sysRow.sn } : {}),
         imageUrl: sanitizeItemImageUrl(existingItem.imageUrl || sysRow.imageUrl),
         quantity: safeQty,
         countedById: currentUser.id,
@@ -1080,6 +1243,13 @@ export function QuickCountTab({
         name: sysRow.name || '',
         category: sysRow.category || activeSession.defaultCategory || 'other',
         shelf: effectiveShelf,
+        ...(sysRow.actualCategory ? { actualCategory: sysRow.actualCategory } : {}),
+        ...(sysRow.actualLocation ? { actualLocation: sysRow.actualLocation } : {}),
+        ...(sysRow.traxLocation ? { traxLocation: sysRow.traxLocation } : {}),
+        ...(sysRow.traxCategory ? { traxCategory: sysRow.traxCategory } : {}),
+        ...(sysRow.bin ? { bin: sysRow.bin } : {}),
+        ...(sysRow.pn ? { pn: sysRow.pn } : {}),
+        ...(sysRow.sn ? { sn: sysRow.sn } : {}),
         expiryDate: '',
         batchNumber: '',
         quantity: safeQty,
@@ -1135,13 +1305,12 @@ export function QuickCountTab({
 
     const normShelf = (s: string) => s.trim().replace(/\s+/g, ' ').toLowerCase();
     const myNameLower = currentUser.name.trim().toLowerCase();
-    const restrictedSet = new Set(userAssignedShelves.map(normShelf).filter(Boolean));
 
-    // For a shared session-level Excel (no per-user file), scope to assigned shelves if any match
+    // For a shared session-level Excel (no per-user file), scope to assigned tree/shelves if any match
     let sourceItems = rawItems;
-    if (isCounter && !hasDedicatedExcel && hasRestrictedShelves && restrictedSet.size > 0) {
+    if (isCounter && !hasDedicatedExcel && hasRestrictedShelves && userAssignedShelves.length > 0) {
       const matchingRestricted = rawItems.filter((it) =>
-        restrictedSet.has(normShelf(it.shelf || ''))
+        itemMatchesAssignedShelves(it, userAssignedShelves)
       );
       if (matchingRestricted.length > 0) {
         sourceItems = matchingRestricted;
@@ -1152,11 +1321,39 @@ export function QuickCountTab({
     const myCountedList: CountedItem[] = [];
     const teamTotalByKey = new Map<string, number>();
 
+    const makeChecklistKey = (
+      barcode: string,
+      sh: string,
+      loc = '',
+      trax = '',
+      pn = '',
+      sn = ''
+    ) =>
+      [
+        barcode.trim(),
+        normShelf(loc),
+        normShelf(trax),
+        normShelf(sh),
+        normShelf(pn),
+        normShelf(sn),
+      ].join('::');
+
     for (const c of countedItems) {
       if (batchCutoffMs && c.updatedAt <= batchCutoffMs) continue;
-      const k = `${c.barcode.trim()}::${normShelf(c.shelf || '')}`;
+      const fullK = makeChecklistKey(
+        c.barcode,
+        c.bin || c.shelf || '',
+        c.actualLocation || '',
+        c.traxLocation || '',
+        c.pn || '',
+        c.sn || ''
+      );
+      const shortK = `${c.barcode.trim()}::${normShelf(c.bin || c.shelf || '')}`;
       if (canViewAllUsers) {
-        teamTotalByKey.set(k, (teamTotalByKey.get(k) || 0) + (Number(c.quantity) || 0));
+        teamTotalByKey.set(fullK, (teamTotalByKey.get(fullK) || 0) + (Number(c.quantity) || 0));
+        if (fullK !== shortK) {
+          teamTotalByKey.set(shortK, (teamTotalByKey.get(shortK) || 0) + (Number(c.quantity) || 0));
+        }
       }
       const isMine =
         c.countedById === currentUser.id ||
@@ -1166,22 +1363,39 @@ export function QuickCountTab({
         );
       if (!isMine) continue;
       myCountedList.push(c);
-      if (!myMatchedByKey.has(k)) {
-        myMatchedByKey.set(k, c);
+      if (!myMatchedByKey.has(fullK)) {
+        myMatchedByKey.set(fullK, c);
+      }
+      if (!myMatchedByKey.has(shortK)) {
+        myMatchedByKey.set(shortK, c);
       }
     }
 
     const matchedItemIds = new Set<string>();
     const allMapped = sourceItems.map((it) => {
       const effectiveShelf =
-        (it.shelf || '').trim() || (hasRestrictedShelves ? activeAssignedShelf : '');
-      const key = `${it.barcode.trim()}::${normShelf(effectiveShelf)}`;
+        (it.bin || it.shelf || '').trim() || (hasRestrictedShelves ? activeAssignedShelf : '');
+      const key = makeChecklistKey(
+        it.barcode,
+        effectiveShelf,
+        it.actualLocation || '',
+        it.traxLocation || '',
+        it.pn || '',
+        it.sn || ''
+      );
+      const shortKey = `${it.barcode.trim()}::${normShelf(effectiveShelf)}`;
       const fallbackKey = `${it.barcode.trim()}::${normShelf(it.shelf || '')}`;
-      const matchedItem = myMatchedByKey.get(key) || myMatchedByKey.get(fallbackKey);
+      const matchedItem =
+        myMatchedByKey.get(key) ||
+        myMatchedByKey.get(shortKey) ||
+        myMatchedByKey.get(fallbackKey);
       if (matchedItem) matchedItemIds.add(matchedItem.id);
       const savedQty = matchedItem ? getUserQtyForItem(matchedItem, currentUser.name) : null;
       const teamTotalQty = canViewAllUsers
-        ? (teamTotalByKey.get(key) ?? teamTotalByKey.get(fallbackKey) ?? 0)
+        ? (teamTotalByKey.get(key) ??
+          teamTotalByKey.get(shortKey) ??
+          teamTotalByKey.get(fallbackKey) ??
+          0)
         : 0;
       return {
         key,
@@ -1198,7 +1412,7 @@ export function QuickCountTab({
     if (isCounter && !isAwaitingNewExcel) {
       for (const c of myCountedList) {
         if (matchedItemIds.has(c.id)) continue;
-        const effectiveShelf = (c.shelf || '').trim();
+        const effectiveShelf = (c.bin || c.shelf || '').trim();
         const extraKey = `extra_${c.id}`;
         const savedQty = getUserQtyForItem(c, currentUser.name);
         allMapped.unshift({
@@ -1208,6 +1422,13 @@ export function QuickCountTab({
             name: c.name || qc.unnamedItem,
             shelf: effectiveShelf,
             category: c.category || 'other',
+            ...(c.actualCategory ? { actualCategory: c.actualCategory } : {}),
+            ...(c.actualLocation ? { actualLocation: c.actualLocation } : {}),
+            ...(c.traxLocation ? { traxLocation: c.traxLocation } : {}),
+            ...(c.traxCategory ? { traxCategory: c.traxCategory } : {}),
+            ...(c.bin ? { bin: c.bin } : {}),
+            ...(c.pn ? { pn: c.pn } : {}),
+            ...(c.sn ? { sn: c.sn } : {}),
             systemQty: 0,
             ...(c.imageUrl ? { imageUrl: c.imageUrl } : {}),
           },
@@ -1226,7 +1447,6 @@ export function QuickCountTab({
         fileName: '',
         totalCount: 0,
         countedCount: 0,
-        shelves: [] as string[],
         allRows: [] as Array<{
           key: string;
           item: SystemStockItem;
@@ -1248,14 +1468,15 @@ export function QuickCountTab({
       };
     }
 
-    const shelves = extractUniqueShelves(allMapped.map((r) => ({ ...r.item, shelf: r.effectiveShelf })));
     const countedCount = allMapped.filter((r) => r.matchedItem !== undefined).length;
     const qLower = dedicatedSearch.trim().toLowerCase();
 
     const filteredRows = allMapped.filter((r) => {
       if (
-        dedicatedShelfFilter !== 'ALL' &&
-        normShelf(r.effectiveShelf || '') !== normShelf(dedicatedShelfFilter)
+        !itemMatchesHierarchyFilter(
+          { ...r.item, shelf: r.effectiveShelf },
+          checklistHierarchyFilter
+        )
       ) {
         return false;
       }
@@ -1265,7 +1486,13 @@ export function QuickCountTab({
       return (
         r.item.barcode.toLowerCase().includes(qLower) ||
         r.item.name.toLowerCase().includes(qLower) ||
-        (r.effectiveShelf || '').toLowerCase().includes(qLower)
+        (r.effectiveShelf || '').toLowerCase().includes(qLower) ||
+        (r.item.actualCategory || '').toLowerCase().includes(qLower) ||
+        (r.item.actualLocation || '').toLowerCase().includes(qLower) ||
+        (r.item.traxLocation || '').toLowerCase().includes(qLower) ||
+        (r.item.bin || '').toLowerCase().includes(qLower) ||
+        (r.item.pn || '').toLowerCase().includes(qLower) ||
+        (r.item.sn || '').toLowerCase().includes(qLower)
       );
     });
 
@@ -1288,7 +1515,6 @@ export function QuickCountTab({
       fileName: resolvedFileName,
       totalCount: allMapped.length,
       countedCount,
-      shelves,
       allRows: allMapped,
       rows: filteredRows,
     };
@@ -1313,7 +1539,7 @@ export function QuickCountTab({
     countedItems,
     batchCutoffMs,
     dedicatedSearch,
-    dedicatedShelfFilter,
+    checklistHierarchyFilter,
     dedicatedStatusFilter,
     qc.unnamedItem,
   ]);
@@ -1330,7 +1556,7 @@ export function QuickCountTab({
 
   useEffect(() => {
     setChecklistPage(1);
-  }, [dedicatedSearch, dedicatedShelfFilter, dedicatedStatusFilter, activeSession?.id]);
+  }, [dedicatedSearch, checklistHierarchyFilter, dedicatedStatusFilter, activeSession?.id]);
 
   const handleAddChecklistItem = (e: FormEvent) => {
     e.preventDefault();
@@ -1412,7 +1638,7 @@ export function QuickCountTab({
     setShowAddChecklistForm(false);
   };
 
-  const handleDeleteChecklistRow = (row: {
+  const executeDeleteChecklistRow = (row: {
     key: string;
     item: SystemStockItem;
     effectiveShelf: string;
@@ -1468,6 +1694,17 @@ export function QuickCountTab({
     );
   };
 
+  const handleDeleteChecklistRow = (row: {
+    key: string;
+    item: SystemStockItem;
+    effectiveShelf: string;
+    matchedItem?: CountedItem;
+    isExtraAdded: boolean;
+  }) => {
+    if (!activeSession || isArchived || isOwner || !canEditCounts) return;
+    setPendingSecretAction({ type: 'delete-checklist', row });
+  };
+
   const handleClickCompleteStocktake = async () => {
     if (!activeSession || isArchived || !isCounter || !canCount || isSubmittingStocktake) return;
     setIsSubmittingStocktake(true);
@@ -1483,7 +1720,7 @@ export function QuickCountTab({
         if (hasDraft) {
           const parsedQty = Math.max(0, Number.parseInt(rawDraft, 10) || 0);
           if (r.savedQty === null || parsedQty !== r.savedQty) {
-            handleSaveDedicatedRow(r.item, parsedQty, r.matchedItem);
+            handleSaveDedicatedRow(r.item, parsedQty, r.matchedItem, true);
           }
           rowsCount += 1;
           totalUnits += parsedQty;
@@ -1526,7 +1763,7 @@ export function QuickCountTab({
       setLastCompletedAt(completedAt);
       setDedicatedDraftQty({});
       setDedicatedSearch('');
-      setDedicatedShelfFilter('ALL');
+      setChecklistHierarchyFilter(EMPTY_HIERARCHY_FILTER);
       setDedicatedStatusFilter('all');
       setShowAddChecklistForm(false);
       setShowCompleteConfirmModal(false);
@@ -1764,6 +2001,7 @@ export function QuickCountTab({
     const q = searchQuery.trim().toLowerCase();
     return scopedPool.filter((item) => {
       if (categoryFilter !== 'ALL' && item.category !== categoryFilter) return false;
+      if (!itemMatchesHierarchyFilter(item, recordsHierarchyFilter)) return false;
       if (!q) return true;
       const storeLabel = (
         item.storeName ||
@@ -1774,11 +2012,17 @@ export function QuickCountTab({
         item.barcode.toLowerCase().includes(q) ||
         item.name.toLowerCase().includes(q) ||
         (item.shelf || '').toLowerCase().includes(q) ||
+        (item.actualCategory || '').toLowerCase().includes(q) ||
+        (item.actualLocation || '').toLowerCase().includes(q) ||
+        (item.traxLocation || '').toLowerCase().includes(q) ||
+        (item.bin || '').toLowerCase().includes(q) ||
+        (item.pn || '').toLowerCase().includes(q) ||
+        (item.sn || '').toLowerCase().includes(q) ||
         item.countedByName.toLowerCase().includes(q) ||
         storeLabel.includes(q)
       );
     });
-  }, [scopedPool, categoryFilter, searchQuery, storeNameBySession]);
+  }, [scopedPool, categoryFilter, recordsHierarchyFilter, searchQuery, storeNameBySession]);
 
   const totalRecordsPages = Math.max(1, Math.ceil(visibleItems.length / ITEMS_PER_PAGE));
   const safeRecordsPage = Math.min(recordsPage, totalRecordsPages);
@@ -1789,12 +2033,16 @@ export function QuickCountTab({
 
   useEffect(() => {
     setRecordsPage(1);
-  }, [searchQuery, categoryFilter, scopeFilter, effectiveRecordSessionFilter]);
+  }, [searchQuery, categoryFilter, recordsHierarchyFilter, scopeFilter, effectiveRecordSessionFilter]);
 
   const defaultScopeType = canViewAllUsers ? 'all' : 'mine';
   const hasActiveRecordFilters =
     searchQuery.trim().length > 0 ||
     categoryFilter !== 'ALL' ||
+    recordsHierarchyFilter.actualCategory !== 'ALL' ||
+    recordsHierarchyFilter.actualLocation !== 'ALL' ||
+    recordsHierarchyFilter.traxLocation !== 'ALL' ||
+    recordsHierarchyFilter.bin !== 'ALL' ||
     scopeFilter.type !== defaultScopeType ||
     (Boolean(activeSession?.id) && effectiveRecordSessionFilter !== activeSession?.id);
 
@@ -1832,6 +2080,7 @@ export function QuickCountTab({
   }, [
     searchQuery,
     categoryFilter,
+    recordsHierarchyFilter,
     scopeFilter.type,
     effectiveRecordSessionFilter,
     clearableVisibleItems.length,
@@ -1840,26 +2089,20 @@ export function QuickCountTab({
   const handleResetRecordFilters = () => {
     setSearchQuery('');
     setCategoryFilter('ALL');
+    setRecordsHierarchyFilter(EMPTY_HIERARCHY_FILTER);
     setScopeFilter(canViewAllUsers ? { type: 'all' } : { type: 'mine' });
     setRecordSessionFilter(activeSession?.id || 'ALL');
     setConfirmClearRecords(false);
   };
 
-  const handleConfirmClearRecords = async () => {
+  const handleConfirmClearRecords = () => {
     if (clearableVisibleItems.length === 0) return;
     const targets = clearableVisibleItems.map((it) => ({
       id: it.id,
       sessionId: it.sessionId,
     }));
-    if (onDeleteCountedItemsBatch) {
-      await onDeleteCountedItemsBatch(targets);
-    } else {
-      for (const t of targets) {
-        onDeleteCountedItem(t.id, t.sessionId);
-      }
-    }
     setConfirmClearRecords(false);
-    onNotify(qc.clearedRecordsToast(targets.length), 'success');
+    setPendingSecretAction({ type: 'clear-records', targets });
   };
 
   const selectedFilterSession = useMemo(
@@ -2007,24 +2250,27 @@ export function QuickCountTab({
           </div>
           <div className="flex flex-wrap gap-2">
             {userAssignedShelves.map((shelf) => {
-              const active = activeAssignedShelf === shelf;
+              const active =
+                !shelf.startsWith('@') && activeAssignedShelf === shelf;
               return (
                 <button
                   key={shelf}
                   type="button"
                   onClick={() => {
-                    setSelectedAssignedShelf(shelf);
-                    if (lookup.mode !== 'multi') {
-                      setEntryShelf(shelf);
+                    if (!shelf.startsWith('@')) {
+                      setSelectedAssignedShelf(shelf);
+                      if (lookup.mode !== 'multi') {
+                        setEntryShelf(shelf);
+                      }
                     }
                   }}
                   className={`min-h-[34px] px-3 rounded-xl text-xs font-extrabold border transition-colors cursor-pointer ${
-                    active
+                    active || shelf.startsWith('@')
                       ? 'bg-[#F75D08] text-white border-[#F75D08]'
                       : 'bg-white dark:bg-neutral-900 text-neutral-800 dark:text-neutral-200 border-amber-300 dark:border-amber-800 hover:border-[#F75D08]'
                   }`}
                 >
-                  {shelf}
+                  {formatAssignedTokenLabel(shelf)}
                 </button>
               );
             })}
@@ -2035,7 +2281,7 @@ export function QuickCountTab({
       {/* Pre-Stocktake File Status & Quick Upload for Owner Only */}
       {isOwner && (
         <div className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-center gap-2 text-xs sm:text-sm">
+          <div className="flex flex-wrap items-center gap-2 text-xs sm:text-sm">
             <FileSpreadsheet
               className={`w-4 h-4 shrink-0 ${
                 systemStock.length > 0 ? 'text-emerald-600' : 'text-neutral-400'
@@ -2053,6 +2299,11 @@ export function QuickCountTab({
                 ? qc.preStockBannerTitle(systemStock.length, systemFileName)
                 : qc.preStockBannerEmpty}
             </span>
+            {systemStock.length > 0 && (
+              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-extrabold bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-800">
+                {strings.owner.lockedCatalogBadge}
+              </span>
+            )}
           </div>
 
           {!isArchived && perms.canUploadExcel && (
@@ -2090,7 +2341,7 @@ export function QuickCountTab({
       {/* Personal Excel Upload & Status for Counter Users (Strictly Gated by canCounterUploadExcel) */}
       {isCounter && onUploadMySystemStock && (canCounterUploadExcel || (!isAwaitingNewExcel && !hasDedicatedExcel && systemStock.length === 0)) && (
         <div className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
-          <div className="flex items-center gap-2 text-xs sm:text-sm min-w-0">
+          <div className="flex flex-wrap items-center gap-2 text-xs sm:text-sm min-w-0">
             <FileSpreadsheet
               className={`w-4 h-4 shrink-0 ${
                 !isAwaitingNewExcel && hasDedicatedExcel ? 'text-emerald-600' : 'text-[#F75D08]'
@@ -2113,6 +2364,11 @@ export function QuickCountTab({
                     )
                   : qc.myExcelEmptyTitle}
             </span>
+            {!isAwaitingNewExcel && hasDedicatedExcel && (
+              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-extrabold bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-800">
+                {strings.owner.lockedCatalogBadge}
+              </span>
+            )}
           </div>
 
           {!isArchived && canCounterUploadExcel && (
@@ -2398,7 +2654,7 @@ export function QuickCountTab({
                       <label className="block text-xs font-bold text-neutral-700 dark:text-neutral-300 mb-1">
                         {qc.shelfLabel}
                       </label>
-                      {hasRestrictedShelves && userAssignedShelves.length === 1 ? (
+                      {hasRestrictedShelves && concreteAssignedShelves.length === 1 && userAssignedShelves.length === 1 ? (
                         <div className="w-full min-h-[42px] px-3 rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 text-amber-950 dark:text-amber-100 text-sm font-extrabold flex items-center justify-between gap-2">
                           <span className="inline-flex items-center gap-1.5">
                             <MapPin className="w-4 h-4 text-[#F75D08]" aria-hidden="true" />
@@ -2406,10 +2662,10 @@ export function QuickCountTab({
                           </span>
                           <Lock className="w-3.5 h-3.5 text-amber-700 dark:text-amber-300" aria-hidden="true" />
                         </div>
-                      ) : hasRestrictedShelves && userAssignedShelves.length > 1 ? (
+                      ) : hasRestrictedShelves && concreteAssignedShelves.length > 1 ? (
                         <select
                           value={
-                            userAssignedShelves.includes(entryShelf)
+                            concreteAssignedShelves.includes(entryShelf)
                               ? entryShelf
                               : activeAssignedShelf
                           }
@@ -2419,7 +2675,7 @@ export function QuickCountTab({
                           }}
                           className="w-full min-h-[42px] px-3 rounded-xl border border-amber-300 dark:border-amber-700 bg-white dark:bg-neutral-900 text-sm font-bold focus:outline-none focus:border-[#F75D08]"
                         >
-                          {userAssignedShelves.map((shelf) => (
+                          {concreteAssignedShelves.map((shelf) => (
                             <option key={shelf} value={shelf}>
                               {shelf}
                             </option>
@@ -2621,10 +2877,15 @@ export function QuickCountTab({
                         sessionExcelChecklist.totalCount,
                         sessionExcelChecklist.fileName,
                         !isOwner && hasRestrictedShelves
-                          ? userAssignedShelves.join('، ')
+                          ? userAssignedShelves.map(formatAssignedTokenLabel).join('، ')
                           : undefined
                       )}
               </p>
+              {sessionExcelChecklist.totalCount > 0 && sessionExcelChecklist.fileName && (
+                <span className="mt-1 inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-extrabold bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-800">
+                  {strings.owner.lockedCatalogBadge}
+                </span>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-2 shrink-0 self-start sm:self-auto">
@@ -2701,21 +2962,21 @@ export function QuickCountTab({
                   <label className="block text-[11px] font-bold text-neutral-600 dark:text-neutral-300 mb-1">
                     {qc.shelfLabel}
                   </label>
-                  {hasRestrictedShelves && userAssignedShelves.length === 1 ? (
+                  {hasRestrictedShelves && concreteAssignedShelves.length === 1 && userAssignedShelves.length === 1 ? (
                     <div className="w-full min-h-[38px] px-2.5 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 text-xs font-extrabold flex items-center">
                       {activeAssignedShelf}
                     </div>
-                  ) : hasRestrictedShelves && userAssignedShelves.length > 1 ? (
+                  ) : hasRestrictedShelves && concreteAssignedShelves.length > 1 ? (
                     <select
                       value={
-                        userAssignedShelves.includes(newChecklistShelf)
+                        concreteAssignedShelves.includes(newChecklistShelf)
                           ? newChecklistShelf
                           : activeAssignedShelf
                       }
                       onChange={(e) => setNewChecklistShelf(e.target.value)}
                       className="w-full min-h-[38px] px-2.5 rounded-lg border border-amber-300 dark:border-amber-700 bg-white dark:bg-neutral-900 text-xs font-bold focus:outline-none focus:border-[#F75D08]"
                     >
-                      {userAssignedShelves.map((s) => (
+                      {concreteAssignedShelves.map((s) => (
                         <option key={s} value={s}>
                           {s}
                         </option>
@@ -2824,6 +3085,18 @@ export function QuickCountTab({
 
           {sessionExcelChecklist.totalCount > 0 && (
             <>
+              <HierarchicalFilterBar
+                locale={locale}
+                strings={strings}
+                items={sessionExcelChecklist.allRows.map((r) => ({
+                  ...r.item,
+                  shelf: r.effectiveShelf,
+                }))}
+                value={checklistHierarchyFilter}
+                onChange={setChecklistHierarchyFilter}
+                compact
+              />
+
               <div className="flex flex-wrap items-center gap-2">
                 <div className="relative flex-1 min-w-[200px]">
                   <Search
@@ -2838,21 +3111,6 @@ export function QuickCountTab({
                     className="w-full min-h-[40px] ps-9 pe-3 rounded-xl border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-xs sm:text-sm focus:outline-none focus:border-[#F75D08]"
                   />
                 </div>
-
-                {sessionExcelChecklist.shelves.length > 0 && (
-                  <select
-                    value={dedicatedShelfFilter}
-                    onChange={(e) => setDedicatedShelfFilter(e.target.value)}
-                    className="min-h-[40px] px-3 rounded-xl border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-xs font-bold focus:outline-none focus:border-[#F75D08] max-w-full"
-                  >
-                    <option value="ALL">{qc.dedicatedFilterAllShelves}</option>
-                    {sessionExcelChecklist.shelves.map((shelf) => (
-                      <option key={shelf} value={shelf}>
-                        {shelf}
-                      </option>
-                    ))}
-                  </select>
-                )}
 
                 <div className="inline-flex flex-wrap rounded-xl border border-neutral-200 dark:border-neutral-700 p-0.5 bg-neutral-50 dark:bg-neutral-950 max-w-full">
                   {(
@@ -2976,6 +3234,23 @@ export function QuickCountTab({
                                 <span className="font-mono tabular-nums text-neutral-600 dark:text-neutral-300">
                                   {item.barcode}
                                 </span>
+                                {item.pn && (
+                                  <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-neutral-100 dark:bg-neutral-800 text-neutral-700 dark:text-neutral-300">
+                                    PN: {item.pn}
+                                  </span>
+                                )}
+                                {item.sn && (
+                                  <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-neutral-100 dark:bg-neutral-800 text-neutral-700 dark:text-neutral-300">
+                                    SN: {item.sn}
+                                  </span>
+                                )}
+                                {(item.actualCategory || item.actualLocation || item.traxLocation) && (
+                                  <span className="text-[11px] font-bold text-neutral-600 dark:text-neutral-300">
+                                    {[item.actualCategory, item.actualLocation, item.traxLocation]
+                                      .filter(Boolean)
+                                      .join(' ➔ ')}
+                                  </span>
+                                )}
                                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-amber-950 dark:text-amber-200 font-bold">
                                   <MapPin className="w-3.5 h-3.5 text-[#F75D08]" aria-hidden="true" />
                                   <span>{effectiveShelf || qc.noShelf}</span>
@@ -3262,6 +3537,15 @@ export function QuickCountTab({
           ))}
         </div>
 
+        <HierarchicalFilterBar
+          locale={locale}
+          strings={strings}
+          items={scopedPool}
+          value={recordsHierarchyFilter}
+          onChange={setRecordsHierarchyFilter}
+          compact
+        />
+
         {/* Search, Scope & Excel Export */}
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
           <div className="relative flex-1">
@@ -3537,7 +3821,13 @@ export function QuickCountTab({
                         {canEdit && (
                           <button
                             type="button"
-                            onClick={() => onDeleteCountedItem(item.id, item.sessionId)}
+                            onClick={() =>
+                              setPendingSecretAction({
+                                type: 'delete-counted',
+                                itemId: item.id,
+                                sessionId: item.sessionId,
+                              })
+                            }
                             aria-label={qc.deleteAria}
                             className="w-9 h-9 rounded-lg border border-rose-200 dark:border-rose-900/60 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 flex items-center justify-center shrink-0 cursor-pointer"
                           >
@@ -3587,9 +3877,21 @@ export function QuickCountTab({
                         </span>
                       )}
 
+                      {(item.actualLocation || item.traxLocation) && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-900 text-[11px] font-bold text-neutral-600 dark:text-neutral-300">
+                          {[item.actualLocation, item.traxLocation].filter(Boolean).join(' ➔ ')}
+                        </span>
+                      )}
+
+                      {item.pn && (
+                        <span className="font-mono text-[11px] px-2 py-0.5 rounded-lg border border-neutral-200 dark:border-neutral-800 text-neutral-600 dark:text-neutral-300">
+                          PN: {item.pn}
+                        </span>
+                      )}
+
                       {/* Shelf / Location Badge or Inline Input */}
-                      {canEdit && (!hasRestrictedShelves || userAssignedShelves.length > 1) ? (
-                        hasRestrictedShelves ? (
+                      {canEdit && (!hasRestrictedShelves || concreteAssignedShelves.length > 1) ? (
+                        hasRestrictedShelves && concreteAssignedShelves.length > 1 ? (
                           <label className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-950 dark:text-amber-200 font-bold">
                             <MapPin className="w-3.5 h-3.5 text-[#F75D08] shrink-0" aria-hidden="true" />
                             <span>{qc.shelfLabel}:</span>
@@ -3604,7 +3906,7 @@ export function QuickCountTab({
                               }
                               className="bg-transparent font-bold focus:outline-none cursor-pointer"
                             >
-                              {userAssignedShelves.map((shelf) => (
+                              {concreteAssignedShelves.map((shelf) => (
                                 <option key={shelf} value={shelf}>
                                   {shelf}
                                 </option>
@@ -3857,6 +4159,51 @@ export function QuickCountTab({
           </div>
         </div>
       )}
+
+      <OwnerSecretCodeModal
+        isOpen={pendingSecretAction !== null}
+        strings={strings}
+        securityConfig={securityConfig}
+        actionDescription={
+          pendingSecretAction?.type === 'replace-prestock' ||
+          pendingSecretAction?.type === 'replace-my-excel'
+            ? strings.owner.secretCodeActionReplaceExcel
+            : strings.owner.secretCodeActionZeroOrDelete
+        }
+        onClose={() => setPendingSecretAction(null)}
+        onVerified={async () => {
+          const action = pendingSecretAction;
+          if (!action) return;
+          if (action.type === 'replace-prestock') {
+            onUploadSystemStock(action.items, action.fileName);
+            onNotify(qc.preStockBannerTitle(action.items.length, action.fileName), 'success');
+          } else if (action.type === 'replace-my-excel' && onUploadMySystemStock) {
+            onUploadMySystemStock(action.items, action.fileName);
+            setDedicatedSearch('');
+            setChecklistHierarchyFilter(EMPTY_HIERARCHY_FILTER);
+            setDedicatedStatusFilter('all');
+            setDedicatedDraftQty({});
+            onNotify(qc.myExcelLoadedTitle(action.items.length, action.fileName), 'success');
+          } else if (action.type === 'zero-checklist') {
+            handleSaveDedicatedRow(action.sysRow, 0, action.existingItem, true);
+          } else if (action.type === 'zero-counted') {
+            handleRowQuantityChange(action.item, 0, action.filterUser, true);
+          } else if (action.type === 'delete-checklist') {
+            executeDeleteChecklistRow(action.row);
+          } else if (action.type === 'delete-counted') {
+            onDeleteCountedItem(action.itemId, action.sessionId);
+          } else if (action.type === 'clear-records') {
+            if (onDeleteCountedItemsBatch) {
+              await onDeleteCountedItemsBatch(action.targets);
+            } else {
+              for (const t of action.targets) {
+                onDeleteCountedItem(t.id, t.sessionId);
+              }
+            }
+            onNotify(qc.clearedRecordsToast(action.targets.length), 'success');
+          }
+        }}
+      />
     </div>
   );
 }

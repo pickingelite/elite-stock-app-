@@ -17,7 +17,9 @@ import {
 import { StocktakingStrings } from '../data/stocktakingStrings';
 import { AppUser, Locale, StocktakeSession, ThemeMode } from '../types/stocktaking';
 import {
+  auth,
   ensureAnonymousFirebaseAuth,
+  isBootstrappedOwnerEmail,
   sendResetPassword,
   signInWithEmailPassword,
   signInWithGoogle,
@@ -25,11 +27,18 @@ import {
 } from '../utils/firebase';
 import { resolveAndSyncEmailUser } from '../utils/cloudSync';
 import {
+  hasLocalEmailAuthRecord,
+  loadLocalSecurityConfig,
+  saveLocalEmailAuthRecord,
+  verifyLocalEmailAuthRecord,
+  verifyOwnerSecretCode,
+} from '../utils/securityCrypto';
+import {
   findMatchingTeamAccount,
   isSessionCompletedForUser,
   isUserAssignedToSession,
 } from '../utils/sessionAccess';
-import { loadBatchCompletedAt } from '../utils/storage';
+import { loadBatchCompletedAt, loadCachedOwnerInvites } from '../utils/storage';
 import { resolveUserPermissions } from '../utils/permissions';
 import { BrandLogo } from './BrandLogo';
 
@@ -42,6 +51,21 @@ interface LoginScreenProps {
   onToggleLocale: () => void;
   onToggleTheme: () => void;
   onLoginSuccess: (user: AppUser, preferredSessionId?: string) => void;
+}
+
+function isNetworkOrQuotaAuthError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message.toLowerCase() : String(err || '').toLowerCase();
+  return (
+    !navigator.onLine ||
+    msg.includes('network-request-failed') ||
+    msg.includes('quota') ||
+    msg.includes('resource-exhausted') ||
+    msg.includes('too-many-requests') ||
+    msg.includes('unavailable') ||
+    msg.includes('timeout') ||
+    msg.includes('internal-error') ||
+    msg.includes('offline')
+  );
 }
 
 export function LoginScreen({
@@ -98,7 +122,7 @@ export function LoginScreen({
     );
   }, [liveAccountMatch, sessions]);
 
-  const handleTeamLogin = async (e: FormEvent) => {
+  const handleTeamLogin = (e: FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
     setInfoMsg(null);
@@ -131,21 +155,14 @@ export function LoginScreen({
         : assignedDirect;
     const preferredSessionId = assigned[0]?.id;
 
-    setIsBusy(true);
-    try {
-      const uid = await ensureAnonymousFirebaseAuth();
-      onLoginSuccess(
-        {
-          ...matched,
-          authUid: uid,
-        },
-        preferredSessionId
-      );
-    } catch {
-      // Allow local offline entry even if anonymous Firebase call fails offline
-      onLoginSuccess(matched, preferredSessionId);
-    } finally {
-      setIsBusy(false);
+    // Immediate local login without waiting for Firestore or Firebase Auth network latency
+    const existingUid = auth.currentUser?.uid;
+    onLoginSuccess(
+      existingUid ? { ...matched, authUid: existingUid } : matched,
+      preferredSessionId
+    );
+    if (navigator.onLine && !existingUid) {
+      void ensureAnonymousFirebaseAuth().catch(() => {});
     }
   };
 
@@ -156,15 +173,39 @@ export function LoginScreen({
     try {
       const cred = await signInWithGoogle();
       const userEmail = cred.user.email || '';
+      const fallbackName = cred.user.displayName || userEmail.split('@')[0];
+
+      if (isBootstrappedOwnerEmail(userEmail)) {
+        onLoginSuccess({
+          id: cred.user.uid,
+          authUid: cred.user.uid,
+          name: fallbackName,
+          email: userEmail,
+          role: 'owner',
+          pin: '',
+          isActive: true,
+          createdAt: Date.now(),
+          isBootstrappedOwner: true,
+          isCloudAccount: true,
+        });
+        void resolveAndSyncEmailUser({
+          uid: cred.user.uid,
+          email: userEmail,
+          displayName: fallbackName,
+          emailVerified: cred.user.emailVerified,
+        }).catch(() => {});
+        return;
+      }
+
       const resolved = await resolveAndSyncEmailUser({
         uid: cred.user.uid,
         email: userEmail,
-        displayName: cred.user.displayName || userEmail.split('@')[0],
+        displayName: fallbackName,
         emailVerified: cred.user.emailVerified,
       });
 
       if (!resolved.authorized) {
-        await signOutFirebase();
+        await signOutFirebase().catch(() => {});
         setErrorMsg(ln.notAuthorizedEmailError);
         return;
       }
@@ -194,25 +235,122 @@ export function LoginScreen({
     }
   };
 
+  const tryLocalEmailFallback = async (cleanEmail: string, rawPassword: string): Promise<boolean> => {
+    const isBootstrapped = isBootstrappedOwnerEmail(cleanEmail);
+    const hasLocalVerifier = hasLocalEmailAuthRecord(cleanEmail);
+
+    if (hasLocalVerifier) {
+      const valid = await verifyLocalEmailAuthRecord(cleanEmail, rawPassword);
+      if (!valid) return false;
+    } else if (isBootstrapped) {
+      const secCfg = loadLocalSecurityConfig();
+      const validSecret = await verifyOwnerSecretCode(rawPassword, secCfg);
+      if (!validSecret) return false;
+    } else {
+      return false;
+    }
+
+    if (isBootstrapped) {
+      onLoginSuccess({
+        id: `local_owner_${cleanEmail}`,
+        name: cleanEmail.split('@')[0],
+        email: cleanEmail,
+        role: 'owner',
+        pin: '',
+        isActive: true,
+        createdAt: Date.now(),
+        isBootstrappedOwner: true,
+        isCloudAccount: true,
+      });
+      return true;
+    }
+
+    const cachedInv = loadCachedOwnerInvites().find(
+      (inv) => inv.email.trim().toLowerCase() === cleanEmail && inv.isActive
+    );
+    if (!cachedInv) return false;
+
+    onLoginSuccess({
+      id: cachedInv.provisionedUid || `local_invite_${cachedInv.inviteId}`,
+      name: cachedInv.displayName || cleanEmail.split('@')[0],
+      email: cleanEmail,
+      role: cachedInv.role || 'counter',
+      permissions: cachedInv.permissions,
+      pin: '',
+      isActive: true,
+      createdAt: Date.now(),
+      isBootstrappedOwner: false,
+      isCloudAccount: true,
+    });
+    return true;
+  };
+
   const handleEmailLogin = async (e: FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
     setInfoMsg(null);
-    if (!email.trim() || !password) return;
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail || !password) return;
+
+    // Fast path when browser is explicitly offline
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setIsBusy(true);
+      try {
+        const ok = await tryLocalEmailFallback(cleanEmail, password);
+        if (!ok) {
+          setErrorMsg(ln.invalidEmailCredsError);
+        }
+      } finally {
+        setIsBusy(false);
+      }
+      return;
+    }
 
     setIsBusy(true);
     try {
-      const cred = await signInWithEmailPassword(email, password);
-      const userEmail = cred.user.email || email.trim();
+      const cred = await Promise.race([
+        signInWithEmailPassword(cleanEmail, password),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('auth-timeout')), 6000)
+        ),
+      ]);
+      const userEmail = (cred.user.email || cleanEmail).trim().toLowerCase();
+      const fallbackName = cred.user.displayName || userEmail.split('@')[0];
+
+      // Cache salted verifier locally for future offline/quota-exceeded logins
+      void saveLocalEmailAuthRecord(userEmail, password);
+
+      if (isBootstrappedOwnerEmail(userEmail)) {
+        onLoginSuccess({
+          id: cred.user.uid,
+          authUid: cred.user.uid,
+          name: fallbackName,
+          email: userEmail,
+          role: 'owner',
+          pin: '',
+          isActive: true,
+          createdAt: Date.now(),
+          isBootstrappedOwner: true,
+          isCloudAccount: true,
+        });
+        void resolveAndSyncEmailUser({
+          uid: cred.user.uid,
+          email: userEmail,
+          displayName: fallbackName,
+          emailVerified: cred.user.emailVerified,
+        }).catch(() => {});
+        return;
+      }
+
       const resolved = await resolveAndSyncEmailUser({
         uid: cred.user.uid,
         email: userEmail,
-        displayName: cred.user.displayName || userEmail.split('@')[0],
+        displayName: fallbackName,
         emailVerified: cred.user.emailVerified,
       });
 
       if (!resolved.authorized) {
-        await signOutFirebase();
+        await signOutFirebase().catch(() => {});
         setErrorMsg(ln.notAuthorizedEmailError);
         return;
       }
@@ -230,7 +368,11 @@ export function LoginScreen({
         isBootstrappedOwner: resolved.isBootstrappedOwner,
         isCloudAccount: true,
       });
-    } catch {
+    } catch (err) {
+      if (isNetworkOrQuotaAuthError(err)) {
+        const fallbackOk = await tryLocalEmailFallback(cleanEmail, password);
+        if (fallbackOk) return;
+      }
       setErrorMsg(ln.invalidEmailCredsError);
     } finally {
       setIsBusy(false);

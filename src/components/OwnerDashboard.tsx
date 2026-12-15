@@ -45,6 +45,7 @@ import {
 } from '../types/stocktaking';
 import {
   bulkUpdateCatalogShelf,
+  clearCatalogDb,
   getAllCatalogItems,
   updateCatalogItemShelf,
   upsertCatalogItems,
@@ -62,6 +63,12 @@ import {
   sendResetPassword,
 } from '../utils/firebase';
 import {
+  EMPTY_HIERARCHY_FILTER,
+  HierarchyFilterState,
+  HierarchySourceItem,
+  itemMatchesHierarchyFilter,
+} from '../utils/hierarchy';
+import {
   compressImageFileToDataUrl,
   sanitizeItemImageUrl,
 } from '../utils/imageHelper';
@@ -77,10 +84,14 @@ import {
 } from '../utils/sessionAccess';
 import {
   SecurityPasswordRecord,
-  verifySaltedPassword,
+  verifyOwnerSecretCode,
 } from '../utils/securityCrypto';
+import { CatalogLockMeta, loadCatalogMeta, saveCatalogMeta } from '../utils/storage';
 import { SessionComparisonDataset } from './ComparisonTab';
 import { DashboardModal } from './DashboardModal';
+import { HierarchicalFilterBar } from './HierarchicalFilterBar';
+import { LocationTreePicker } from './LocationTreePicker';
+import { OwnerSecretCodeModal } from './OwnerSecretCodeModal';
 import { PermissionsMatrix } from './PermissionsMatrix';
 
 interface OwnerDashboardProps {
@@ -148,6 +159,7 @@ interface OwnerDashboardProps {
   onDeleteInvite: (inviteId: string) => Promise<void>;
   onSyncCatalogItems: (items: CatalogItem[]) => Promise<void> | void;
   onDeleteCatalogItems: (barcodes: string[]) => Promise<void> | void;
+  onClearLocalCatalog?: () => Promise<void> | void;
   catalogVersion: number;
   onSaveCategory: (category: ProductCategory) => void;
   onDeleteCategory: (categoryId: string) => void;
@@ -188,6 +200,7 @@ export function OwnerDashboard({
   onDeleteInvite,
   onSyncCatalogItems,
   onDeleteCatalogItems,
+  onClearLocalCatalog,
   catalogVersion,
   onSaveCategory,
   onDeleteCategory,
@@ -265,18 +278,24 @@ export function OwnerDashboard({
   const [memberName, setMemberName] = useState('');
   const [memberPin, setMemberPin] = useState('');
   const [memberRole, setMemberRole] = useState<UserRole>('counter');
-  const [memberShelvesText, setMemberShelvesText] = useState('');
+  const [memberAssignedShelves, setMemberAssignedShelves] = useState<string[]>([]);
   const [memberPermissions, setMemberPermissions] = useState<UserPermissions>(() =>
     getDefaultPermissionsForRole('counter')
   );
   const [editingTeamId, setEditingTeamId] = useState<string | null>(null);
   const [editingTeamRole, setEditingTeamRole] = useState<UserRole>('counter');
-  const [editingTeamShelvesText, setEditingTeamShelvesText] = useState('');
+  const [editingTeamShelves, setEditingTeamShelves] = useState<string[]>([]);
   const [editingTeamPerms, setEditingTeamPerms] = useState<UserPermissions>(() =>
     getDefaultPermissionsForRole('counter')
   );
 
-  // Security Password state (Cancel Session Protection)
+  // Secret code lock confirmation state (catalog clear / Excel replace / delete)
+  const [pendingSecretAction, setPendingSecretAction] = useState<{
+    description: string;
+    run: () => Promise<void> | void;
+  } | null>(null);
+
+  // Security Password state (Cancel Session & Catalog Protection)
   const [newSecurityPassword, setNewSecurityPassword] = useState('');
   const [showSecurityPassword, setShowSecurityPassword] = useState(false);
   const [isSavingSecurityPassword, setIsSavingSecurityPassword] = useState(false);
@@ -299,6 +318,10 @@ export function OwnerDashboard({
 
   // Catalog state
   const [catalogItems, setCatalogItems] = useState<CatalogItem[]>([]);
+  const [catalogMeta, setCatalogMeta] = useState<CatalogLockMeta | null>(() => loadCatalogMeta());
+  const [catalogHierarchyFilter, setCatalogHierarchyFilter] = useState<HierarchyFilterState>(
+    EMPTY_HIERARCHY_FILTER
+  );
   const [catalogSearch, setCatalogSearch] = useState('');
   const [catalogPage, setCatalogPage] = useState(1);
   const [selectedBarcodes, setSelectedBarcodes] = useState<string[]>([]);
@@ -360,17 +383,62 @@ export function OwnerDashboard({
   const refreshLocalCatalog = async () => {
     const all = await getAllCatalogItems();
     setCatalogItems(all);
+    setCatalogMeta(loadCatalogMeta());
   };
 
   useEffect(() => {
-    if (effectiveSubTab === 'catalog') {
-      void refreshLocalCatalog();
-    }
+    void refreshLocalCatalog();
   }, [effectiveSubTab, catalogVersion]);
 
+  const requestSecretAction = (description: string, run: () => Promise<void> | void) => {
+    setPendingSecretAction({ description, run });
+  };
+
+  const allHierarchySourceItems = useMemo<HierarchySourceItem[]>(() => {
+    const seen = new Set<string>();
+    const out: HierarchySourceItem[] = [];
+    const pushItem = (
+      item: HierarchySourceItem & { barcode?: string; pn?: string; sn?: string }
+    ) => {
+      const k = [
+        (item.barcode || '').trim().toLowerCase(),
+        (item.actualCategory || item.category || '').trim().toLowerCase(),
+        (item.actualLocation || '').trim().toLowerCase(),
+        (item.traxLocation || '').trim().toLowerCase(),
+        (item.bin || item.shelf || '').trim().toLowerCase(),
+        (item.sn || '').trim().toLowerCase(),
+      ].join('|');
+      if (k !== '|||||' && seen.has(k)) return;
+      seen.add(k);
+      out.push(item);
+    };
+
+    for (const s of createPreStockItems) pushItem(s);
+    for (const s of systemStock) pushItem(s);
+    for (const ds of Object.values(userSystemStocks)) {
+      for (const s of ds.items) pushItem(s);
+    }
+    for (const ds of Object.values(sessionDatasets)) {
+      for (const s of ds.systemStock || []) pushItem(s);
+      for (const uDs of Object.values(ds.userSystemStocks || {})) {
+        for (const s of uDs.items || []) pushItem(s);
+      }
+    }
+    for (const c of catalogItems) pushItem(c);
+    return out;
+  }, [createPreStockItems, systemStock, userSystemStocks, sessionDatasets, catalogItems]);
+
+  const hierarchyFilteredCatalog = useMemo(
+    () =>
+      catalogItems.filter((item) =>
+        itemMatchesHierarchyFilter(item, catalogHierarchyFilter)
+      ),
+    [catalogItems, catalogHierarchyFilter]
+  );
+
   const filteredCatalog = useMemo(
-    () => searchCatalogInMemory(catalogItems, catalogSearch),
-    [catalogItems, catalogSearch]
+    () => searchCatalogInMemory(hierarchyFilteredCatalog, catalogSearch),
+    [hierarchyFilteredCatalog, catalogSearch]
   );
 
   const totalCatalogPages = Math.max(
@@ -385,7 +453,7 @@ export function OwnerDashboard({
 
   useEffect(() => {
     setCatalogPage(1);
-  }, [catalogSearch]);
+  }, [catalogSearch, catalogHierarchyFilter]);
 
   const visibleBarcodes = useMemo(
     () => filteredCatalog.map((i) => i.barcode),
@@ -500,21 +568,6 @@ export function OwnerDashboard({
     );
   };
 
-  const toggleDraftUserShelf = (tempId: string, shelf: string) => {
-    setDraftUsers((prev) =>
-      prev.map((row) => {
-        if (row.tempId !== tempId) return row;
-        const exists = row.assignedShelves.includes(shelf);
-        return {
-          ...row,
-          assignedShelves: exists
-            ? row.assignedShelves.filter((s) => s !== shelf)
-            : [...row.assignedShelves, shelf],
-        };
-      })
-    );
-  };
-
   const removeDraftUserRow = (tempId: string) => {
     setDraftUsers((prev) => {
       if (prev.length <= 1) {
@@ -606,16 +659,29 @@ export function OwnerDashboard({
         );
         return;
       }
-      if (onUploadSystemStockForSession) {
-        onUploadSystemStockForSession(sessId, items, file.name);
-      } else if (activeSession?.id === sessId) {
-        onUploadSystemStock(items, file.name);
+      const existingCount =
+        sessId === activeSession?.id
+          ? systemStock.length
+          : sessionDatasets[sessId]?.systemStock?.length ?? 0;
+
+      const commitUpload = () => {
+        if (onUploadSystemStockForSession) {
+          onUploadSystemStockForSession(sessId, items, file.name);
+        } else if (activeSession?.id === sessId) {
+          onUploadSystemStock(items, file.name);
+        }
+        const shelves = extractUniqueShelves(items);
+        onNotify(
+          ow.excelAttachedForSession(items.length, file.name, shelves.length),
+          'success'
+        );
+      };
+
+      if (existingCount > 0) {
+        requestSecretAction(`${ow.uploadPreStockExcelBtn} (${file.name})`, commitUpload);
+      } else {
+        commitUpload();
       }
-      const shelves = extractUniqueShelves(items);
-      onNotify(
-        ow.excelAttachedForSession(items.length, file.name, shelves.length),
-        'success'
-      );
     } catch {
       onNotify(
         locale === 'ar' ? 'تعذر قراءة ملف Excel.' : 'Could not read Excel file.',
@@ -887,33 +953,6 @@ export function OwnerDashboard({
     });
   };
 
-  const handleToggleExistingUserShelf = (
-    sess: StocktakeSession,
-    acc: AppUser,
-    shelf: string
-  ) => {
-    const current = acc.assignedShelves || [];
-    const nextShelves = current.includes(shelf)
-      ? current.filter((s) => s !== shelf)
-      : [...current, shelf];
-    onSaveTeamAccount({
-      ...acc,
-      locationMode: 'restricted',
-      assignedShelves: nextShelves,
-    });
-    const nextMap = { ...(sess.userShelfMap || {}) };
-    if (nextShelves.length > 0) {
-      nextMap[acc.id] = nextShelves;
-    } else {
-      delete nextMap[acc.id];
-    }
-    onUpdateSession({
-      ...sess,
-      userShelfMap: nextMap,
-      updatedAt: Date.now(),
-    });
-  };
-
   const handleSaveSessionEdit = (sess: StocktakeSession) => {
     const cleanName = editClientName.trim() || sess.clientName;
     const sessionOwnedAccounts = teamAccounts.filter((acc) => acc.sessionId === sess.id);
@@ -955,8 +994,15 @@ export function OwnerDashboard({
         );
         return;
       }
-      onUploadSystemStock(items, file.name);
-      onNotify(ow.preStockLoadedStatus(items.length, file.name), 'success');
+      const commitUpload = () => {
+        onUploadSystemStock(items, file.name);
+        onNotify(ow.preStockLoadedStatus(items.length, file.name), 'success');
+      };
+      if (systemStock.length > 0) {
+        requestSecretAction(`${ow.uploadPreStockExcelBtn} (${file.name})`, commitUpload);
+      } else {
+        commitUpload();
+      }
     } catch {
       onNotify(
         locale === 'ar' ? 'تعذر قراءة ملف Excel.' : 'Could not read Excel file.',
@@ -975,35 +1021,27 @@ export function OwnerDashboard({
     setInvitePermissions(getDefaultPermissionsForRole(nextRole));
   };
 
-  const parseCommaShelves = (raw: string): string[] =>
-    Array.from(
-      new Set(
-        raw
-          .split(/[,،\n]+/)
-          .map((s) => s.trim())
-          .filter(Boolean)
-      )
-    );
-
   const handleAddTeamMember = (e: FormEvent) => {
     e.preventDefault();
     if (!memberName.trim() || !memberPin.trim()) return;
-    const parsedShelves = parseCommaShelves(memberShelvesText);
+    const cleanedShelves = Array.from(
+      new Set(memberAssignedShelves.map((s) => s.trim()).filter(Boolean))
+    );
     onSaveTeamAccount({
       id: `team_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
       name: memberName.trim(),
       pin: memberPin.trim(),
       role: memberRole,
       isActive: true,
-      locationMode: parsedShelves.length > 0 ? 'restricted' : 'unrestricted',
-      assignedShelves: parsedShelves,
+      locationMode: cleanedShelves.length > 0 ? 'restricted' : 'unrestricted',
+      assignedShelves: cleanedShelves,
       canUploadExcel: Boolean(memberPermissions.canUploadExcel),
       permissions: { ...memberPermissions },
       createdAt: Date.now(),
     });
     setMemberName('');
     setMemberPin('');
-    setMemberShelvesText('');
+    setMemberAssignedShelves([]);
     setMemberPermissions(getDefaultPermissionsForRole(memberRole));
     setShowAddMemberModal(false);
   };
@@ -1039,17 +1077,7 @@ export function OwnerDashboard({
     setIsVerifyingCancel(true);
     setCancelPasswordError('');
     try {
-      let authorized = false;
-      if (securityConfig?.cancelPasswordHash && securityConfig?.cancelPasswordSalt) {
-        authorized = await verifySaltedPassword(clean, securityConfig);
-      } else if (currentUser.pin && currentUser.pin.trim() && clean === currentUser.pin.trim()) {
-        authorized = true;
-      } else if (clean.length >= 4) {
-        if (onSaveSecurityPassword) {
-          await onSaveSecurityPassword(clean);
-        }
-        authorized = true;
-      }
+      const authorized = await verifyOwnerSecretCode(clean, securityConfig);
       if (!authorized) {
         setCancelPasswordError(ow.cancelSessionWrongPassword);
         return;
@@ -1193,15 +1221,30 @@ export function OwnerDashboard({
         );
         return;
       }
-      await upsertCatalogItems(parsed);
-      await onSyncCatalogItems(parsed);
-      await refreshLocalCatalog();
-      onNotify(
-        locale === 'ar'
-          ? `تم استيراد ${parsed.length} صنف إلى الكتالوج.`
-          : `Imported ${parsed.length} SKUs to catalog.`,
-        'success'
-      );
+      const commitCatalogImport = async () => {
+        await upsertCatalogItems(parsed);
+        await onSyncCatalogItems(parsed);
+        const meta: CatalogLockMeta = {
+          fileName: file.name,
+          itemCount: parsed.length,
+          lockedAtMs: Date.now(),
+        };
+        saveCatalogMeta(meta);
+        setCatalogMeta(meta);
+        await refreshLocalCatalog();
+        onNotify(
+          locale === 'ar'
+            ? `تم استيراد ${parsed.length} صنف وتنظيم التصنيفات تلقائياً.`
+            : `Imported ${parsed.length} SKUs and organized categories automatically.`,
+          'success'
+        );
+      };
+
+      if (catalogItems.length > 0) {
+        requestSecretAction(`${ow.importCatalogBtn} (${file.name})`, commitCatalogImport);
+      } else {
+        await commitCatalogImport();
+      }
     } catch {
       onNotify(locale === 'ar' ? 'تعذر قراءة ملف الكتالوج.' : 'Failed to import catalog.', 'error');
     }
@@ -1251,24 +1294,59 @@ export function OwnerDashboard({
     }
   };
 
-  const handleDeleteSelectedCatalog = async () => {
+  const handleDeleteSelectedCatalog = () => {
     if (selectedBarcodes.length === 0 || isCatalogBusy) return;
-    setIsCatalogBusy(true);
-    try {
-      const count = selectedBarcodes.length;
-      await onDeleteCatalogItems(selectedBarcodes);
-      await refreshLocalCatalog();
-      setSelectedBarcodes([]);
-      setConfirmDeleteSelected(false);
-      onNotify(ow.deletedSelectedToast(count), 'success');
-    } catch {
-      onNotify(
-        locale === 'ar' ? 'تعذر حذف الأصناف المحددة.' : 'Failed to delete selected items.',
-        'error'
-      );
-    } finally {
-      setIsCatalogBusy(false);
-    }
+    const targets = [...selectedBarcodes];
+    requestSecretAction(ow.confirmDeleteSelectedBtn(targets.length), async () => {
+      setIsCatalogBusy(true);
+      try {
+        await onDeleteCatalogItems(targets);
+        await refreshLocalCatalog();
+        setSelectedBarcodes([]);
+        setConfirmDeleteSelected(false);
+        onNotify(ow.deletedSelectedToast(targets.length), 'success');
+      } catch {
+        onNotify(
+          locale === 'ar' ? 'تعذر حذف الأصناف المحددة.' : 'Failed to delete selected items.',
+          'error'
+        );
+      } finally {
+        setIsCatalogBusy(false);
+      }
+    });
+  };
+
+  const handleClearLocalCatalog = () => {
+    if (catalogItems.length === 0 || isCatalogBusy) return;
+    requestSecretAction(ow.clearLocalCatalogBtn, async () => {
+      setIsCatalogBusy(true);
+      try {
+        if (onClearLocalCatalog) {
+          await onClearLocalCatalog();
+        } else {
+          await clearCatalogDb();
+          saveCatalogMeta(null);
+        }
+        setCatalogMeta(null);
+        setSelectedBarcodes([]);
+        setConfirmDeleteSelected(false);
+        setCatalogHierarchyFilter(EMPTY_HIERARCHY_FILTER);
+        await refreshLocalCatalog();
+        onNotify(
+          locale === 'ar'
+            ? 'تم حذف الكتالوج المحلي بالكامل بعد التحقق من كود المالك.'
+            : 'Local catalog cleared after verifying Owner Secret Code.',
+          'success'
+        );
+      } catch {
+        onNotify(
+          locale === 'ar' ? 'تعذر حذف الكتالوج المحلي.' : 'Failed to clear local catalog.',
+          'error'
+        );
+      } finally {
+        setIsCatalogBusy(false);
+      }
+    });
   };
 
   const handlePickCompressedImage = async (
@@ -1432,17 +1510,25 @@ export function OwnerDashboard({
                   <p className="text-xs sm:text-sm text-neutral-600 dark:text-neutral-300">
                     {ow.preStockSectionDesc}
                   </p>
-                  <p
-                    className={`text-xs font-bold pt-0.5 ${
-                      systemStock.length > 0
-                        ? 'text-emerald-700 dark:text-emerald-400'
-                        : 'text-neutral-500'
-                    }`}
-                  >
-                    {systemStock.length > 0
-                      ? ow.preStockLoadedStatus(systemStock.length, systemFileName)
-                      : ow.preStockNoneStatus}
-                  </p>
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    <p
+                      className={`text-xs font-bold ${
+                        systemStock.length > 0
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : 'text-neutral-500'
+                      }`}
+                    >
+                      {systemStock.length > 0
+                        ? ow.preStockLoadedStatus(systemStock.length, systemFileName)
+                        : ow.preStockNoneStatus}
+                    </p>
+                    {systemStock.length > 0 && (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-[11px] font-extrabold text-amber-900 dark:text-amber-200">
+                        <Lock className="w-3 h-3 text-[#F75D08]" aria-hidden="true" />
+                        <span>{ow.lockedCatalogBadge}</span>
+                      </span>
+                    )}
+                  </div>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -1497,10 +1583,12 @@ export function OwnerDashboard({
                       </button>
                       <button
                         type="button"
-                        onClick={onClearSystemStock}
+                        onClick={() =>
+                          requestSecretAction(ow.clearPreStockBtn, onClearSystemStock)
+                        }
                         className="min-h-[44px] px-3 inline-flex items-center gap-1 text-xs font-bold rounded-xl border border-rose-300 text-rose-600 bg-white dark:bg-neutral-900 cursor-pointer"
                       >
-                        <Trash2 className="w-4 h-4" />
+                        <Lock className="w-3.5 h-3.5" />
                         <span>{ow.clearPreStockBtn}</span>
                       </button>
                     </>
@@ -1933,9 +2021,6 @@ export function OwnerDashboard({
                         ));
 
                     const rowHasExcel = Boolean(row.excelItems && row.excelItems.length > 0);
-                    const rowExcelShelves = rowHasExcel
-                      ? extractUniqueShelves(row.excelItems || [])
-                      : createAvailableShelves;
                     const rowExcelSourceCount = rowHasExcel
                       ? (row.excelItems || []).length
                       : createExcelSourceItems.length;
@@ -2108,7 +2193,7 @@ export function OwnerDashboard({
 
                         {row.locationMode === 'restricted' && (
                           <div className="rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/60 dark:bg-amber-950/20 p-2.5 space-y-2">
-                            {rowExcelSourceCount === 0 ? (
+                            {rowExcelSourceCount === 0 && allHierarchySourceItems.length === 0 ? (
                               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900 dark:text-amber-200 font-semibold">
                                 <span>{ow.noExcelShelvesNotice}</span>
                                 <div className="flex flex-wrap items-center gap-1.5">
@@ -2133,36 +2218,23 @@ export function OwnerDashboard({
                                   )}
                                 </div>
                               </div>
-                            ) : rowExcelShelves.length === 0 ? (
-                              <p className="text-xs text-amber-800 dark:text-amber-300 font-semibold">
-                                {ow.noShelvesInExcelNotice}
-                              </p>
                             ) : (
-                              <>
-                                <p className="text-[11px] font-bold text-neutral-700 dark:text-neutral-300">
-                                  {ow.selectUserShelvesHint}
-                                </p>
-                                <div className="flex flex-wrap gap-1.5">
-                                  {rowExcelShelves.map((shelf) => {
-                                    const picked = row.assignedShelves.includes(shelf);
-                                    return (
-                                      <button
-                                        key={shelf}
-                                        type="button"
-                                        onClick={() => toggleDraftUserShelf(row.tempId, shelf)}
-                                        className={`min-h-[32px] px-2.5 inline-flex items-center gap-1 rounded-lg border text-xs font-bold transition-colors cursor-pointer ${
-                                          picked
-                                            ? 'bg-[#F75D08] text-white border-[#F75D08]'
-                                            : 'bg-white dark:bg-neutral-900 text-neutral-700 dark:text-neutral-300 border-neutral-300 dark:border-neutral-700 hover:border-[#F75D08]'
-                                        }`}
-                                      >
-                                        <MapPin className="w-3 h-3 shrink-0" aria-hidden="true" />
-                                        <span>{shelf}</span>
-                                      </button>
-                                    );
-                                  })}
-                                </div>
-                              </>
+                              <LocationTreePicker
+                                strings={strings}
+                                items={
+                                  rowHasExcel
+                                    ? (row.excelItems || [])
+                                    : createExcelSourceItems.length > 0
+                                      ? createExcelSourceItems
+                                      : allHierarchySourceItems
+                                }
+                                selectedTokens={row.assignedShelves}
+                                onChange={(nextTokens) =>
+                                  updateDraftUserRow(row.tempId, {
+                                    assignedShelves: nextTokens,
+                                  })
+                                }
+                              />
                             )}
                           </div>
                         )}
@@ -2629,14 +2701,6 @@ export function OwnerDashboard({
                         editSessSystemItems,
                         editSessUserStocks
                       );
-                      const editSessShelves = extractUniqueShelves(editSessMergedSystemItems);
-                      const editNewUserShelves =
-                        editNewUserStock && editNewUserStock.items.length > 0
-                          ? extractUniqueShelves(editNewUserStock.items)
-                          : editSessShelves;
-                      const editNewUserHasSource =
-                        (editNewUserStock && editNewUserStock.items.length > 0) ||
-                        editSessMergedSystemItems.length > 0;
 
                       return (
                       <DashboardModal
@@ -2696,11 +2760,6 @@ export function OwnerDashboard({
                                 const accShelves = acc.assignedShelves || [];
                                 const accExcel = editSessUserStocks[acc.id];
                                 const accHasExcel = Boolean(accExcel && accExcel.items.length > 0);
-                                const accAvailableShelves = accHasExcel
-                                  ? extractUniqueShelves(accExcel.items)
-                                  : editSessShelves;
-                                const accHasSource =
-                                  accHasExcel || editSessMergedSystemItems.length > 0;
                                 return (
                                   <div
                                     key={acc.id}
@@ -2899,43 +2958,36 @@ export function OwnerDashboard({
                                     </div>
 
                                     {accMode === 'restricted' && (
-                                      <div className="rounded-lg border border-amber-200 dark:border-amber-800/60 bg-amber-50/50 dark:bg-amber-950/20 p-2 space-y-1.5">
-                                        {!accHasSource ? (
-                                          <p className="text-[11px] font-semibold text-amber-800 dark:text-amber-300">
-                                            {ow.noExcelShelvesNotice}
-                                          </p>
-                                        ) : accAvailableShelves.length === 0 ? (
-                                          <p className="text-[11px] font-semibold text-amber-800 dark:text-amber-300">
-                                            {ow.noShelvesInExcelNotice}
-                                          </p>
-                                        ) : (
-                                          <div className="flex flex-wrap gap-1.5">
-                                            {accAvailableShelves.map((shelf) => {
-                                              const picked = accShelves.includes(shelf);
-                                              return (
-                                                <button
-                                                  key={shelf}
-                                                  type="button"
-                                                  onClick={() =>
-                                                    handleToggleExistingUserShelf(
-                                                      sess,
-                                                      acc,
-                                                      shelf
-                                                    )
-                                                  }
-                                                  className={`min-h-[28px] px-2 inline-flex items-center gap-1 rounded-md border text-[11px] font-bold cursor-pointer ${
-                                                    picked
-                                                      ? 'bg-[#F75D08] text-white border-[#F75D08]'
-                                                      : 'bg-white dark:bg-neutral-900 border-neutral-300 dark:border-neutral-700'
-                                                  }`}
-                                                >
-                                                  <MapPin className="w-3 h-3" aria-hidden="true" />
-                                                  <span>{shelf}</span>
-                                                </button>
-                                              );
-                                            })}
-                                          </div>
-                                        )}
+                                      <div className="rounded-lg border border-amber-200 dark:border-amber-800/60 bg-amber-50/50 dark:bg-amber-950/20 p-2">
+                                        <LocationTreePicker
+                                          strings={strings}
+                                          items={
+                                            accHasExcel
+                                              ? accExcel.items
+                                              : editSessMergedSystemItems.length > 0
+                                                ? editSessMergedSystemItems
+                                                : allHierarchySourceItems
+                                          }
+                                          selectedTokens={accShelves}
+                                          onChange={(nextTokens) => {
+                                            onSaveTeamAccount({
+                                              ...acc,
+                                              locationMode: 'restricted',
+                                              assignedShelves: nextTokens,
+                                            });
+                                            const nextMap = { ...(sess.userShelfMap || {}) };
+                                            if (nextTokens.length > 0) {
+                                              nextMap[acc.id] = nextTokens;
+                                            } else {
+                                              delete nextMap[acc.id];
+                                            }
+                                            onUpdateSession({
+                                              ...sess,
+                                              userShelfMap: nextMap,
+                                              updatedAt: Date.now(),
+                                            });
+                                          }}
+                                        />
                                       </div>
                                     )}
                                   </div>
@@ -3069,43 +3121,19 @@ export function OwnerDashboard({
                             </div>
 
                             {editNewLocationMode === 'restricted' && (
-                              <div className="rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/50 dark:bg-amber-950/20 p-2.5 space-y-1.5">
-                                {!editNewUserHasSource ? (
-                                  <p className="text-[11px] font-semibold text-amber-800 dark:text-amber-300">
-                                    {ow.noExcelShelvesNotice}
-                                  </p>
-                                ) : editNewUserShelves.length === 0 ? (
-                                  <p className="text-[11px] font-semibold text-amber-800 dark:text-amber-300">
-                                    {ow.noShelvesInExcelNotice}
-                                  </p>
-                                ) : (
-                                  <div className="flex flex-wrap gap-1.5">
-                                    {editNewUserShelves.map((shelf) => {
-                                      const picked = editNewAssignedShelves.includes(shelf);
-                                      return (
-                                        <button
-                                          key={shelf}
-                                          type="button"
-                                          onClick={() =>
-                                            setEditNewAssignedShelves((prev) =>
-                                              prev.includes(shelf)
-                                                ? prev.filter((s) => s !== shelf)
-                                                : [...prev, shelf]
-                                            )
-                                          }
-                                          className={`min-h-[30px] px-2.5 inline-flex items-center gap-1 rounded-lg border text-xs font-bold cursor-pointer ${
-                                            picked
-                                              ? 'bg-[#F75D08] text-white border-[#F75D08]'
-                                              : 'bg-white dark:bg-neutral-900 border-neutral-300 dark:border-neutral-700'
-                                          }`}
-                                        >
-                                          <MapPin className="w-3 h-3" aria-hidden="true" />
-                                          <span>{shelf}</span>
-                                        </button>
-                                      );
-                                    })}
-                                  </div>
-                                )}
+                              <div className="rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/50 dark:bg-amber-950/20 p-2.5">
+                                <LocationTreePicker
+                                  strings={strings}
+                                  items={
+                                    editNewUserStock && editNewUserStock.items.length > 0
+                                      ? editNewUserStock.items
+                                      : editSessMergedSystemItems.length > 0
+                                        ? editSessMergedSystemItems
+                                        : allHierarchySourceItems
+                                  }
+                                  selectedTokens={editNewAssignedShelves}
+                                  onChange={setEditNewAssignedShelves}
+                                />
                               </div>
                             )}
                           </div>
@@ -3378,21 +3406,12 @@ export function OwnerDashboard({
                   </select>
                 </div>
 
-                <div>
-                  <label className="block text-xs font-bold text-neutral-600 dark:text-neutral-300 mb-1">
-                    {locale === 'ar'
-                      ? 'الرفوف / المواقع المخصصة (اختياري، افصل بينها بفاصلة مثل: A1, B2, T3B)'
-                      : 'Assigned Shelves / Bins (optional, comma-separated e.g. A1, B2, T3B)'}
-                  </label>
-                  <input
-                    type="text"
-                    dir="ltr"
-                    value={memberShelvesText}
-                    onChange={(e) => setMemberShelvesText(e.target.value)}
-                    placeholder="B1, T3B, SERENG"
-                    className="w-full min-h-[40px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-xs sm:text-sm font-mono"
-                  />
-                </div>
+                <LocationTreePicker
+                  strings={strings}
+                  items={allHierarchySourceItems}
+                  selectedTokens={memberAssignedShelves}
+                  onChange={setMemberAssignedShelves}
+                />
 
                 <PermissionsMatrix
                   strings={strings}
@@ -3441,6 +3460,12 @@ export function OwnerDashboard({
                         <span className="text-[11px] font-bold px-2 py-0.5 rounded-lg border border-neutral-200 dark:border-neutral-700 text-neutral-600 dark:text-neutral-300">
                           {ow.permissionsSummaryBadge(enabledCount, PERMISSION_KEYS.length)}
                         </span>
+                        {acc.assignedShelves && acc.assignedShelves.length > 0 && (
+                          <span className="inline-flex items-center gap-1 text-[11px] font-bold px-2 py-0.5 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300">
+                            <MapPin className="w-3 h-3 text-[#F75D08]" aria-hidden="true" />
+                            <span>{acc.assignedShelves.join('، ')}</span>
+                          </span>
+                        )}
                         {acc.sessionId ? (
                           <span className="text-[11px] font-bold px-2 py-0.5 rounded-lg bg-[#F75D08]/10 text-[#F75D08]">
                             {ow.sessionScopedUserBadge}: {sessionNameById.get(acc.sessionId) || acc.sessionId}
@@ -3460,7 +3485,7 @@ export function OwnerDashboard({
                             } else {
                               setEditingTeamId(acc.id);
                               setEditingTeamRole(acc.role);
-                              setEditingTeamShelvesText((acc.assignedShelves || []).join(', '));
+                              setEditingTeamShelves(acc.assignedShelves || []);
                               setEditingTeamPerms(resolveUserPermissions(acc));
                             }
                           }}
@@ -3503,43 +3528,32 @@ export function OwnerDashboard({
                         onClose={() => setEditingTeamId(null)}
                       >
                         <div className="space-y-3.5">
-                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                            <div>
-                              <label className="block text-xs font-bold text-neutral-600 dark:text-neutral-300 mb-1">
-                                {ow.memberRoleLabel}
-                              </label>
-                              <select
-                                value={editingTeamRole}
-                                onChange={(e) => {
-                                  const nextRole = e.target.value as UserRole;
-                                  setEditingTeamRole(nextRole);
-                                  setEditingTeamPerms(getDefaultPermissionsForRole(nextRole));
-                                }}
-                                className="w-full min-h-[40px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-xs font-bold"
-                              >
-                                <option value="counter">{strings.roles.counter}</option>
-                                <option value="viewer">{strings.roles.viewer}</option>
-                                <option value="supervisor">{strings.roles.supervisor}</option>
-                                <option value="owner">{strings.roles.owner}</option>
-                              </select>
-                            </div>
-
-                            <div>
-                              <label className="block text-xs font-bold text-neutral-600 dark:text-neutral-300 mb-1">
-                                {locale === 'ar'
-                                  ? 'الرفوف / المواقع المخصصة (افصل بفاصلة)'
-                                  : 'Assigned Shelves / Bins (comma-separated)'}
-                              </label>
-                              <input
-                                type="text"
-                                dir="ltr"
-                                value={editingTeamShelvesText}
-                                onChange={(e) => setEditingTeamShelvesText(e.target.value)}
-                                placeholder="B1, T3B, SERENG"
-                                className="w-full min-h-[40px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-xs font-mono"
-                              />
-                            </div>
+                          <div>
+                            <label className="block text-xs font-bold text-neutral-600 dark:text-neutral-300 mb-1">
+                              {ow.memberRoleLabel}
+                            </label>
+                            <select
+                              value={editingTeamRole}
+                              onChange={(e) => {
+                                const nextRole = e.target.value as UserRole;
+                                setEditingTeamRole(nextRole);
+                                setEditingTeamPerms(getDefaultPermissionsForRole(nextRole));
+                              }}
+                              className="w-full min-h-[40px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-xs font-bold"
+                            >
+                              <option value="counter">{strings.roles.counter}</option>
+                              <option value="viewer">{strings.roles.viewer}</option>
+                              <option value="supervisor">{strings.roles.supervisor}</option>
+                              <option value="owner">{strings.roles.owner}</option>
+                            </select>
                           </div>
+
+                          <LocationTreePicker
+                            strings={strings}
+                            items={allHierarchySourceItems}
+                            selectedTokens={editingTeamShelves}
+                            onChange={setEditingTeamShelves}
+                          />
 
                           <PermissionsMatrix
                             strings={strings}
@@ -3559,20 +3573,22 @@ export function OwnerDashboard({
                             <button
                               type="button"
                               onClick={() => {
-                                const parsedShelves = parseCommaShelves(editingTeamShelvesText);
+                                const cleanedShelves = Array.from(
+                                  new Set(editingTeamShelves.map((s) => s.trim()).filter(Boolean))
+                                );
                                 onSaveTeamAccount({
                                   ...acc,
                                   role: editingTeamRole,
-                                  locationMode: parsedShelves.length > 0 ? 'restricted' : 'unrestricted',
-                                  assignedShelves: parsedShelves,
+                                  locationMode: cleanedShelves.length > 0 ? 'restricted' : 'unrestricted',
+                                  assignedShelves: cleanedShelves,
                                   canUploadExcel: Boolean(editingTeamPerms.canUploadExcel),
                                   permissions: { ...editingTeamPerms },
                                 });
                                 setEditingTeamId(null);
                                 onNotify(
                                   locale === 'ar'
-                                    ? `تم حفظ صلاحيات ${acc.name}`
-                                    : `Saved permissions for ${acc.name}`,
+                                    ? `تم حفظ صلاحيات ومواقع ${acc.name}`
+                                    : `Saved permissions & locations for ${acc.name}`,
                                   'success'
                                 );
                               }}
@@ -3939,8 +3955,19 @@ export function OwnerDashboard({
         <div className="space-y-5">
           <section className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-4 sm:p-5 space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div>
-                <h3 className="text-base font-extrabold">{ow.catalogTitle}</h3>
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-base font-extrabold">{ow.catalogTitle}</h3>
+                  {(catalogMeta || catalogItems.length > 0) && (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-[11px] font-extrabold text-amber-900 dark:text-amber-200">
+                      <Lock className="w-3 h-3 text-[#F75D08]" aria-hidden="true" />
+                      <span>
+                        {catalogMeta?.fileName ? `${catalogMeta.fileName} — ` : ''}
+                        {ow.lockedCatalogBadge}
+                      </span>
+                    </span>
+                  )}
+                </div>
                 <p className="text-xs text-neutral-500">{ow.catalogSubtitle}</p>
               </div>
               <div className="flex flex-wrap gap-2">
@@ -3968,8 +3995,29 @@ export function OwnerDashboard({
                   <Download className="w-4 h-4" />
                   <span>{ow.exportCatalogBtn}</span>
                 </button>
+                {catalogItems.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={isCatalogBusy}
+                    onClick={handleClearLocalCatalog}
+                    className="min-h-[42px] px-3.5 inline-flex items-center gap-1.5 text-xs font-bold rounded-xl border border-rose-300 dark:border-rose-800 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 disabled:opacity-40 cursor-pointer"
+                  >
+                    <Lock className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>{ow.clearLocalCatalogBtn}</span>
+                  </button>
+                )}
               </div>
             </div>
+
+            {catalogItems.length > 0 && (
+              <HierarchicalFilterBar
+                locale={locale}
+                strings={strings}
+                items={catalogItems}
+                value={catalogHierarchyFilter}
+                onChange={setCatalogHierarchyFilter}
+              />
+            )}
 
             {/* Add single SKU */}
             <form onSubmit={handleAddSingleSku} className="grid grid-cols-1 sm:grid-cols-7 gap-2 pt-2 border-t border-neutral-100 dark:border-neutral-800">
@@ -4215,9 +4263,15 @@ export function OwnerDashboard({
                         <p className="text-xs sm:text-sm font-bold truncate">
                           {locale === 'ar' ? item.nameAr || item.nameEn : item.nameEn || item.nameAr}
                         </p>
-                        <p className="text-[11px] font-mono text-neutral-500">
-                          {item.barcode} · {getCategoryLabel(item.category, categories, locale)}
+                        <p className="text-[11px] font-mono text-neutral-500 truncate">
+                          {item.barcode} · {item.actualCategory || getCategoryLabel(item.category, categories, locale)}
+                          {item.pn && item.pn !== item.barcode ? ` · PN: ${item.pn}` : ''}
                         </p>
+                        {(item.actualLocation || item.traxLocation || item.bin) && (
+                          <p className="text-[10px] font-semibold text-neutral-400 truncate">
+                            {[item.actualLocation, item.traxLocation, item.bin].filter(Boolean).join(' ➔ ')}
+                          </p>
+                        )}
                       </div>
                     </label>
 
@@ -4510,6 +4564,18 @@ export function OwnerDashboard({
           </div>
         </div>
       )}
+      <OwnerSecretCodeModal
+        isOpen={Boolean(pendingSecretAction)}
+        strings={strings}
+        securityConfig={securityConfig}
+        actionDescription={pendingSecretAction?.description}
+        onVerified={async () => {
+          const act = pendingSecretAction;
+          setPendingSecretAction(null);
+          if (act) await act.run();
+        }}
+        onClose={() => setPendingSecretAction(null)}
+      />
     </div>
   );
 }

@@ -69,6 +69,20 @@ export async function verifySaltedPassword(
   return computed === record.cancelPasswordHash;
 }
 
+export const DEFAULT_OWNER_SECRET_CODE = '0000';
+
+export async function verifyOwnerSecretCode(
+  candidate: string,
+  record: SecurityPasswordRecord | null | undefined
+): Promise<boolean> {
+  const clean = candidate.trim();
+  if (!clean) return false;
+  if (record?.cancelPasswordHash && record?.cancelPasswordSalt) {
+    return verifySaltedPassword(clean, record);
+  }
+  return clean === DEFAULT_OWNER_SECRET_CODE;
+}
+
 export function loadLocalSecurityConfig(): SecurityPasswordRecord | null {
   try {
     const raw = localStorage.getItem(LOCAL_SECURITY_KEY);
@@ -99,4 +113,61 @@ export function saveLocalSecurityConfig(record: SecurityPasswordRecord | null): 
   } catch {
     // Ignore
   }
+}
+
+interface LocalEmailAuthEntry {
+  hash: string;
+  salt: string;
+  updatedAtMs: number;
+}
+
+const LOCAL_EMAIL_AUTH_KEY = 'elite_stock_local_email_auth_v1';
+
+function loadLocalEmailAuthMap(): Record<string, LocalEmailAuthEntry> {
+  try {
+    const raw = localStorage.getItem(LOCAL_EMAIL_AUTH_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, LocalEmailAuthEntry>;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function hasLocalEmailAuthRecord(email: string): boolean {
+  const cleanEmail = email.trim().toLowerCase();
+  if (!cleanEmail) return false;
+  const map = loadLocalEmailAuthMap();
+  const entry = map[cleanEmail];
+  return Boolean(entry?.hash && entry?.salt);
+}
+
+export async function saveLocalEmailAuthRecord(
+  email: string,
+  password: string
+): Promise<void> {
+  const cleanEmail = email.trim().toLowerCase();
+  if (!cleanEmail || !password) return;
+  try {
+    const salt = generateSaltHex(16);
+    const hash = await sha256SaltedHex(password, salt);
+    const map = loadLocalEmailAuthMap();
+    map[cleanEmail] = { hash, salt, updatedAtMs: Date.now() };
+    localStorage.setItem(LOCAL_EMAIL_AUTH_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export async function verifyLocalEmailAuthRecord(
+  email: string,
+  password: string
+): Promise<boolean> {
+  const cleanEmail = email.trim().toLowerCase();
+  if (!cleanEmail || !password) return false;
+  const map = loadLocalEmailAuthMap();
+  const entry = map[cleanEmail];
+  if (!entry?.hash || !entry?.salt) return false;
+  const computed = await sha256SaltedHex(password, entry.salt);
+  return computed === entry.hash;
 }

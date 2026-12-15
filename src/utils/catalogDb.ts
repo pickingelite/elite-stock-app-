@@ -200,17 +200,47 @@ export async function syncCatalogFromCloudSnapshot(params: {
   pendingDeletes: Set<string>;
 }): Promise<void> {
   const { cloudItems, pendingUpserts, pendingDeletes } = params;
+  const existingLocal = await getAllCatalogItems().catch(() => [] as CatalogItem[]);
+  const localByBarcode = new Map<string, CatalogItem>();
+  for (const localItem of existingLocal) {
+    const code = localItem.barcode.trim();
+    if (code) localByBarcode.set(code, localItem);
+  }
+
+  const mergePreservingAviation = (incoming: CatalogItem): CatalogItem => {
+    const code = incoming.barcode.trim();
+    const prev = localByBarcode.get(code);
+    if (!prev) return incoming;
+    return {
+      ...prev,
+      ...incoming,
+      actualCategory: incoming.actualCategory || prev.actualCategory,
+      actualLocation: incoming.actualLocation || prev.actualLocation,
+      traxLocation: incoming.traxLocation || prev.traxLocation,
+      traxCategory: incoming.traxCategory || prev.traxCategory,
+      bin: incoming.bin || prev.bin,
+      batchBarcode: incoming.batchBarcode || prev.batchBarcode,
+      pn: incoming.pn || prev.pn,
+      description: incoming.description || prev.description,
+      sn: incoming.sn || prev.sn,
+      allQty: incoming.allQty !== undefined ? incoming.allQty : prev.allQty,
+      actualQty: incoming.actualQty !== undefined ? incoming.actualQty : prev.actualQty,
+      variance: incoming.variance !== undefined ? incoming.variance : prev.variance,
+      note: incoming.note || prev.note,
+    };
+  };
+
   const merged = new Map<string, CatalogItem>();
 
   for (const item of cloudItems) {
     const code = item.barcode.trim();
     if (!code || pendingDeletes.has(code)) continue;
-    merged.set(code, item);
+    merged.set(code, mergePreservingAviation(item));
   }
   for (const item of pendingUpserts) {
     const code = item.barcode.trim();
     if (!code || pendingDeletes.has(code)) continue;
-    merged.set(code, item);
+    merged.set(code, mergePreservingAviation(item));
   }
 
   const db = await openCatalogDb();

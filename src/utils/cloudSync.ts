@@ -48,6 +48,73 @@ import {
   removeOutboxMutations,
 } from './syncOutbox';
 import { sanitizeItemImageUrl } from './imageHelper';
+import { loadCachedOwnerInvites } from './storage';
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error('firestore-timeout'));
+    }, timeoutMs);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+async function syncEmailProfileInBackground(params: {
+  uid: string;
+  email: string;
+  displayName: string;
+  role: UserRole;
+  permissions?: Partial<UserPermissions>;
+}): Promise<void> {
+  if (!navigator.onLine || !auth.currentUser) return;
+  try {
+    const profileRef = doc(db, 'users', params.uid);
+    const existing = await withTimeout(getDoc(profileRef), 4000);
+    if (!existing.exists()) {
+      await setDoc(profileRef, {
+        uid: params.uid,
+        displayName: params.displayName.slice(0, 100),
+        role: params.role,
+        isActive: true,
+        ...(params.permissions ? { permissions: params.permissions } : {}),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(profileRef, {
+        displayName: params.displayName.slice(0, 100),
+        ...(params.permissions ? { permissions: params.permissions } : {}),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    const privRef = doc(db, 'users', params.uid, 'private', 'info');
+    const privSnap = await withTimeout(getDoc(privRef), 4000);
+    if (!privSnap.exists()) {
+      await setDoc(privRef, {
+        uid: params.uid,
+        email: params.email.slice(0, 200),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(privRef, {
+        email: params.email.slice(0, 200),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch {
+    // Background sync best-effort only: never block login when Firestore quota is exceeded or offline
+  }
+}
 
 const catalogDocIdsByBarcode = new Map<string, Set<string>>();
 
@@ -296,10 +363,44 @@ export async function resolveAndSyncEmailUser(params: {
   let permissions: Partial<UserPermissions> | undefined;
   let isProvisionedPasswordAccount = false;
 
-  if (!isBootstrapped) {
+  // Bootstrapped owner resolves instantaneously locally without waiting on Firestore
+  if (isBootstrapped) {
+    if (params.emailVerified) {
+      void syncEmailProfileInBackground({
+        uid: params.uid,
+        email: cleanEmail,
+        displayName,
+        role: 'owner',
+      });
+    }
+    return {
+      authorized: true,
+      role: 'owner',
+      displayName,
+      isBootstrappedOwner: true,
+      permissions: undefined,
+    };
+  }
+
+  // Non-bootstrapped users: check local cached invites first, then Firestore with short timeout
+  const cachedInvites = loadCachedOwnerInvites();
+  const cachedHit = cachedInvites.find(
+    (inv) => inv.email.trim().toLowerCase() === cleanEmail && inv.isActive
+  );
+  if (cachedHit) {
+    authorized = true;
+    role = parseUserRole(cachedHit.role, 'owner');
+    displayName = cachedHit.displayName || displayName;
+    permissions = sanitizePermissionsMap(cachedHit.permissions);
+    if (cachedHit.provisionedUid && cachedHit.provisionedUid === params.uid) {
+      isProvisionedPasswordAccount = true;
+    }
+  }
+
+  if (navigator.onLine) {
     const inviteId = inviteDocIdForEmail(cleanEmail);
     try {
-      const inviteSnap = await getDoc(doc(db, 'ownerInvites', inviteId));
+      const inviteSnap = await withTimeout(getDoc(doc(db, 'ownerInvites', inviteId)), 2500);
       if (inviteSnap.exists()) {
         const data = inviteSnap.data();
         if (data.isActive === true) {
@@ -310,15 +411,17 @@ export async function resolveAndSyncEmailUser(params: {
           if (typeof data.provisionedUid === 'string' && data.provisionedUid === params.uid) {
             isProvisionedPasswordAccount = true;
           }
+        } else {
+          authorized = false;
         }
       }
     } catch {
-      // Fall through to profile check
+      // Firestore quota exceeded / network timeout: rely on cached invites above
     }
 
     if (!authorized) {
       try {
-        const userSnap = await getDoc(doc(db, 'users', params.uid));
+        const userSnap = await withTimeout(getDoc(doc(db, 'users', params.uid)), 2500);
         if (userSnap.exists() && userSnap.data().isActive === true) {
           authorized = true;
           role = parseUserRole(userSnap.data().role, 'counter');
@@ -326,57 +429,26 @@ export async function resolveAndSyncEmailUser(params: {
           permissions = sanitizePermissionsMap(userSnap.data().permissions);
         }
       } catch {
-        // Not authorized
+        // Ignore quota / timeout errors
       }
     }
   }
 
   if (authorized && (params.emailVerified || isProvisionedPasswordAccount)) {
-    const profileRef = doc(db, 'users', params.uid);
-    try {
-      const existing = await getDoc(profileRef);
-      if (!existing.exists()) {
-        await setDoc(profileRef, {
-          uid: params.uid,
-          displayName: displayName.slice(0, 100),
-          role,
-          isActive: true,
-          ...(permissions ? { permissions } : {}),
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        await updateDoc(profileRef, {
-          displayName: displayName.slice(0, 100),
-          ...(permissions ? { permissions } : {}),
-          updatedAt: serverTimestamp(),
-        });
-      }
-
-      const privRef = doc(db, 'users', params.uid, 'private', 'info');
-      const privSnap = await getDoc(privRef);
-      if (!privSnap.exists()) {
-        await setDoc(privRef, {
-          uid: params.uid,
-          email: cleanEmail.slice(0, 200),
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        await updateDoc(privRef, {
-          email: cleanEmail.slice(0, 200),
-          updatedAt: serverTimestamp(),
-        });
-      }
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `users/${params.uid}`);
-    }
+    void syncEmailProfileInBackground({
+      uid: params.uid,
+      email: cleanEmail,
+      displayName,
+      role,
+      permissions,
+    });
   }
 
   return {
     authorized,
     role,
     displayName,
-    isBootstrappedOwner: isBootstrapped,
+    isBootstrappedOwner: false,
     permissions,
   };
 }

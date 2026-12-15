@@ -6,6 +6,7 @@ import {
   CountedItem,
   Locale,
   OutboxMutation,
+  OwnerInvite,
   ProductCategory,
   StocktakeNotification,
   StocktakeSession,
@@ -42,26 +43,25 @@ const STORAGE_KEYS = {
   batchCompletedPrefix: 'elite_stock_batch_done_',
   stocktakeNotifications: 'elite_stock_notifications',
   outbox: 'elite_stock_sync_outbox',
+  cachedOwnerInvites: 'elite_stock_cached_invites_v1',
+  catalogMeta: 'elite_stock_catalog_meta_v1',
 } as const;
 
-export const DEFAULT_TEAM_ACCOUNTS: AppUser[] = [
-  {
-    id: 'team_counter_1',
-    name: 'أحمد',
-    role: 'counter',
-    pin: '1111',
-    isActive: true,
-    createdAt: 1765500000000,
-  },
-  {
-    id: 'team_counter_2',
-    name: 'سارة',
-    role: 'counter',
-    pin: '2222',
-    isActive: true,
-    createdAt: 1765500000000,
-  },
-];
+export const DEFAULT_TEAM_ACCOUNTS: AppUser[] = [];
+
+export function isLegacyDemoAccount(acc: Partial<AppUser> | null | undefined): boolean {
+  if (!acc) return false;
+  const id = String(acc.id || '').trim();
+  const name = String(acc.name || '').trim();
+  const pin = String(acc.pin || '').trim();
+  if (id === 'team_counter_1' && name === 'أحمد' && pin === '1111') return true;
+  if (id === 'team_counter_2' && name === 'سارة' && pin === '2222') return true;
+  return false;
+}
+
+export function stripLegacyDemoAccounts(accounts: AppUser[]): AppUser[] {
+  return accounts.filter((acc) => !isLegacyDemoAccount(acc));
+}
 
 function safeParseJson<T>(raw: string | null, fallback: T): T {
   if (!raw) return fallback;
@@ -173,14 +173,66 @@ export function saveCurrentUser(user: AppUser | null): void {
 export function loadTeamAccounts(): AppUser[] {
   try {
     const parsed = safeParseJson<AppUser[]>(localStorage.getItem(STORAGE_KEYS.teamAccounts), []);
-    return Array.isArray(parsed) && parsed.length > 0 ? parsed : DEFAULT_TEAM_ACCOUNTS;
+    if (Array.isArray(parsed) && parsed.length > 0) {
+      return stripLegacyDemoAccounts(parsed);
+    }
+    return DEFAULT_TEAM_ACCOUNTS;
   } catch {
     return DEFAULT_TEAM_ACCOUNTS;
   }
 }
 
 export function saveTeamAccounts(accounts: AppUser[]): void {
-  safeSetJson(STORAGE_KEYS.teamAccounts, accounts);
+  safeSetJson(STORAGE_KEYS.teamAccounts, stripLegacyDemoAccounts(accounts));
+}
+
+export function loadCachedOwnerInvites(): OwnerInvite[] {
+  try {
+    const parsed = safeParseJson<OwnerInvite[]>(
+      localStorage.getItem(STORAGE_KEYS.cachedOwnerInvites),
+      []
+    );
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveCachedOwnerInvites(invites: OwnerInvite[]): void {
+  safeSetJson(STORAGE_KEYS.cachedOwnerInvites, invites);
+}
+
+export interface CatalogLockMeta {
+  fileName: string;
+  itemCount: number;
+  lockedAtMs: number;
+}
+
+export function loadCatalogMeta(): CatalogLockMeta | null {
+  try {
+    const parsed = safeParseJson<CatalogLockMeta | null>(
+      localStorage.getItem(STORAGE_KEYS.catalogMeta),
+      null
+    );
+    if (parsed && typeof parsed.fileName === 'string' && parsed.fileName.trim()) {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveCatalogMeta(meta: CatalogLockMeta | null): void {
+  try {
+    if (!meta) {
+      localStorage.removeItem(STORAGE_KEYS.catalogMeta);
+    } else {
+      localStorage.setItem(STORAGE_KEYS.catalogMeta, JSON.stringify(meta));
+    }
+  } catch {
+    // Ignore
+  }
 }
 
 export function loadCategories(): ProductCategory[] {

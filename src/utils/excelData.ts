@@ -1,4 +1,9 @@
-import { BUILTIN_CATEGORIES, getCategoryLabel } from '../data/categories';
+import {
+  BUILTIN_CATEGORIES,
+  getCategoryLabel,
+  normalizeAviationCategoryId,
+  normalizeAviationCategoryLabel,
+} from '../data/categories';
 import {
   CatalogItem,
   ComparisonRow,
@@ -54,14 +59,11 @@ export const UNIFIED_EXCEL_HEADERS: Record<Locale, string[]> = {
 function normalizeParsedCategory(raw: string): string {
   const clean = raw.trim();
   if (!clean) return '';
-  const lower = clean.toLowerCase();
-  const matched = BUILTIN_CATEGORIES.find(
-    (c) =>
-      c.id.toLowerCase() === lower ||
-      c.nameAr.trim().toLowerCase() === lower ||
-      c.nameEn.trim().toLowerCase() === lower
-  );
-  return matched ? matched.id : clean;
+  return normalizeAviationCategoryId(clean);
+}
+
+function normHierarchyKey(raw: string): string {
+  return raw.trim().replace(/\s+/g, ' ').toLowerCase();
 }
 
 function findBestHeaderIndex(
@@ -95,22 +97,80 @@ const isImageHeaderCell = (h: string) =>
   /صوره|صورة|picture|image|photo|img/.test(h);
 
 const isCountedOrDiffHeaderCell = (h: string) =>
-  /كميه مجروده|كميه مجرده|مجرود|مجرد|الكميه الفعليه|كميه فعليه|counted|actual|الفرق|فرق|difference|diff|variance/.test(
+  /كميه مجروده|كميه مجرده|مجرود|مجرد|الكميه الفعليه|كميه فعليه|counted|actual quantity|actual qty|الفرق|فرق|difference|diff|variance/.test(
     h
   ) ||
   (/جرد/.test(h) && !/قبل|نظام|دفتري|سابق|system|book|prev|opening/.test(h)) ||
-  (/فعلي/.test(h) && !/رصيد|مخزون|نظام|system/.test(h));
+  (/فعلي/.test(h) && !/رصيد|مخزون|نظام|system|تصنيف|فئه|موقع/.test(h));
 
 function detectSystemStockColumns(rawRow: unknown[]) {
   const headers = rawRow.map(normalizeHeaderCell);
 
+  const actualCategoryCol = findBestHeaderIndex(headers, [
+    (h) => /^(actual category|actual cat|التصنيف الفعلي)$/.test(h),
+    (h) => !isImageHeaderCell(h) && /actual\s*cat/.test(h),
+  ]);
+
+  const actualLocationCol = findBestHeaderIndex(headers, [
+    (h) => /^(actual location|actual loc|الموقع الفعلي)$/.test(h),
+    (h) => !isImageHeaderCell(h) && /actual\s*loc/.test(h),
+  ]);
+
+  const traxLocationCol = findBestHeaderIndex(headers, [
+    (h) => /^(trax location|trax loc|موقع تراكس)$/.test(h),
+    (h) => !isImageHeaderCell(h) && /trax\s*loc/.test(h),
+  ]);
+
+  const traxCategoryCol = findBestHeaderIndex(headers, [
+    (h) => /^(trax category|trax cat|تصنيف تراكس)$/.test(h),
+    (h) => !isImageHeaderCell(h) && /trax\s*cat/.test(h),
+  ]);
+
+  const binCol = findBestHeaderIndex(headers, [
+    (h) => !isImageHeaderCell(h) && /^(bin|shelf|rack|aisle|الرف|رف)$/.test(h),
+    (h) => !isImageHeaderCell(h) && /\bbin\b/.test(h),
+  ]);
+
+  const pnCol = findBestHeaderIndex(headers, [
+    (h) => /^(pn|p n|part number|part no|partnum|رقم القطعه|رقم الجزء)$/.test(h),
+    (h) => /\bpn\b|part\s*(no|num|number)/.test(h),
+  ]);
+
+  const snCol = findBestHeaderIndex(headers, [
+    (h) => /^(sn|s n|serial number|serial no|serial|الرقم التسلسلي)$/.test(h),
+    (h) => /\bsn\b|serial\s*(no|num|number)?/.test(h),
+  ]);
+
+  const actualQtyCol = findBestHeaderIndex(headers, [
+    (h) => /^(actual quantity|actual qty|الكميه الفعليه|كميه فعليه)$/.test(h),
+    (h) => /actual\s*(qty|quantity)/.test(h),
+  ]);
+
+  const varianceCol = findBestHeaderIndex(headers, [
+    (h) => /^(variance|difference|diff|الفرق|فرق)$/.test(h),
+    (h) => /variance/.test(h),
+  ]);
+
+  const noteCol = findBestHeaderIndex(headers, [
+    (h) => /^(note|notes|remarks|comment|comments|ملاحظه|ملاحظات)$/.test(h),
+    (h) => /\bnotes?\b|remarks/.test(h),
+  ]);
+
   const barcodeCol = findBestHeaderIndex(headers, [
-    (h) => /^(الباركود|باركود|barcode|barcod|batch barcod|batch barcode|ean|upc|sku)$/.test(h),
+    (h) =>
+      /^(الباركود|باركود|barcode|barcod|batch barcod|batch barcode|batch\/barcod|batch\/barcode|ean|upc|sku)$/.test(
+        h
+      ),
     (h) => /باركود|الباركود|barcod|barcode|ean|upc|sku/.test(h),
     (h) => /رقم الصنف|كود الصنف|رمز الصنف|item code|product code|كود|رمز|code/.test(h),
   ]);
 
   const nameCol = findBestHeaderIndex(headers, [
+    (h) =>
+      !isStoreHeaderCell(h) &&
+      !isUserHeaderCell(h) &&
+      !isImageHeaderCell(h) &&
+      /^(description|desc|اسم الصنف|اسم المنتج|وصف الصنف|item name|product name)$/.test(h),
     (h) =>
       !isStoreHeaderCell(h) &&
       !isUserHeaderCell(h) &&
@@ -128,10 +188,14 @@ function detectSystemStockColumns(rawRow: unknown[]) {
     (h) => !isImageHeaderCell(h) && /الموقع|الرف|موقع|رف/.test(h),
     (h) =>
       !isImageHeaderCell(h) &&
+      !isStoreHeaderCell(h) &&
       /bin|shelf|aisle|rack|location|loc|warehouse|مكان|ممر|مستودع/.test(h),
   ]);
 
   const categoryCol = findBestHeaderIndex(headers, [
+    (h) =>
+      !isImageHeaderCell(h) &&
+      /^(actual category|التصنيف|تصنيف|فئه|الفئه|قسم|القسم|category|cat)$/.test(h),
     (h) =>
       !isImageHeaderCell(h) &&
       /التصنيف|تصنيف|فئه|الفئه|قسم|القسم|category|cat|group|dept/.test(h),
@@ -151,6 +215,12 @@ function detectSystemStockColumns(rawRow: unknown[]) {
   ]);
 
   const qtyCol = findBestHeaderIndex(headers, [
+    (h) =>
+      !isCountedOrDiffHeaderCell(h) &&
+      !isStoreHeaderCell(h) &&
+      !isUserHeaderCell(h) &&
+      !isImageHeaderCell(h) &&
+      /^(all qty|all quantity|system qty|system quantity|كميه النظام)$/.test(h),
     (h) =>
       !isCountedOrDiffHeaderCell(h) &&
       !isStoreHeaderCell(h) &&
@@ -185,7 +255,17 @@ function detectSystemStockColumns(rawRow: unknown[]) {
       ),
   ]);
 
+  const aviationHits =
+    (actualCategoryCol !== -1 ? 2 : 0) +
+    (actualLocationCol !== -1 ? 2 : 0) +
+    (traxLocationCol !== -1 ? 2 : 0) +
+    (traxCategoryCol !== -1 ? 1 : 0) +
+    (binCol !== -1 ? 2 : 0) +
+    (pnCol !== -1 ? 1 : 0) +
+    (snCol !== -1 ? 1 : 0);
+
   const score =
+    aviationHits +
     (barcodeCol !== -1 ? 3 : 0) +
     (qtyCol !== -1 ? 3 : 0) +
     (nameCol !== -1 ? 2 : 0) +
@@ -196,6 +276,16 @@ function detectSystemStockColumns(rawRow: unknown[]) {
 
   return {
     headers,
+    actualCategoryCol,
+    actualLocationCol,
+    traxLocationCol,
+    traxCategoryCol,
+    binCol,
+    pnCol,
+    snCol,
+    actualQtyCol,
+    varianceCol,
+    noteCol,
     barcodeCol,
     nameCol,
     shelfCol,
@@ -203,6 +293,7 @@ function detectSystemStockColumns(rawRow: unknown[]) {
     storeCol,
     imageCol,
     qtyCol,
+    aviationHits,
     score,
   };
 }
@@ -220,29 +311,67 @@ export async function parseSystemStockExcelWithStores(
   const maxHeaderScan = Math.min(10, rows.length);
   for (let r = 1; r < maxHeaderScan; r += 1) {
     const candidate = detectSystemStockColumns(rows[r]);
-    if (candidate.score > bestCols.score) {
+    // Prefer row index 2 (Row 3) when aviation headers exist or score ties
+    if (
+      candidate.score > bestCols.score ||
+      (r === 2 && candidate.score >= bestCols.score && candidate.score >= 3)
+    ) {
       bestCols = candidate;
       headerRowIdx = r;
     }
   }
 
   const headerRow = rows[headerRowIdx];
+  const isAviationSheet =
+    bestCols.aviationHits >= 2 ||
+    bestCols.actualCategoryCol !== -1 ||
+    bestCols.traxLocationCol !== -1;
+
   const hasHeader =
     bestCols.barcodeCol !== -1 ||
     bestCols.nameCol !== -1 ||
     bestCols.shelfCol !== -1 ||
-    bestCols.qtyCol !== -1;
+    bestCols.qtyCol !== -1 ||
+    bestCols.actualCategoryCol !== -1;
   const startIdx = hasHeader ? headerRowIdx + 1 : 0;
+
+  let rActualCategory = bestCols.actualCategoryCol;
+  let rActualLocation = bestCols.actualLocationCol;
+  let rTraxLocation = bestCols.traxLocationCol;
+  let rTraxCategory = bestCols.traxCategoryCol;
+  let rBin = bestCols.binCol;
+  let rPn = bestCols.pnCol;
+  let rSn = bestCols.snCol;
+  let rActualQty = bestCols.actualQtyCol;
+  let rVariance = bestCols.varianceCol;
+  let rNote = bestCols.noteCol;
 
   let rBarcode = bestCols.barcodeCol;
   let rName = bestCols.nameCol;
   let rShelf = bestCols.shelfCol;
-  const rCategory = bestCols.categoryCol;
+  let rCategory = bestCols.categoryCol;
   const rStore = bestCols.storeCol;
   const rImage = bestCols.imageCol;
   let rQty = bestCols.qtyCol;
 
-  if (!hasHeader) {
+  // Apply aviation positional layout fallback (Col A..M) when an aviation Row-3 header is detected
+  if (isAviationSheet && headerRow.length >= 8) {
+    if (rActualCategory === -1) rActualCategory = 0;
+    if (rActualLocation === -1) rActualLocation = 1;
+    if (rTraxLocation === -1) rTraxLocation = 2;
+    if (rTraxCategory === -1) rTraxCategory = 3;
+    if (rBin === -1) rBin = 4;
+    if (rBarcode === -1) rBarcode = 5;
+    if (rPn === -1) rPn = 6;
+    if (rName === -1) rName = 7;
+    if (rSn === -1 && headerRow.length >= 9) rSn = 8;
+    if (rQty === -1 && headerRow.length >= 10) rQty = 9;
+    if (rActualQty === -1 && headerRow.length >= 11) rActualQty = 10;
+    if (rVariance === -1 && headerRow.length >= 12) rVariance = 11;
+    if (rNote === -1 && headerRow.length >= 13) rNote = 12;
+    if (rCategory === -1) rCategory = rActualCategory;
+    if (rShelf === -1) rShelf = rBin;
+  } else if (!hasHeader) {
     if (headerRow.length >= 4) {
       rBarcode = 0;
       rName = 1;
@@ -269,42 +398,95 @@ export async function parseSystemStockExcelWithStores(
   const detectedQtyHeader =
     hasHeader && rQty >= 0 ? unwrapCellText(headerRow[rQty]) : '';
 
-  // Keep distinct (store + barcode + shelf) entries separate,
-  // and sum quantities whenever the exact same (store + barcode + shelf) repeats across rows.
   const map = new Map<string, ParsedSystemStockRow>();
 
   for (let i = startIdx; i < rows.length; i += 1) {
     const row = rows[i];
-    const barcode = unwrapBarcodeText(row[rBarcode]);
+    const pn = rPn >= 0 ? unwrapCellText(row[rPn]).slice(0, 80) : '';
+    const sn = rSn >= 0 ? unwrapCellText(row[rSn]).slice(0, 80) : '';
+    const rawBatchBarcode = rBarcode >= 0 ? unwrapBarcodeText(row[rBarcode]) : '';
+    const barcode = (rawBatchBarcode || unwrapBarcodeText(pn) || unwrapBarcodeText(sn)).trim();
     if (!barcode) continue;
+
+    const actualCategoryRaw =
+      rActualCategory >= 0 ? unwrapCellText(row[rActualCategory]).slice(0, 80) : '';
+    const actualLocation =
+      rActualLocation >= 0 ? unwrapCellText(row[rActualLocation]).slice(0, 100) : '';
+    const traxLocation =
+      rTraxLocation >= 0 ? unwrapCellText(row[rTraxLocation]).slice(0, 100) : '';
+    const traxCategory =
+      rTraxCategory >= 0 ? unwrapCellText(row[rTraxCategory]).slice(0, 80) : '';
+    const bin = rBin >= 0 ? unwrapCellText(row[rBin]).slice(0, 80) : '';
+    const description = rName >= 0 ? unwrapCellText(row[rName]) : '';
 
     const parsedQty = rQty >= 0 ? parseArabicOrEnglishNumber(row[rQty]) : NaN;
     const systemQty = Number.isNaN(parsedQty) ? 0 : parsedQty;
-    const name = rName >= 0 ? unwrapCellText(row[rName]) : '';
-    const shelf = rShelf >= 0 ? unwrapCellText(row[rShelf]).slice(0, 80) : '';
-    const category =
-      rCategory >= 0 ? normalizeParsedCategory(unwrapCellText(row[rCategory]).slice(0, 80)) : '';
+
+    const parsedActualQty =
+      rActualQty >= 0 ? parseArabicOrEnglishNumber(row[rActualQty]) : NaN;
+    const actualQty = Number.isNaN(parsedActualQty) ? undefined : parsedActualQty;
+
+    const parsedVariance =
+      rVariance >= 0 ? parseArabicOrEnglishNumber(row[rVariance]) : NaN;
+    const variance = Number.isNaN(parsedVariance) ? undefined : parsedVariance;
+
+    const note = rNote >= 0 ? unwrapCellText(row[rNote]).slice(0, 200) : '';
+
+    const rawShelf = rShelf >= 0 ? unwrapCellText(row[rShelf]).slice(0, 80) : '';
+    const shelf = (bin || rawShelf || traxLocation || actualLocation).trim();
+
+    const actualCategory = normalizeAviationCategoryLabel(
+      actualCategoryRaw || (rCategory >= 0 ? unwrapCellText(row[rCategory]).slice(0, 80) : '')
+    );
+    const category = normalizeParsedCategory(
+      actualCategory || (rCategory >= 0 ? unwrapCellText(row[rCategory]).slice(0, 80) : '') || traxCategory
+    );
+
+    const name = description || pn || sn || barcode;
     const storeName = rStore >= 0 ? unwrapCellText(row[rStore]).slice(0, 140) : '';
     const imageUrl = rImage >= 0 ? sanitizeItemImageUrl(unwrapCellText(row[rImage])) : '';
 
-    const normalizedStoreKey = storeName.trim().replace(/\s+/g, ' ').toLowerCase();
-    const normalizedShelfKey = shelf.trim().replace(/\s+/g, ' ').toLowerCase();
-    const key = `${normalizedStoreKey}::${barcode.trim()}::${normalizedShelfKey}`;
+    const key = [
+      normHierarchyKey(storeName),
+      barcode,
+      normHierarchyKey(actualLocation),
+      normHierarchyKey(traxLocation),
+      normHierarchyKey(shelf),
+      normHierarchyKey(pn),
+      normHierarchyKey(sn),
+    ].join('::');
+
     const existing = map.get(key);
     if (!existing) {
       map.set(key, {
-        barcode: barcode.trim(),
+        barcode,
         name,
-        shelf: shelf.trim(),
+        shelf,
         category,
+        ...(actualCategory ? { actualCategory } : {}),
+        ...(actualLocation ? { actualLocation } : {}),
+        ...(traxLocation ? { traxLocation } : {}),
+        ...(traxCategory ? { traxCategory } : {}),
+        ...(bin ? { bin } : {}),
+        ...(rawBatchBarcode ? { batchBarcode: rawBatchBarcode } : {}),
+        ...(pn ? { pn } : {}),
+        ...(description ? { description } : {}),
+        ...(sn ? { sn } : {}),
+        allQty: systemQty,
+        ...(actualQty !== undefined ? { actualQty } : {}),
+        ...(variance !== undefined ? { variance } : {}),
+        ...(note ? { note } : {}),
         systemQty,
         ...(imageUrl ? { imageUrl } : {}),
         ...(storeName.trim() ? { storeName: storeName.trim() } : {}),
       });
     } else {
       existing.systemQty += systemQty;
+      existing.allQty = existing.systemQty;
       if (!existing.name && name) existing.name = name;
       if (!existing.category && category) existing.category = category;
+      if (!existing.actualCategory && actualCategory) existing.actualCategory = actualCategory;
+      if (!existing.note && note) existing.note = note;
       if (!existing.imageUrl && imageUrl) existing.imageUrl = imageUrl;
     }
   }
@@ -322,23 +504,74 @@ export async function parseSystemStockExcel(file: File): Promise<SystemStockItem
   for (const row of parsed.items) {
     const barcode = row.barcode.trim();
     if (!barcode) continue;
-    const normalizedShelfKey = (row.shelf || '').trim().replace(/\s+/g, ' ').toLowerCase();
-    const key = `${barcode}::${normalizedShelfKey}`;
+    const key = [
+      barcode,
+      normHierarchyKey(row.actualLocation || ''),
+      normHierarchyKey(row.traxLocation || ''),
+      normHierarchyKey(row.shelf || ''),
+      normHierarchyKey(row.pn || ''),
+      normHierarchyKey(row.sn || ''),
+    ].join('::');
+
     const existing = map.get(key);
     if (!existing) {
+      const copy: SystemStockItem = { ...row };
+      delete (copy as ParsedSystemStockRow).storeName;
       map.set(key, {
+        ...copy,
         barcode,
-        name: row.name,
-        shelf: row.shelf,
-        category: row.category,
         systemQty: Number(row.systemQty) || 0,
-        ...(row.imageUrl ? { imageUrl: row.imageUrl } : {}),
       });
     } else {
       existing.systemQty += Number(row.systemQty) || 0;
+      existing.allQty = existing.systemQty;
       if (!existing.name && row.name) existing.name = row.name;
       if (!existing.category && row.category) existing.category = row.category;
+      if (!existing.actualCategory && row.actualCategory) {
+        existing.actualCategory = row.actualCategory;
+      }
       if (!existing.imageUrl && row.imageUrl) existing.imageUrl = row.imageUrl;
+    }
+  }
+  return Array.from(map.values());
+}
+
+export function convertSystemStockToCatalogItems(items: SystemStockItem[]): CatalogItem[] {
+  const map = new Map<string, CatalogItem>();
+  const now = Date.now();
+  for (const row of items) {
+    const barcode = row.barcode.trim();
+    if (!barcode) continue;
+    const labelName = (row.description || row.name || row.pn || barcode).trim();
+    const rawCat = row.actualCategory || row.category || '';
+    const actualCategory = normalizeAviationCategoryLabel(rawCat);
+    const category = normalizeAviationCategoryId(actualCategory || row.category || 'other');
+    const shelf = (row.bin || row.shelf || row.traxLocation || row.actualLocation || '').trim();
+
+    if (!map.has(barcode)) {
+      map.set(barcode, {
+        barcode,
+        nameAr: labelName,
+        nameEn: labelName,
+        category,
+        shelf,
+        ...(actualCategory ? { actualCategory } : {}),
+        ...(row.actualLocation ? { actualLocation: row.actualLocation } : {}),
+        ...(row.traxLocation ? { traxLocation: row.traxLocation } : {}),
+        ...(row.traxCategory ? { traxCategory: row.traxCategory } : {}),
+        ...(row.bin ? { bin: row.bin } : {}),
+        ...(row.batchBarcode ? { batchBarcode: row.batchBarcode } : {}),
+        ...(row.pn ? { pn: row.pn } : {}),
+        ...(row.description ? { description: row.description } : {}),
+        ...(row.sn ? { sn: row.sn } : {}),
+        ...(row.allQty !== undefined ? { allQty: row.allQty } : {}),
+        ...(row.actualQty !== undefined ? { actualQty: row.actualQty } : {}),
+        ...(row.variance !== undefined ? { variance: row.variance } : {}),
+        ...(row.note ? { note: row.note } : {}),
+        ...(row.imageUrl ? { imageUrl: row.imageUrl } : {}),
+        source: 'imported',
+        updatedAt: now,
+      });
     }
   }
   return Array.from(map.values());
@@ -384,9 +617,7 @@ export async function parseCatalogExcel(file: File): Promise<CatalogItem[]> {
 
   const detectCatalogHeaderRow = (rawRow: unknown[]) => {
     const hList = rawRow.map(normalizeHeaderCell);
-    const bCol = hList.findIndex((h) =>
-      /barcod|barcode|sku|code|ean|upc|باركود|الباركود|رمز|كود/.test(h)
-    );
+    const sysCols = detectSystemStockColumns(rawRow);
     const nArCol = hList.findIndex(
       (h) =>
         !isStoreHeader(h) &&
@@ -397,28 +628,10 @@ export async function parseCatalogExcel(file: File): Promise<CatalogItem[]> {
         !isStoreHeader(h) &&
         /nameen|english|انجليزي|إنجليزي|الاسم بالانجليزي/.test(h)
     );
-    const gNameCol = hList.findIndex(
-      (h) =>
-        !isStoreHeader(h) &&
-        !isImageHeaderCell(h) &&
-        /name|item|product|title|description|اسم الصنف|اسم|الصنف|المنتج|الوصف/.test(h)
-    );
-    const catCol = hList.findIndex(
-      (h) => !isImageHeaderCell(h) && /category|cat|group|تصنيف|التصنيف|فئه|الفئه/.test(h)
-    );
-    const shCol = findBestHeaderIndex(hList, [
-      (h) => !isImageHeaderCell(h) && /^(bin|shelf|rack|aisle|الرف|رف|الموقع|موقع)$/.test(h),
-      (h) =>
-        !isImageHeaderCell(h) &&
-        /bin|shelf|aisle|rack|location|loc|الموقع|موقع|الرف|رف|مكان/.test(h),
-    ]);
-    const imgCol = hList.findIndex((h) => isImageHeaderCell(h));
     const score =
-      (bCol !== -1 ? 3 : 0) +
-      (nArCol !== -1 || nEnCol !== -1 || gNameCol !== -1 ? 2 : 0) +
-      (shCol !== -1 ? 1 : 0) +
-      (catCol !== -1 ? 1 : 0);
-    return { bCol, nArCol, nEnCol, gNameCol, catCol, shCol, imgCol, score };
+      sysCols.score +
+      (nArCol !== -1 || nEnCol !== -1 ? 2 : 0);
+    return { ...sysCols, nArCol, nEnCol, score };
   };
 
   let headerIdx = 0;
@@ -426,42 +639,115 @@ export async function parseCatalogExcel(file: File): Promise<CatalogItem[]> {
   const maxScan = Math.min(10, rows.length);
   for (let r = 1; r < maxScan; r += 1) {
     const cand = detectCatalogHeaderRow(rows[r]);
-    if (cand.score > best.score) {
+    if (
+      cand.score > best.score ||
+      (r === 2 && cand.score >= best.score && cand.score >= 3)
+    ) {
       best = cand;
       headerIdx = r;
     }
   }
 
-  const barcodeCol = best.bCol;
-  const nameArCol = best.nArCol;
-  const nameEnCol = best.nEnCol;
-  const genericNameCol = best.gNameCol;
-  const categoryCol = best.catCol;
-  const shelfCol = best.shCol;
-  const imageCol = best.imgCol;
+  const isAviationSheet =
+    best.aviationHits >= 2 ||
+    best.actualCategoryCol !== -1 ||
+    best.traxLocationCol !== -1;
 
-  const hasHeader = barcodeCol !== -1 || nameArCol !== -1 || genericNameCol !== -1;
+  const hasHeader =
+    best.barcodeCol !== -1 ||
+    best.nArCol !== -1 ||
+    best.nEnCol !== -1 ||
+    best.nameCol !== -1 ||
+    best.actualCategoryCol !== -1;
   const startIdx = hasHeader ? headerIdx + 1 : 0;
-  const rBarcode = barcodeCol !== -1 ? barcodeCol : 0;
-  const rNameAr = nameArCol !== -1 ? nameArCol : genericNameCol !== -1 ? genericNameCol : 1;
-  const rNameEn = nameEnCol !== -1 ? nameEnCol : genericNameCol !== -1 ? genericNameCol : 1;
+
+  let rActualCategory = best.actualCategoryCol;
+  let rActualLocation = best.actualLocationCol;
+  let rTraxLocation = best.traxLocationCol;
+  let rTraxCategory = best.traxCategoryCol;
+  let rBin = best.binCol;
+  let rBarcode = best.barcodeCol;
+  let rPn = best.pnCol;
+  let rName = best.nameCol;
+  let rSn = best.snCol;
+  let rQty = best.qtyCol;
+  let rActualQty = best.actualQtyCol;
+  let rVariance = best.varianceCol;
+  let rNote = best.noteCol;
+  let rCategory = best.categoryCol;
+  let rShelf = best.shelfCol;
+
+  const headerRow = rows[headerIdx];
+  if (isAviationSheet && headerRow.length >= 8) {
+    if (rActualCategory === -1) rActualCategory = 0;
+    if (rActualLocation === -1) rActualLocation = 1;
+    if (rTraxLocation === -1) rTraxLocation = 2;
+    if (rTraxCategory === -1) rTraxCategory = 3;
+    if (rBin === -1) rBin = 4;
+    if (rBarcode === -1) rBarcode = 5;
+    if (rPn === -1) rPn = 6;
+    if (rName === -1) rName = 7;
+    if (rSn === -1 && headerRow.length >= 9) rSn = 8;
+    if (rQty === -1 && headerRow.length >= 10) rQty = 9;
+    if (rActualQty === -1 && headerRow.length >= 11) rActualQty = 10;
+    if (rVariance === -1 && headerRow.length >= 12) rVariance = 11;
+    if (rNote === -1 && headerRow.length >= 13) rNote = 12;
+    if (rCategory === -1) rCategory = rActualCategory;
+    if (rShelf === -1) rShelf = rBin;
+  } else {
+    if (rBarcode === -1) rBarcode = 0;
+  }
+
+  const rNameAr = best.nArCol !== -1 ? best.nArCol : rName !== -1 ? rName : 1;
+  const rNameEn = best.nEnCol !== -1 ? best.nEnCol : rName !== -1 ? rName : 1;
 
   const map = new Map<string, CatalogItem>();
   const now = Date.now();
 
   for (let i = startIdx; i < rows.length; i += 1) {
     const row = rows[i];
-    const barcode = unwrapBarcodeText(row[rBarcode]);
+    const pn = rPn >= 0 ? unwrapCellText(row[rPn]).slice(0, 80) : '';
+    const sn = rSn >= 0 ? unwrapCellText(row[rSn]).slice(0, 80) : '';
+    const rawBatchBarcode = rBarcode >= 0 ? unwrapBarcodeText(row[rBarcode]) : '';
+    const barcode = (rawBatchBarcode || unwrapBarcodeText(pn) || unwrapBarcodeText(sn)).trim();
     if (!barcode) continue;
+
     const ar = rNameAr >= 0 ? unwrapCellText(row[rNameAr]) : '';
     const en = rNameEn >= 0 ? unwrapCellText(row[rNameEn]) : '';
-    const nameAr = ar || en;
-    const nameEn = en || ar;
-    if (!nameAr && !nameEn) continue;
+    const description = rName >= 0 ? unwrapCellText(row[rName]) : '';
+    const nameAr = ar || en || description || pn || sn || barcode;
+    const nameEn = en || ar || description || pn || sn || barcode;
 
-    const category = categoryCol >= 0 ? unwrapCellText(row[categoryCol]) || 'other' : 'other';
-    const shelf = shelfCol >= 0 ? unwrapCellText(row[shelfCol]).slice(0, 80) : '';
-    const imageUrl = imageCol >= 0 ? sanitizeItemImageUrl(unwrapCellText(row[imageCol])) : '';
+    const actualCategoryRaw =
+      rActualCategory >= 0 ? unwrapCellText(row[rActualCategory]).slice(0, 80) : '';
+    const actualLocation =
+      rActualLocation >= 0 ? unwrapCellText(row[rActualLocation]).slice(0, 100) : '';
+    const traxLocation =
+      rTraxLocation >= 0 ? unwrapCellText(row[rTraxLocation]).slice(0, 100) : '';
+    const traxCategory =
+      rTraxCategory >= 0 ? unwrapCellText(row[rTraxCategory]).slice(0, 80) : '';
+    const bin = rBin >= 0 ? unwrapCellText(row[rBin]).slice(0, 80) : '';
+    const rawShelf = rShelf >= 0 ? unwrapCellText(row[rShelf]).slice(0, 80) : '';
+    const shelf = (bin || rawShelf || traxLocation || actualLocation).trim();
+
+    const rawCat =
+      actualCategoryRaw ||
+      (rCategory >= 0 ? unwrapCellText(row[rCategory]).slice(0, 80) : '') ||
+      traxCategory;
+    const actualCategory = normalizeAviationCategoryLabel(rawCat);
+    const category = normalizeAviationCategoryId(actualCategory || rawCat || 'other');
+
+    const parsedAllQty = rQty >= 0 ? parseArabicOrEnglishNumber(row[rQty]) : NaN;
+    const allQty = Number.isNaN(parsedAllQty) ? undefined : parsedAllQty;
+    const parsedActualQty =
+      rActualQty >= 0 ? parseArabicOrEnglishNumber(row[rActualQty]) : NaN;
+    const actualQty = Number.isNaN(parsedActualQty) ? undefined : parsedActualQty;
+    const parsedVariance =
+      rVariance >= 0 ? parseArabicOrEnglishNumber(row[rVariance]) : NaN;
+    const variance = Number.isNaN(parsedVariance) ? undefined : parsedVariance;
+    const note = rNote >= 0 ? unwrapCellText(row[rNote]).slice(0, 200) : '';
+    const imageUrl =
+      best.imageCol >= 0 ? sanitizeItemImageUrl(unwrapCellText(row[best.imageCol])) : '';
 
     map.set(barcode, {
       barcode,
@@ -469,6 +755,19 @@ export async function parseCatalogExcel(file: File): Promise<CatalogItem[]> {
       nameEn,
       category,
       shelf,
+      ...(actualCategory ? { actualCategory } : {}),
+      ...(actualLocation ? { actualLocation } : {}),
+      ...(traxLocation ? { traxLocation } : {}),
+      ...(traxCategory ? { traxCategory } : {}),
+      ...(bin ? { bin } : {}),
+      ...(rawBatchBarcode ? { batchBarcode: rawBatchBarcode } : {}),
+      ...(pn ? { pn } : {}),
+      ...(description ? { description } : {}),
+      ...(sn ? { sn } : {}),
+      ...(allQty !== undefined ? { allQty } : {}),
+      ...(actualQty !== undefined ? { actualQty } : {}),
+      ...(variance !== undefined ? { variance } : {}),
+      ...(note ? { note } : {}),
       ...(imageUrl ? { imageUrl } : {}),
       source: 'imported',
       updatedAt: now,
@@ -481,8 +780,40 @@ export async function parseCatalogExcel(file: File): Promise<CatalogItem[]> {
 export function exportCatalogExcel(items: CatalogItem[], locale: Locale): void {
   const headers =
     locale === 'ar'
-      ? ['الباركود', 'الاسم بالعربي', 'الاسم بالإنجليزي', 'الموقع / الرف', 'التصنيف', 'صورة الصنف']
-      : ['Barcode', 'Arabic Name', 'English Name', 'Location / Shelf', 'Category', 'Picture'];
+      ? [
+          'الباركود',
+          'الاسم بالعربي',
+          'الاسم بالإنجليزي',
+          'الموقع / الرف',
+          'التصنيف',
+          'Actual Category',
+          'Actual Location',
+          'Trax location',
+          'Trax category',
+          'bin',
+          'pn',
+          'sn',
+          'All QTY',
+          'Note',
+          'صورة الصنف',
+        ]
+      : [
+          'Barcode',
+          'Arabic Name',
+          'English Name',
+          'Location / Shelf',
+          'Category',
+          'Actual Category',
+          'Actual Location',
+          'Trax location',
+          'Trax category',
+          'bin',
+          'pn',
+          'sn',
+          'All QTY',
+          'Note',
+          'Picture',
+        ];
 
   const rows: Array<Array<string | number>> = [
     headers,
@@ -492,6 +823,15 @@ export function exportCatalogExcel(items: CatalogItem[], locale: Locale): void {
       item.nameEn,
       item.shelf || '',
       item.category || 'other',
+      item.actualCategory || '',
+      item.actualLocation || '',
+      item.traxLocation || '',
+      item.traxCategory || '',
+      item.bin || '',
+      item.pn || '',
+      item.sn || '',
+      item.allQty ?? '',
+      item.note || '',
       formatPictureForExcelCell(item.imageUrl),
     ]),
   ];
@@ -553,7 +893,16 @@ export function exportQuickCountExcel(params: {
   } = params;
   if (items.length === 0) return;
 
-  const headers = UNIFIED_EXCEL_HEADERS[locale];
+  const headers = [
+    ...UNIFIED_EXCEL_HEADERS[locale],
+    'Actual Category',
+    'Actual Location',
+    'Trax location',
+    'Trax category',
+    'bin',
+    'pn',
+    'sn',
+  ];
   const targetUserLower = userFilterName?.trim().toLowerCase();
 
   const rows: Array<Array<string | number>> = [
@@ -600,6 +949,13 @@ export function exportQuickCountExcel(params: {
         userLabel,
         rowStoreName,
         formatPictureForExcelCell(item.imageUrl),
+        item.actualCategory || '',
+        item.actualLocation || '',
+        item.traxLocation || '',
+        item.traxCategory || '',
+        item.bin || '',
+        item.pn || '',
+        item.sn || '',
       ];
     }),
   ];
@@ -635,6 +991,13 @@ export function exportComparisonExcel(params: {
     ...UNIFIED_EXCEL_HEADERS[locale],
     locale === 'ar' ? 'تم المطابقة' : 'Reconciled',
     locale === 'ar' ? 'ملاحظات' : 'Notes',
+    'Actual Category',
+    'Actual Location',
+    'Trax location',
+    'Trax category',
+    'bin',
+    'pn',
+    'sn',
   ];
 
   const sheetRows: Array<Array<string | number>> = [
@@ -651,7 +1014,14 @@ export function exportComparisonExcel(params: {
       r.storeName || storeName || '',
       formatPictureForExcelCell(r.imageUrl),
       r.matched ? (locale === 'ar' ? 'نعم' : 'Yes') : locale === 'ar' ? 'لا' : 'No',
-      r.notes || '',
+      r.notes || r.excelNote || '',
+      r.actualCategory || '',
+      r.actualLocation || '',
+      r.traxLocation || '',
+      r.traxCategory || '',
+      r.bin || '',
+      r.pn || '',
+      r.sn || '',
     ]),
   ];
 
