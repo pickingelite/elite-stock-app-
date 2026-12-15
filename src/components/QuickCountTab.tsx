@@ -54,7 +54,10 @@ import {
 } from '../utils/hierarchy';
 import { compressImageFileToDataUrl, sanitizeItemImageUrl } from '../utils/imageHelper';
 import { resolveUserPermissions } from '../utils/permissions';
-import { SecurityPasswordRecord } from '../utils/securityCrypto';
+import {
+  extractOwnerPins,
+  SecurityPasswordRecord,
+} from '../utils/securityCrypto';
 import {
   mergeSessionSystemStocks,
   resolveUserAssignedShelves,
@@ -165,6 +168,10 @@ export function QuickCountTab({
   onNotify,
 }: QuickCountTabProps) {
   const qc = strings.quickCount;
+  const ownerPins = useMemo(
+    () => extractOwnerPins(teamAccounts, currentUser),
+    [teamAccounts, currentUser]
+  );
   const perms = useMemo(() => resolveUserPermissions(currentUser), [currentUser]);
   const isOwner = currentUser.role === 'owner';
   const isSupervisor = currentUser.role === 'supervisor';
@@ -4204,6 +4211,7 @@ export function QuickCountTab({
         isOpen={pendingSecretAction !== null}
         strings={strings}
         securityConfig={securityConfig}
+        ownerPins={ownerPins}
         actionDescription={
           pendingSecretAction?.type === 'replace-prestock' ||
           pendingSecretAction?.type === 'replace-my-excel'

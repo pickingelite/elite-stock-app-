@@ -12,6 +12,7 @@ import {
   ProductCategory,
   SystemStockItem,
 } from '../types/stocktaking';
+import { computeCatalogItemId } from './catalogDb';
 import {
   downloadExcelWorkbook,
   downloadMultiSheetWorkbook,
@@ -537,7 +538,8 @@ export async function parseSystemStockExcel(file: File): Promise<SystemStockItem
 }
 
 export function convertSystemStockToCatalogItems(items: SystemStockItem[]): CatalogItem[] {
-  const map = new Map<string, CatalogItem>();
+  const out: CatalogItem[] = [];
+  const seenIds = new Map<string, number>();
   const now = Date.now();
   for (const row of items) {
     const barcode = row.barcode.trim();
@@ -548,33 +550,36 @@ export function convertSystemStockToCatalogItems(items: SystemStockItem[]): Cata
     const category = normalizeAviationCategoryId(actualCategory || row.category || 'other');
     const shelf = (row.bin || row.shelf || row.traxLocation || row.actualLocation || '').trim();
 
-    if (!map.has(barcode)) {
-      map.set(barcode, {
-        barcode,
-        nameAr: labelName,
-        nameEn: labelName,
-        category,
-        shelf,
-        ...(actualCategory ? { actualCategory } : {}),
-        ...(row.actualLocation ? { actualLocation: row.actualLocation } : {}),
-        ...(row.traxLocation ? { traxLocation: row.traxLocation } : {}),
-        ...(row.traxCategory ? { traxCategory: row.traxCategory } : {}),
-        ...(row.bin ? { bin: row.bin } : {}),
-        ...(row.batchBarcode ? { batchBarcode: row.batchBarcode } : {}),
-        ...(row.pn ? { pn: row.pn } : {}),
-        ...(row.description ? { description: row.description } : {}),
-        ...(row.sn ? { sn: row.sn } : {}),
-        ...(row.allQty !== undefined ? { allQty: row.allQty } : {}),
-        ...(row.actualQty !== undefined ? { actualQty: row.actualQty } : {}),
-        ...(row.variance !== undefined ? { variance: row.variance } : {}),
-        ...(row.note ? { note: row.note } : {}),
-        ...(row.imageUrl ? { imageUrl: row.imageUrl } : {}),
-        source: 'imported',
-        updatedAt: now,
-      });
-    }
+    const baseItem: CatalogItem = {
+      barcode,
+      nameAr: labelName,
+      nameEn: labelName,
+      category,
+      shelf,
+      ...(actualCategory ? { actualCategory } : {}),
+      ...(row.actualLocation ? { actualLocation: row.actualLocation } : {}),
+      ...(row.traxLocation ? { traxLocation: row.traxLocation } : {}),
+      ...(row.traxCategory ? { traxCategory: row.traxCategory } : {}),
+      ...(row.bin ? { bin: row.bin } : {}),
+      ...(row.batchBarcode ? { batchBarcode: row.batchBarcode } : {}),
+      ...(row.pn ? { pn: row.pn } : {}),
+      ...(row.description ? { description: row.description } : {}),
+      ...(row.sn ? { sn: row.sn } : {}),
+      ...(row.allQty !== undefined ? { allQty: row.allQty } : {}),
+      ...(row.actualQty !== undefined ? { actualQty: row.actualQty } : {}),
+      ...(row.variance !== undefined ? { variance: row.variance } : {}),
+      ...(row.note ? { note: row.note } : {}),
+      ...(row.imageUrl ? { imageUrl: row.imageUrl } : {}),
+      source: 'imported',
+      updatedAt: now,
+    };
+    const baseId = computeCatalogItemId(baseItem);
+    const occ = (seenIds.get(baseId) || 0) + 1;
+    seenIds.set(baseId, occ);
+    baseItem.id = occ === 1 ? baseId : `${baseId}::#${occ}`;
+    out.push(baseItem);
   }
-  return Array.from(map.values());
+  return out;
 }
 
 export function downloadSampleSystemStockExcel(
@@ -701,7 +706,8 @@ export async function parseCatalogExcel(file: File): Promise<CatalogItem[]> {
   const rNameAr = best.nArCol !== -1 ? best.nArCol : rName !== -1 ? rName : 1;
   const rNameEn = best.nEnCol !== -1 ? best.nEnCol : rName !== -1 ? rName : 1;
 
-  const map = new Map<string, CatalogItem>();
+  const out: CatalogItem[] = [];
+  const seenIds = new Map<string, number>();
   const now = Date.now();
 
   for (let i = startIdx; i < rows.length; i += 1) {
@@ -709,24 +715,27 @@ export async function parseCatalogExcel(file: File): Promise<CatalogItem[]> {
     const pn = rPn >= 0 ? unwrapCellText(row[rPn]).slice(0, 80) : '';
     const sn = rSn >= 0 ? unwrapCellText(row[rSn]).slice(0, 80) : '';
     const rawBatchBarcode = rBarcode >= 0 ? unwrapBarcodeText(row[rBarcode]) : '';
-    const barcode = (rawBatchBarcode || unwrapBarcodeText(pn) || unwrapBarcodeText(sn)).trim();
-    if (!barcode) continue;
-
     const ar = rNameAr >= 0 ? unwrapCellText(row[rNameAr]) : '';
     const en = rNameEn >= 0 ? unwrapCellText(row[rNameEn]) : '';
     const description = rName >= 0 ? unwrapCellText(row[rName]) : '';
+    const actualCategoryRaw =
+      rActualCategory >= 0 ? unwrapCellText(row[rActualCategory]).slice(0, 80) : '';
+    const bin = rBin >= 0 ? unwrapCellText(row[rBin]).slice(0, 80) : '';
+
+    const rawCode = (rawBatchBarcode || unwrapBarcodeText(pn) || unwrapBarcodeText(sn)).trim();
+    const hasContentWithoutCode = Boolean(ar || en || description || actualCategoryRaw || bin);
+    if (!rawCode && !hasContentWithoutCode) continue;
+
+    const barcode = rawCode || `ROW-${i + 1}`;
     const nameAr = ar || en || description || pn || sn || barcode;
     const nameEn = en || ar || description || pn || sn || barcode;
 
-    const actualCategoryRaw =
-      rActualCategory >= 0 ? unwrapCellText(row[rActualCategory]).slice(0, 80) : '';
     const actualLocation =
       rActualLocation >= 0 ? unwrapCellText(row[rActualLocation]).slice(0, 100) : '';
     const traxLocation =
       rTraxLocation >= 0 ? unwrapCellText(row[rTraxLocation]).slice(0, 100) : '';
     const traxCategory =
       rTraxCategory >= 0 ? unwrapCellText(row[rTraxCategory]).slice(0, 80) : '';
-    const bin = rBin >= 0 ? unwrapCellText(row[rBin]).slice(0, 80) : '';
     const rawShelf = rShelf >= 0 ? unwrapCellText(row[rShelf]).slice(0, 80) : '';
     const shelf = (bin || rawShelf || traxLocation || actualLocation).trim();
 
@@ -749,7 +758,7 @@ export async function parseCatalogExcel(file: File): Promise<CatalogItem[]> {
     const imageUrl =
       best.imageCol >= 0 ? sanitizeItemImageUrl(unwrapCellText(row[best.imageCol])) : '';
 
-    map.set(barcode, {
+    const baseItem: CatalogItem = {
       barcode,
       nameAr,
       nameEn,
@@ -771,10 +780,16 @@ export async function parseCatalogExcel(file: File): Promise<CatalogItem[]> {
       ...(imageUrl ? { imageUrl } : {}),
       source: 'imported',
       updatedAt: now,
-    });
+    };
+
+    const baseId = computeCatalogItemId(baseItem);
+    const occ = (seenIds.get(baseId) || 0) + 1;
+    seenIds.set(baseId, occ);
+    baseItem.id = occ === 1 ? baseId : `${baseId}::#${occ}`;
+    out.push(baseItem);
   }
 
-  return Array.from(map.values());
+  return out;
 }
 
 export function exportCatalogExcel(items: CatalogItem[], locale: Locale): void {

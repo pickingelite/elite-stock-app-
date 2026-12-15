@@ -27,6 +27,7 @@ import {
 } from '../utils/firebase';
 import { resolveAndSyncEmailUser } from '../utils/cloudSync';
 import {
+  extractOwnerPins,
   hasLocalEmailAuthRecord,
   loadLocalSecurityConfig,
   saveLocalEmailAuthRecord,
@@ -244,7 +245,11 @@ export function LoginScreen({
       if (!valid) return false;
     } else if (isBootstrapped) {
       const secCfg = loadLocalSecurityConfig();
-      const validSecret = await verifyOwnerSecretCode(rawPassword, secCfg);
+      const validSecret = await verifyOwnerSecretCode(
+        rawPassword,
+        secCfg,
+        extractOwnerPins(teamAccounts)
+      );
       if (!validSecret) return false;
     } else {
       return false;

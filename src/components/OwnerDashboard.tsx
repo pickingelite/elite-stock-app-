@@ -46,7 +46,9 @@ import {
 import {
   bulkUpdateCatalogShelf,
   clearCatalogDb,
+  computeCatalogItemId,
   getAllCatalogItems,
+  replaceImportedCatalogItems,
   updateCatalogItemShelf,
   upsertCatalogItems,
 } from '../utils/catalogDb';
@@ -64,6 +66,7 @@ import {
 } from '../utils/firebase';
 import {
   EMPTY_HIERARCHY_FILTER,
+  formatAssignedShelvesSummary,
   HierarchyFilterState,
   HierarchySourceItem,
   itemMatchesHierarchyFilter,
@@ -83,6 +86,7 @@ import {
   mergeSessionSystemStocks,
 } from '../utils/sessionAccess';
 import {
+  extractOwnerPins,
   SecurityPasswordRecord,
   verifyOwnerSecretCode,
 } from '../utils/securityCrypto';
@@ -295,10 +299,23 @@ export function OwnerDashboard({
     run: () => Promise<void> | void;
   } | null>(null);
 
+  const ownerPins = useMemo(
+    () => extractOwnerPins(teamAccounts, currentUser),
+    [teamAccounts, currentUser]
+  );
+
   // Security Password state (Cancel Session & Catalog Protection)
   const [newSecurityPassword, setNewSecurityPassword] = useState('');
   const [showSecurityPassword, setShowSecurityPassword] = useState(false);
   const [isSavingSecurityPassword, setIsSavingSecurityPassword] = useState(false);
+
+  // Verified Catalog Secret Code Modal state
+  const [showCatalogSecretCodeModal, setShowCatalogSecretCodeModal] = useState(false);
+  const [verifyCurrentSecretCode, setVerifyCurrentSecretCode] = useState('');
+  const [showVerifyCurrentCode, setShowVerifyCurrentCode] = useState(false);
+  const [newCatalogSecretCode, setNewCatalogSecretCode] = useState('');
+  const [showNewCatalogSecretCode, setShowNewCatalogSecretCode] = useState(false);
+  const [catalogSecretModalError, setCatalogSecretModalError] = useState('');
 
   // Owner Invites state (with Password Eye toggle + Password Reset + Granular Permissions!)
   const [inviteEmail, setInviteEmail] = useState('');
@@ -462,7 +479,7 @@ export function OwnerDashboard({
   }, [catalogSearch, catalogHierarchyFilter, catalogPageSize]);
 
   const visibleBarcodes = useMemo(
-    () => filteredCatalog.map((i) => i.barcode),
+    () => filteredCatalog.map((i) => computeCatalogItemId(i)),
     [filteredCatalog]
   );
 
@@ -1072,6 +1089,45 @@ export function OwnerDashboard({
     }
   };
 
+  const handleSubmitCatalogSecretCodeModal = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!onSaveSecurityPassword || isSavingSecurityPassword) return;
+    const currentClean = verifyCurrentSecretCode.trim();
+    const newClean = newCatalogSecretCode.trim();
+    setCatalogSecretModalError('');
+
+    if (!currentClean) {
+      setCatalogSecretModalError(ow.currentOwnerCodeWrongError);
+      return;
+    }
+    setIsSavingSecurityPassword(true);
+    try {
+      const authorized = await verifyOwnerSecretCode(
+        currentClean,
+        securityConfig,
+        ownerPins
+      );
+      if (!authorized) {
+        setCatalogSecretModalError(ow.currentOwnerCodeWrongError);
+        return;
+      }
+      if (newClean.length < 4) {
+        setCatalogSecretModalError(ow.securityPasswordMinLengthError);
+        return;
+      }
+      const ok = await onSaveSecurityPassword(newClean);
+      if (ok) {
+        setVerifyCurrentSecretCode('');
+        setNewCatalogSecretCode('');
+        setCatalogSecretModalError('');
+        setShowCatalogSecretCodeModal(false);
+        onNotify(ow.securityPasswordSavedToast, 'success');
+      }
+    } finally {
+      setIsSavingSecurityPassword(false);
+    }
+  };
+
   const handleConfirmCancelSession = async (e: FormEvent) => {
     e.preventDefault();
     if (!cancelSessionTarget || isVerifyingCancel) return;
@@ -1083,7 +1139,7 @@ export function OwnerDashboard({
     setIsVerifyingCancel(true);
     setCancelPasswordError('');
     try {
-      const authorized = await verifyOwnerSecretCode(clean, securityConfig);
+      const authorized = await verifyOwnerSecretCode(clean, securityConfig, ownerPins);
       if (!authorized) {
         setCancelPasswordError(ow.cancelSessionWrongPassword);
         return;
@@ -1228,7 +1284,7 @@ export function OwnerDashboard({
         return;
       }
       const commitCatalogImport = async () => {
-        await upsertCatalogItems(parsed);
+        await replaceImportedCatalogItems(parsed);
         await onSyncCatalogItems(parsed);
         const meta: CatalogLockMeta = {
           fileName: file.name,
@@ -1240,8 +1296,8 @@ export function OwnerDashboard({
         await refreshLocalCatalog();
         onNotify(
           locale === 'ar'
-            ? `تم استيراد ${parsed.length} صنف وتنظيم التصنيفات تلقائياً.`
-            : `Imported ${parsed.length} SKUs and organized categories automatically.`,
+            ? `تم استيراد ${parsed.length.toLocaleString('en-US')} صنف وتنظيم التصنيفات تلقائياً.`
+            : `Imported ${parsed.length.toLocaleString('en-US')} SKUs and organized categories automatically.`,
           'success'
         );
       };
@@ -1264,7 +1320,9 @@ export function OwnerDashboard({
       await bulkUpdateCatalogShelf(selectedBarcodes, cleanShelf);
       const targetSet = new Set(selectedBarcodes.map((b) => b.trim()));
       const updated = catalogItems
-        .filter((i) => targetSet.has(i.barcode.trim()))
+        .filter(
+          (i) => targetSet.has(computeCatalogItemId(i)) || targetSet.has(i.barcode.trim())
+        )
         .map((i) => ({ ...i, shelf: cleanShelf, updatedAt: Date.now() }));
       await onSyncCatalogItems(updated);
       await refreshLocalCatalog();
@@ -1414,8 +1472,9 @@ export function OwnerDashboard({
   };
 
   const handleSingleShelfSave = async (item: CatalogItem, shelf: string) => {
-    await updateCatalogItemShelf(item.barcode, shelf);
-    await onSyncCatalogItems([{ ...item, shelf: shelf.trim(), updatedAt: Date.now() }]);
+    const itemKey = computeCatalogItemId(item);
+    await updateCatalogItemShelf(itemKey, shelf);
+    await onSyncCatalogItems([{ ...item, id: itemKey, shelf: shelf.trim(), updatedAt: Date.now() }]);
     await refreshLocalCatalog();
   };
 
@@ -2500,12 +2559,21 @@ export function OwnerDashboard({
                                   >
                                     <span>{u.name}</span>
                                     <span className="font-mono text-[#F75D08]">PIN:{u.pin}</span>
-                                    {boundShelves.length > 0 && (
-                                      <span className="inline-flex items-center gap-0.5 text-[10px] text-emerald-700 dark:text-emerald-400">
-                                        <MapPin className="w-3 h-3" aria-hidden="true" />
-                                        {boundShelves.join('، ')}
-                                      </span>
-                                    )}
+                                    {boundShelves.length > 0 && (() => {
+                                      const boundSummary = formatAssignedShelvesSummary(
+                                        boundShelves,
+                                        locale
+                                      );
+                                      return (
+                                        <span
+                                          title={boundSummary.tooltip}
+                                          className="inline-flex items-center gap-0.5 text-[10px] text-emerald-700 dark:text-emerald-400"
+                                        >
+                                          <MapPin className="w-3 h-3" aria-hidden="true" />
+                                          {boundSummary.summary}
+                                        </span>
+                                      );
+                                    })()}
                                     {userFileLabel && (
                                       <span className="inline-flex items-center gap-0.5 text-[10px] text-emerald-700 dark:text-emerald-400">
                                         <FileSpreadsheet className="w-3 h-3" aria-hidden="true" />
@@ -3466,12 +3534,32 @@ export function OwnerDashboard({
                         <span className="text-[11px] font-bold px-2 py-0.5 rounded-lg border border-neutral-200 dark:border-neutral-700 text-neutral-600 dark:text-neutral-300">
                           {ow.permissionsSummaryBadge(enabledCount, PERMISSION_KEYS.length)}
                         </span>
-                        {acc.assignedShelves && acc.assignedShelves.length > 0 && (
-                          <span className="inline-flex items-center gap-1 text-[11px] font-bold px-2 py-0.5 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300">
-                            <MapPin className="w-3 h-3 text-[#F75D08]" aria-hidden="true" />
-                            <span>{acc.assignedShelves.join('، ')}</span>
-                          </span>
-                        )}
+                        {acc.assignedShelves && acc.assignedShelves.length > 0 && (() => {
+                          const scopeSummary = formatAssignedShelvesSummary(
+                            acc.assignedShelves,
+                            locale
+                          );
+                          return (
+                            <button
+                              type="button"
+                              title={
+                                scopeSummary.tooltip
+                                  ? `${scopeSummary.tooltip} — ${ow.editTreeLocationsHint}`
+                                  : ow.editTreeLocationsHint
+                              }
+                              onClick={() => {
+                                setEditingTeamId(acc.id);
+                                setEditingTeamRole(acc.role);
+                                setEditingTeamShelves(acc.assignedShelves || []);
+                                setEditingTeamPerms(resolveUserPermissions(acc));
+                              }}
+                              className="inline-flex items-center gap-1.5 text-[11px] font-bold px-2.5 py-0.5 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 hover:border-[#F75D08] text-amber-800 dark:text-amber-300 cursor-pointer transition-colors"
+                            >
+                              <MapPin className="w-3 h-3 text-[#F75D08] shrink-0" aria-hidden="true" />
+                              <span>{scopeSummary.summary}</span>
+                            </button>
+                          );
+                        })()}
                         {acc.sessionId ? (
                           <span className="text-[11px] font-bold px-2 py-0.5 rounded-lg bg-[#F75D08]/10 text-[#F75D08]">
                             {ow.sessionScopedUserBadge}: {sessionNameById.get(acc.sessionId) || acc.sessionId}
@@ -3893,7 +3981,9 @@ export function OwnerDashboard({
                   <Lock className="w-4 h-4 text-[#F75D08]" aria-hidden="true" />
                   <span>{ow.securityPasswordTitle}</span>
                 </h3>
-                <p className="text-xs text-neutral-500 mt-0.5">{ow.securityPasswordHint}</p>
+                <p className="text-xs text-neutral-500 mt-0.5">
+                  {ow.securityPasswordHint} {ow.ownerPinHintNote}
+                </p>
               </div>
               <span
                 className={`px-2.5 py-1 rounded-lg text-xs font-extrabold border ${
@@ -4001,6 +4091,23 @@ export function OwnerDashboard({
                   <Download className="w-4 h-4" />
                   <span>{ow.exportCatalogBtn}</span>
                 </button>
+                {onSaveSecurityPassword && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setVerifyCurrentSecretCode('');
+                      setNewCatalogSecretCode('');
+                      setCatalogSecretModalError('');
+                      setShowVerifyCurrentCode(false);
+                      setShowNewCatalogSecretCode(false);
+                      setShowCatalogSecretCodeModal(true);
+                    }}
+                    className="min-h-[42px] px-3.5 inline-flex items-center gap-1.5 text-xs font-bold rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 hover:border-[#F75D08] cursor-pointer"
+                  >
+                    <KeyRound className="w-4 h-4 text-[#F75D08]" aria-hidden="true" />
+                    <span>{ow.catalogSecretCodeBtn}</span>
+                  </button>
+                )}
                 {catalogItems.length > 0 && (
                   <button
                     type="button"
@@ -4253,11 +4360,12 @@ export function OwnerDashboard({
 
             <div className="space-y-2">
               {pagedCatalogItems.map((item) => {
-                const checked = selectedSet.has(item.barcode);
+                const rowKey = computeCatalogItemId(item);
+                const checked = selectedSet.has(rowKey);
                 const itemImgUrl = sanitizeItemImageUrl(item.imageUrl);
                 return (
                   <div
-                    key={item.barcode}
+                    key={rowKey}
                     className="rounded-xl border border-neutral-200 dark:border-neutral-800 p-3 flex flex-wrap items-center justify-between gap-2"
                   >
                     <label className="flex items-center gap-2.5 min-w-0 flex-1 cursor-pointer">
@@ -4267,8 +4375,8 @@ export function OwnerDashboard({
                         onChange={(e) => {
                           setSelectedBarcodes((prev) =>
                             e.target.checked
-                              ? [...prev, item.barcode]
-                              : prev.filter((b) => b !== item.barcode)
+                              ? [...prev, rowKey]
+                              : prev.filter((b) => b !== rowKey)
                           );
                         }}
                         className="w-4 h-4 accent-[#F75D08]"
@@ -4342,7 +4450,7 @@ export function OwnerDashboard({
                       )}
                       <MapPin className="w-3.5 h-3.5 text-[#F75D08] ms-1" />
                       <input
-                        key={`${item.barcode}::${item.shelf || ''}`}
+                        key={`${rowKey}::${item.shelf || ''}`}
                         type="text"
                         defaultValue={item.shelf || ''}
                         placeholder={strings.quickCount.shelfLabel}
@@ -4637,6 +4745,7 @@ export function OwnerDashboard({
         isOpen={Boolean(pendingSecretAction)}
         strings={strings}
         securityConfig={securityConfig}
+        ownerPins={ownerPins}
         actionDescription={pendingSecretAction?.description}
         onVerified={async () => {
           const act = pendingSecretAction;
@@ -4645,6 +4754,117 @@ export function OwnerDashboard({
         }}
         onClose={() => setPendingSecretAction(null)}
       />
+
+      {/* Verified Modal to Set / Change Owner Secret Code from Catalog Tab */}
+      <DashboardModal
+        isOpen={showCatalogSecretCodeModal}
+        title={ow.catalogSecretCodeModalTitle}
+        subtitle={ow.catalogSecretCodeModalSubtitle}
+        maxWidthClass="max-w-md"
+        onClose={() => {
+          if (!isSavingSecurityPassword) {
+            setShowCatalogSecretCodeModal(false);
+          }
+        }}
+      >
+        <form onSubmit={(e) => void handleSubmitCatalogSecretCodeModal(e)} className="space-y-3.5">
+          <p className="rounded-xl border border-amber-200 dark:border-amber-800/80 bg-amber-50 dark:bg-amber-950/40 px-3 py-2 text-[11px] font-bold text-amber-900 dark:text-amber-200">
+            {!securityConfig?.cancelPasswordHash ? ow.secretCodeDefaultHint : ow.ownerPinHintNote}
+          </p>
+
+          <div className="space-y-1.5">
+            <label className="block text-xs font-bold text-neutral-700 dark:text-neutral-300">
+              {ow.currentOwnerCodeLabel}
+            </label>
+            <div className="relative">
+              <input
+                type={showVerifyCurrentCode ? 'text' : 'password'}
+                dir="ltr"
+                autoFocus
+                value={verifyCurrentSecretCode}
+                onChange={(e) => {
+                  setVerifyCurrentSecretCode(e.target.value);
+                  if (catalogSecretModalError) setCatalogSecretModalError('');
+                }}
+                placeholder={ow.currentOwnerCodePlaceholder}
+                className="w-full min-h-[44px] ps-3 pe-10 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-sm focus:outline-none focus:border-[#F75D08]"
+              />
+              <button
+                type="button"
+                onClick={() => setShowVerifyCurrentCode((v) => !v)}
+                aria-label={
+                  showVerifyCurrentCode
+                    ? strings.login.hidePasswordAria
+                    : strings.login.showPasswordAria
+                }
+                className="absolute inset-y-0 end-1 my-auto w-9 h-9 flex items-center justify-center text-neutral-400 hover:text-neutral-700 cursor-pointer"
+              >
+                {showVerifyCurrentCode ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="block text-xs font-bold text-neutral-700 dark:text-neutral-300">
+              {ow.securityPasswordInputLabel}
+            </label>
+            <div className="relative">
+              <input
+                type={showNewCatalogSecretCode ? 'text' : 'password'}
+                dir="ltr"
+                value={newCatalogSecretCode}
+                onChange={(e) => {
+                  setNewCatalogSecretCode(e.target.value);
+                  if (catalogSecretModalError) setCatalogSecretModalError('');
+                }}
+                placeholder={ow.securityPasswordPlaceholder}
+                className="w-full min-h-[44px] ps-3 pe-10 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-sm focus:outline-none focus:border-[#F75D08]"
+              />
+              <button
+                type="button"
+                onClick={() => setShowNewCatalogSecretCode((v) => !v)}
+                aria-label={
+                  showNewCatalogSecretCode
+                    ? strings.login.hidePasswordAria
+                    : strings.login.showPasswordAria
+                }
+                className="absolute inset-y-0 end-1 my-auto w-9 h-9 flex items-center justify-center text-neutral-400 hover:text-neutral-700 cursor-pointer"
+              >
+                {showNewCatalogSecretCode ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
+          </div>
+
+          {catalogSecretModalError && (
+            <p className="text-xs font-bold text-rose-600 dark:text-rose-400">
+              {catalogSecretModalError}
+            </p>
+          )}
+
+          <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+            <button
+              type="button"
+              disabled={isSavingSecurityPassword}
+              onClick={() => setShowCatalogSecretCodeModal(false)}
+              className="min-h-[40px] px-4 rounded-xl border border-neutral-300 dark:border-neutral-700 text-xs sm:text-sm font-bold text-neutral-700 dark:text-neutral-300 cursor-pointer"
+            >
+              {ow.cancelAction}
+            </button>
+            <button
+              type="submit"
+              disabled={
+                isSavingSecurityPassword ||
+                !verifyCurrentSecretCode.trim() ||
+                !newCatalogSecretCode.trim()
+              }
+              className="min-h-[40px] px-4 inline-flex items-center gap-1.5 rounded-xl bg-[#F75D08] hover:bg-[#e15306] text-white text-xs sm:text-sm font-extrabold disabled:opacity-50 cursor-pointer"
+            >
+              <KeyRound className="w-4 h-4" aria-hidden="true" />
+              <span>{ow.securityPasswordSaveBtn}</span>
+            </button>
+          </div>
+        </form>
+      </DashboardModal>
     </div>
   );
 }

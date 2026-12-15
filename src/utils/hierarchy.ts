@@ -453,3 +453,89 @@ export function itemMatchesAssignedShelves(
   }
   return false;
 }
+
+function formatArabicCountUnit(
+  count: number,
+  singular: string,
+  dual: string,
+  pluralFew: string,
+  pluralMany: string
+): string {
+  if (count === 1) return `1 ${singular}`;
+  if (count === 2) return dual;
+  if (count >= 3 && count <= 10) return `${count.toLocaleString('en-US')} ${pluralFew}`;
+  return `${count.toLocaleString('en-US')} ${pluralMany}`;
+}
+
+export function formatAssignedShelvesSummary(
+  tokens: string[] | undefined,
+  locale: Locale
+): { summary: string; tooltip: string } {
+  const cleanList = Array.from(
+    new Set((tokens || []).map((t) => t.trim()).filter(Boolean))
+  );
+  if (cleanList.length === 0) {
+    return {
+      summary: locale === 'ar' ? 'بدون تقييد' : 'Unrestricted',
+      tooltip: '',
+    };
+  }
+
+  let catCount = 0;
+  let locCount = 0;
+  const readableLabels: string[] = [];
+
+  for (const raw of cleanList) {
+    const lower = raw.toLowerCase();
+    if (lower.startsWith('@cat:')) {
+      catCount += 1;
+      readableLabels.push(raw.slice(5).trim());
+    } else if (lower.startsWith('@loc:')) {
+      locCount += 1;
+      readableLabels.push(raw.slice(5).trim());
+    } else if (lower.startsWith('@trax:')) {
+      locCount += 1;
+      const body = raw.slice(6);
+      const pipeIdx = body.indexOf('|');
+      if (pipeIdx !== -1) {
+        const locPart = body.slice(0, pipeIdx).trim();
+        const traxPart = body.slice(pipeIdx + 1).trim();
+        readableLabels.push(
+          locPart && locPart !== '—' ? `${traxPart} (${locPart})` : traxPart
+        );
+      } else {
+        readableLabels.push(body.trim());
+      }
+    } else {
+      locCount += 1;
+      readableLabels.push(raw);
+    }
+  }
+
+  const tooltip = readableLabels.filter(Boolean).join(' • ');
+
+  if (locale === 'ar') {
+    const parts: string[] = [];
+    if (catCount > 0) {
+      parts.push(formatArabicCountUnit(catCount, 'تصنيف', 'تصنيفان', 'تصنيفات', 'تصنيفاً'));
+    }
+    if (locCount > 0) {
+      parts.push(formatArabicCountUnit(locCount, 'موقع', 'موقعان', 'مواقع', 'موقعاً'));
+    }
+    return { summary: parts.join(' • '), tooltip };
+  }
+
+  const parts: string[] = [];
+  if (catCount > 0) {
+    parts.push(
+      `${catCount.toLocaleString('en-US')} ${catCount === 1 ? 'category' : 'categories'}`
+    );
+  }
+  if (locCount > 0) {
+    parts.push(
+      `${locCount.toLocaleString('en-US')} ${locCount === 1 ? 'location' : 'locations'}`
+    );
+  }
+  return { summary: parts.join(' • '), tooltip };
+}
+

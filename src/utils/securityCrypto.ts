@@ -71,12 +71,32 @@ export async function verifySaltedPassword(
 
 export const DEFAULT_OWNER_SECRET_CODE = '0000';
 
+export function extractOwnerPins(
+  teamAccounts: Array<{ role: string; pin?: string; isActive?: boolean }>,
+  currentUser?: { role?: string; pin?: string } | null
+): string[] {
+  const pins = new Set<string>();
+  for (const acc of teamAccounts) {
+    if (acc.role === 'owner' && acc.isActive !== false && acc.pin?.trim()) {
+      pins.add(acc.pin.trim());
+    }
+  }
+  if (currentUser?.role === 'owner' && currentUser.pin?.trim()) {
+    pins.add(currentUser.pin.trim());
+  }
+  return Array.from(pins);
+}
+
 export async function verifyOwnerSecretCode(
   candidate: string,
-  record: SecurityPasswordRecord | null | undefined
+  record: SecurityPasswordRecord | null | undefined,
+  ownerPins?: string[]
 ): Promise<boolean> {
   const clean = candidate.trim();
   if (!clean) return false;
+  if (ownerPins && ownerPins.some((pin) => pin.trim() === clean)) {
+    return true;
+  }
   if (record?.cancelPasswordHash && record?.cancelPasswordSalt) {
     return verifySaltedPassword(clean, record);
   }

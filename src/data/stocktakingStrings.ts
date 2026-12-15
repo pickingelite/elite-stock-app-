@@ -440,6 +440,14 @@ export interface StocktakingStrings {
     secretCodeActionReplaceExcel: string;
     secretCodeActionClearCatalog: string;
     secretCodeActionZeroOrDelete: string;
+    catalogSecretCodeBtn: string;
+    catalogSecretCodeModalTitle: string;
+    catalogSecretCodeModalSubtitle: string;
+    currentOwnerCodeLabel: string;
+    currentOwnerCodePlaceholder: string;
+    currentOwnerCodeWrongError: string;
+    ownerPinHintNote: string;
+    editTreeLocationsHint: string;
   };
   hierarchy: {
     title: string;
@@ -954,6 +962,15 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
       secretCodeActionReplaceExcel: 'استبدال ملف الإكسل / الكتالوج المعتمد الحالي بملف جديد',
       secretCodeActionClearCatalog: 'مسح ملف النظام / الكتالوج المحلي بالكامل',
       secretCodeActionZeroOrDelete: 'حذف الأصناف أو تصفير الكميات المجردة',
+      catalogSecretCodeBtn: 'تعيين / تغيير كود المالك السري',
+      catalogSecretCodeModalTitle: 'تعيين / تغيير كود المالك السري',
+      catalogSecretCodeModalSubtitle:
+        'تحقق أولاً من رمز PIN الخاص بالمالك أو كود المالك الحالي، ثم أدخل الكود السري الجديد لقفل الكتالوج والجلسات.',
+      currentOwnerCodeLabel: 'رمز المالك الحالي (PIN أو الكود السري)',
+      currentOwnerCodePlaceholder: 'أدخل PIN المالك أو الكود الحالي (الافتراضي 0000)...',
+      currentOwnerCodeWrongError: 'رمز المالك أو الكود الحالي غير صحيح.',
+      ownerPinHintNote: 'يعمل التحقق برمز PIN الخاص بالمالك أو بكود المالك السري المعتمد.',
+      editTreeLocationsHint: 'تعديل المواقع عبر شجرة الاختيار التفاعلية',
     },
     hierarchy: {
       title: 'التصفية الهرمية الحية (4 مستويات)',
@@ -1469,6 +1486,15 @@ export const STOCKTAKING_STRINGS: Record<Locale, StocktakingStrings> = {
       secretCodeActionReplaceExcel: 'Replace existing approved catalog / Excel file',
       secretCodeActionClearCatalog: 'Clear system stock / local catalog',
       secretCodeActionZeroOrDelete: 'Delete items or zero counted quantities',
+      catalogSecretCodeBtn: 'Set / Change Owner Secret Code',
+      catalogSecretCodeModalTitle: 'Set / Change Owner Secret Code',
+      catalogSecretCodeModalSubtitle:
+        'Verify your current Owner PIN or Secret Code first, then set the new Owner Secret Code for locking the catalog and sessions.',
+      currentOwnerCodeLabel: 'Current Owner PIN or Secret Code',
+      currentOwnerCodePlaceholder: 'Enter Owner PIN or current code (default 0000)...',
+      currentOwnerCodeWrongError: 'Current Owner PIN or Secret Code is incorrect.',
+      ownerPinHintNote: 'Verification accepts active Owner PINs as well as the Owner Secret Code.',
+      editTreeLocationsHint: 'Edit locations via interactive location tree',
     },
     hierarchy: {
       title: 'Live Hierarchical Filter (4 Levels)',

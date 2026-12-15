@@ -10,6 +10,7 @@ interface OwnerSecretCodeModalProps {
   isOpen: boolean;
   strings: StocktakingStrings;
   securityConfig: SecurityPasswordRecord | null | undefined;
+  ownerPins?: string[];
   actionDescription?: string;
   onVerified: () => Promise<void> | void;
   onClose: () => void;
@@ -19,6 +20,7 @@ export function OwnerSecretCodeModal({
   isOpen,
   strings,
   securityConfig,
+  ownerPins = [],
   actionDescription,
   onVerified,
   onClose,
@@ -60,7 +62,7 @@ export function OwnerSecretCodeModal({
     setIsBusy(true);
     setErrorMsg('');
     try {
-      const ok = await verifyOwnerSecretCode(clean, securityConfig);
+      const ok = await verifyOwnerSecretCode(clean, securityConfig, ownerPins);
       if (!ok) {
         setErrorMsg(ow.secretCodeWrongError);
         return;
@@ -106,11 +108,9 @@ export function OwnerSecretCodeModal({
           </div>
         </div>
 
-        {!securityConfig?.cancelPasswordHash && (
-          <p className="rounded-xl border border-amber-200 dark:border-amber-800/80 bg-amber-50 dark:bg-amber-950/40 px-3 py-2 text-[11px] font-bold text-amber-900 dark:text-amber-200">
-            {ow.secretCodeDefaultHint}
-          </p>
-        )}
+        <p className="rounded-xl border border-amber-200 dark:border-amber-800/80 bg-amber-50 dark:bg-amber-950/40 px-3 py-2 text-[11px] font-bold text-amber-900 dark:text-amber-200">
+          {!securityConfig?.cancelPasswordHash ? ow.secretCodeDefaultHint : ow.ownerPinHintNote}
+        </p>
 
         <div className="space-y-1.5">
           <label className="block text-xs font-bold text-neutral-700 dark:text-neutral-300">

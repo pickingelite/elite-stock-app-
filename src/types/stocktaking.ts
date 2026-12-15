@@ -63,6 +63,7 @@ export interface ProductCategory {
 }
 
 export interface CatalogItem {
+  id?: string;
   barcode: string;
   gtin14?: string;
   nameAr: string;

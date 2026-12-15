@@ -72,6 +72,7 @@ interface ComparisonTabProps {
   userRole?: UserRole;
   permissions?: UserPermissions;
   securityConfig?: SecurityPasswordRecord | null;
+  ownerPins?: string[];
   currentUserName?: string;
   activeSession: StocktakeSession | null;
   allSessions: StocktakeSession[];
@@ -501,6 +502,7 @@ export function ComparisonTab({
   userRole,
   permissions,
   securityConfig,
+  ownerPins = [],
   currentUserName = '',
   activeSession,
   allSessions,
@@ -1849,6 +1851,7 @@ export function ComparisonTab({
         isOpen={pendingSecretAction !== null}
         strings={strings}
         securityConfig={securityConfig}
+        ownerPins={ownerPins}
         actionDescription={
           pendingSecretAction?.type === 'replace-system'
             ? strings.owner.secretCodeActionReplaceExcel

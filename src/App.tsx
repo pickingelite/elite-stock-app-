@@ -31,9 +31,11 @@ import {
 } from './types/stocktaking';
 import {
   clearCatalogDb,
+  computeCatalogItemId,
   deleteCatalogItemsByBarcodes,
   ensurePreloadedCatalogSeeded,
   getAllCatalogItems,
+  replaceImportedCatalogItems,
   syncCatalogFromCloudSnapshot,
   upsertCatalogItems,
 } from './utils/catalogDb';
@@ -74,6 +76,7 @@ import { expandBarcodeCandidates } from './utils/gs1';
 import { resolveUserPermissions } from './utils/permissions';
 import {
   createSaltedPasswordRecord,
+  extractOwnerPins,
   loadLocalSecurityConfig,
   saveLocalSecurityConfig,
   SecurityPasswordRecord,
@@ -938,7 +941,7 @@ export default function App() {
       const catalogRows = convertSystemStockToCatalogItems(items);
       if (catalogRows.length === 0) return;
       try {
-        await upsertCatalogItems(catalogRows);
+        await replaceImportedCatalogItems(catalogRows);
         if (updateMeta && fileName) {
           saveCatalogMeta({
             fileName,
@@ -1800,11 +1803,31 @@ export default function App() {
     }
   };
 
-  const handleDeleteCatalogItems = async (barcodes: string[]) => {
-    const cleaned = Array.from(new Set(barcodes.map((b) => b.trim()).filter(Boolean)));
+  const handleDeleteCatalogItems = async (barcodesOrIds: string[]) => {
+    const cleaned = Array.from(new Set(barcodesOrIds.map((b) => b.trim()).filter(Boolean)));
     if (cleaned.length === 0) return;
 
-    for (const code of cleaned) {
+    const targetSet = new Set(cleaned);
+    const existingAll = await getAllCatalogItems().catch(() => [] as CatalogItem[]);
+    const affectedBarcodes = new Set<string>();
+    const remainingBarcodes = new Set<string>();
+
+    for (const item of existingAll) {
+      const id = computeCatalogItemId(item);
+      const code = item.barcode.trim();
+      if (targetSet.has(id) || targetSet.has(code)) {
+        if (code) affectedBarcodes.add(code);
+      } else if (code) {
+        remainingBarcodes.add(code);
+      }
+    }
+
+    const cloudDeleteBarcodes =
+      existingAll.length === 0
+        ? cleaned
+        : Array.from(affectedBarcodes).filter((code) => !remainingBarcodes.has(code));
+
+    for (const code of cloudDeleteBarcodes) {
       inFlightCatalogUpsertsRef.current.delete(code);
       inFlightCatalogDeletesRef.current.add(code);
     }
@@ -1812,22 +1835,24 @@ export default function App() {
     await deleteCatalogItemsByBarcodes(cleaned);
     setCatalogVersion((v) => v + 1);
 
+    if (cloudDeleteBarcodes.length === 0) return;
+
     try {
       if (!navigator.onLine || !auth.currentUser) {
-        queueCatalogBatchDeletes(cleaned);
+        queueCatalogBatchDeletes(cloudDeleteBarcodes);
         setPendingCount(getPendingOutbox().length);
         setSyncStatus(!navigator.onLine ? 'offline' : 'pending');
         return;
       }
-      await batchDeleteCatalogFromCloud(cleaned);
+      await batchDeleteCatalogFromCloud(cloudDeleteBarcodes);
       setPendingCount(getPendingOutbox().length);
       setSyncStatus(getPendingOutbox().length > 0 ? 'pending' : 'synced');
     } catch {
-      queueCatalogBatchDeletes(cleaned);
+      queueCatalogBatchDeletes(cloudDeleteBarcodes);
       setPendingCount(getPendingOutbox().length);
       setSyncStatus('pending');
     } finally {
-      for (const code of cleaned) {
+      for (const code of cloudDeleteBarcodes) {
         inFlightCatalogDeletesRef.current.delete(code);
       }
     }
@@ -2535,6 +2560,7 @@ export default function App() {
             onUploadSystemStockForSession={handleUploadSystemStockForSession}
             onClearSystemStockForSession={handleClearSystemStockForSession}
             securityConfig={securityConfig}
+            ownerPins={extractOwnerPins(teamAccounts, currentUser)}
             onNotify={notify}
           />
         )}
