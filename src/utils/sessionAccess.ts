@@ -236,7 +236,7 @@ export function isUserAssignedToSession(
     : [];
 
   if (assignedIds.length === 0 && assignedNames.length === 0) {
-    return false;
+    return true;
   }
 
   if (assignedIds.includes(user.id)) return true;

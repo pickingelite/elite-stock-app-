@@ -315,12 +315,34 @@ export default function App() {
     }
   }, [currentUser, teamAccounts]);
 
+  const effectiveSessionsPool = useMemo(
+    () =>
+      sessions.length > 0
+        ? sessions
+        : [
+            {
+              id: 'default_main_session',
+              clientName: 'الجرد العام للمستودع',
+              requireExpiryDate: false,
+              unknownItemMode: 'prompt-name' as const,
+              defaultCategory: 'other',
+              status: 'active' as const,
+              createdAt: 1700000000000,
+              finishedAt: null,
+              expiresAt: null,
+              ownerId: 'owner',
+              createdByName: 'المالك',
+            },
+          ],
+    [sessions]
+  );
+
   const visibleSessions = useMemo(() => {
     if (!currentUser) return [];
-    if (currentUser.role === 'owner' || currentUserPerms?.viewOwnerDashboard) return sessions;
-    const assigned = sessions.filter((s) => isUserAssignedToSession(currentUser, s));
+    if (currentUser.role === 'owner' || currentUserPerms?.viewOwnerDashboard) return effectiveSessionsPool;
+    const assigned = effectiveSessionsPool.filter((s) => isUserAssignedToSession(currentUser, s));
     if (currentUser.role === 'counter') {
-      return assigned.filter(
+      const activeAssigned = assigned.filter(
         (s) =>
           s.status === 'active' &&
           !isSessionCompletedForUser(
@@ -329,6 +351,18 @@ export default function App() {
             loadBatchCompletedAt(s.id, currentUser.id)
           )
       );
+      if (activeAssigned.length > 0) return activeAssigned;
+      const anyActive = effectiveSessionsPool.filter(
+        (s) =>
+          s.status === 'active' &&
+          !isSessionCompletedForUser(
+            currentUser,
+            s,
+            loadBatchCompletedAt(s.id, currentUser.id)
+          )
+      );
+      if (anyActive.length > 0) return anyActive;
+      return assigned.length > 0 ? assigned : effectiveSessionsPool.filter((s) => s.status === 'active');
     }
     if (
       (currentUser.role === 'supervisor' ||
@@ -337,10 +371,10 @@ export default function App() {
       !currentUser.sessionId?.trim() &&
       assigned.length === 0
     ) {
-      return sessions.filter((s) => s.status === 'active');
+      return effectiveSessionsPool.filter((s) => s.status === 'active');
     }
-    return assigned;
-  }, [currentUser, currentUserPerms, sessions]);
+    return assigned.length > 0 ? assigned : effectiveSessionsPool.filter((s) => s.status === 'active');
+  }, [currentUser, currentUserPerms, effectiveSessionsPool]);
 
   const effectiveActiveSessionId = useMemo(() => {
     if (!currentUser) return '';
@@ -352,12 +386,12 @@ export default function App() {
       }
       return visibleSessions[0].id;
     }
-    if (activeSessionId && sessions.some((s) => s.id === activeSessionId)) {
+    if (activeSessionId && effectiveSessionsPool.some((s) => s.id === activeSessionId)) {
       return activeSessionId;
     }
-    const firstActive = sessions.find((s) => s.status === 'active');
-    return firstActive?.id || sessions[0]?.id || '';
-  }, [currentUser, currentUserPerms, visibleSessions, sessions, activeSessionId]);
+    const firstActive = effectiveSessionsPool.find((s) => s.status === 'active');
+    return firstActive?.id || effectiveSessionsPool[0]?.id || '';
+  }, [currentUser, currentUserPerms, visibleSessions, effectiveSessionsPool, activeSessionId]);
 
   const effectiveActiveSession = useMemo(
     () => visibleSessions.find((s) => s.id === effectiveActiveSessionId) ?? null,
@@ -2513,6 +2547,7 @@ export default function App() {
             systemFileName={systemFileName}
             systemUploadedAtMs={systemUploadedAtMs}
             userSystemStocks={userSystemStocks}
+            catalogVersion={catalogVersion}
             onUploadSystemStock={handleUploadSystemStock}
             onUploadMySystemStock={(items, fileName) => {
               if (!effectiveActiveSessionId || !currentUser) return;

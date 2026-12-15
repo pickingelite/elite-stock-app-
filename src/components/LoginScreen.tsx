@@ -115,12 +115,13 @@ export function LoginScreen({
       );
       return assigned.length > 0 ? assigned : sessions.filter((s) => s.status === 'active');
     }
-    return sessions.filter(
+    const direct = sessions.filter(
       (s) =>
         s.status === 'active' &&
         isUserAssignedToSession(matched, s) &&
         !isSessionCompletedForUser(matched, s, loadBatchCompletedAt(s.id, matched.id))
     );
+    return direct.length > 0 ? direct : sessions.filter((s) => s.status === 'active');
   }, [liveAccountMatch, sessions]);
 
   const handleTeamLogin = (e: FormEvent) => {
@@ -147,14 +148,16 @@ export function LoginScreen({
         isUserAssignedToSession(matched, s) &&
         !isSessionCompletedForUser(matched, s, loadBatchCompletedAt(s.id, matched.id))
     );
+    const activeSessions = sessions.filter((s) => s.status === 'active');
     const assigned =
       matched.role === 'owner' ||
       ((perms.viewOwnerDashboard || perms.viewComparison) &&
         !matched.sessionId?.trim() &&
-        assignedDirect.length === 0)
-        ? sessions.filter((s) => s.status === 'active')
+        assignedDirect.length === 0) ||
+      assignedDirect.length === 0
+        ? activeSessions
         : assignedDirect;
-    const preferredSessionId = assigned[0]?.id;
+    const preferredSessionId = assigned[0]?.id || activeSessions[0]?.id || sessions[0]?.id;
 
     // Immediate local login without waiting for Firestore or Firebase Auth network latency
     const existingUid = auth.currentUser?.uid;

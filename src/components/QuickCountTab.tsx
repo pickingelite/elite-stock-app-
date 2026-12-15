@@ -1,4 +1,4 @@
-import { ChangeEvent, FormEvent, useEffect, useMemo, useRef, useState } from 'react';
+import { ChangeEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Calendar,
@@ -63,12 +63,46 @@ import {
   resolveUserAssignedShelves,
   resolveUserDedicatedStock,
 } from '../utils/sessionAccess';
-import { loadBatchCompletedAt, saveBatchCompletedAt } from '../utils/storage';
+import { loadBatchCompletedAt, loadCatalogMeta, saveBatchCompletedAt } from '../utils/storage';
 import { BarcodeScannerModal } from './BarcodeScannerModal';
 import { SessionComparisonDataset } from './ComparisonTab';
 import { DuplicateAlertModal } from './DuplicateAlertModal';
 import { HierarchicalFilterBar } from './HierarchicalFilterBar';
 import { OwnerSecretCodeModal } from './OwnerSecretCodeModal';
+
+export function catalogItemToSystemStockItem(
+  item: CatalogItem,
+  locale: Locale
+): SystemStockItem {
+  const primaryName =
+    (item.description || '').trim() ||
+    (locale === 'ar' ? item.nameAr || item.nameEn : item.nameEn || item.nameAr) ||
+    item.barcode;
+  const effectiveShelf = (item.bin || item.shelf || '').trim();
+  const quantity = Number(item.allQty ?? item.actualQty ?? 0);
+
+  return {
+    barcode: item.barcode.trim(),
+    name: primaryName,
+    shelf: effectiveShelf,
+    category: item.category || 'other',
+    actualCategory: item.actualCategory || '',
+    actualLocation: item.actualLocation || '',
+    traxLocation: item.traxLocation || '',
+    traxCategory: item.traxCategory || '',
+    bin: effectiveShelf,
+    batchBarcode: item.batchBarcode || item.barcode,
+    pn: item.pn || '',
+    description: item.description || '',
+    sn: item.sn || '',
+    allQty: item.allQty,
+    actualQty: item.actualQty,
+    variance: item.variance,
+    note: item.note || '',
+    systemQty: quantity,
+    imageUrl: item.imageUrl || '',
+  };
+}
 
 interface QuickCountTabProps {
   locale: Locale;
@@ -87,6 +121,7 @@ interface QuickCountTabProps {
   systemFileName: string;
   systemUploadedAtMs?: number;
   userSystemStocks?: Record<string, UserSystemStockDataset>;
+  catalogVersion?: number;
   onUploadSystemStock: (items: SystemStockItem[], fileName: string) => void;
   onUploadMySystemStock?: (items: SystemStockItem[], fileName: string) => void;
   onUpdateSystemItemImage?: (barcode: string, shelf: string, imageUrl: string) => void;
@@ -158,6 +193,7 @@ export function QuickCountTab({
   systemFileName,
   systemUploadedAtMs,
   userSystemStocks = {},
+  catalogVersion = 0,
   onUploadSystemStock,
   onUploadMySystemStock,
   onUpdateSystemItemImage,
@@ -168,6 +204,29 @@ export function QuickCountTab({
   onNotify,
 }: QuickCountTabProps) {
   const qc = strings.quickCount;
+
+  // Local Catalog loaded directly from IndexedDB (offline-first & immune to Firestore quota limits)
+  const [localCatalogItems, setLocalCatalogItems] = useState<CatalogItem[]>([]);
+  const [catalogMeta, setCatalogMeta] = useState(() => loadCatalogMeta());
+
+  const refreshLocalCatalog = useCallback(async () => {
+    try {
+      const items = await getAllCatalogItems();
+      setLocalCatalogItems(items);
+      setCatalogMeta(loadCatalogMeta());
+    } catch {
+      // Ignore IndexedDB read error
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshLocalCatalog();
+  }, [refreshLocalCatalog, catalogVersion, activeSession?.id]);
+
+  const catalogItemsAsSystemStock = useMemo(() => {
+    return localCatalogItems.map((item) => catalogItemToSystemStockItem(item, locale));
+  }, [localCatalogItems, locale]);
+
   const ownerPins = useMemo(
     () => extractOwnerPins(teamAccounts, currentUser),
     [teamAccounts, currentUser]
@@ -316,12 +375,14 @@ export function QuickCountTab({
 
   const latestExcelUploadedAt = Math.max(
     dedicatedDataset?.uploadedAtMs || 0,
-    systemUploadedAtMs || 0
+    systemUploadedAtMs || 0,
+    catalogMeta?.lockedAtMs || 0
   );
   const batchCutoffMs = isCounter ? lastCompletedAt : null;
   const isAwaitingNewExcel =
     isCounter &&
     lastCompletedAt !== null &&
+    latestExcelUploadedAt > 0 &&
     latestExcelUploadedAt <= lastCompletedAt;
 
   // Auto-focus barcode input for rapid external scanner / one-handed mobile entry
@@ -446,10 +507,24 @@ export function QuickCountTab({
   );
 
   const effectiveSystemStockSource = useMemo(() => {
-    if (canViewAllUsers) return mergedOwnerSystemStock;
-    if (hasDedicatedExcel && dedicatedDataset) return dedicatedDataset.items;
-    return systemStock;
-  }, [canViewAllUsers, mergedOwnerSystemStock, hasDedicatedExcel, dedicatedDataset, systemStock]);
+    if (canViewAllUsers) {
+      if (mergedOwnerSystemStock.length > 0) return mergedOwnerSystemStock;
+      if (catalogItemsAsSystemStock.length > 0) return catalogItemsAsSystemStock;
+      return systemStock;
+    }
+    if (hasDedicatedExcel && dedicatedDataset && dedicatedDataset.items.length > 0) {
+      return dedicatedDataset.items;
+    }
+    if (systemStock.length > 0) return systemStock;
+    return catalogItemsAsSystemStock;
+  }, [
+    canViewAllUsers,
+    mergedOwnerSystemStock,
+    catalogItemsAsSystemStock,
+    hasDedicatedExcel,
+    dedicatedDataset,
+    systemStock,
+  ]);
 
   useEffect(() => {
     setChecklistHierarchyFilter(EMPTY_HIERARCHY_FILTER);
@@ -1302,25 +1377,26 @@ export function QuickCountTab({
     const rawItems: SystemStockItem[] =
       isAwaitingNewExcel || (!canCount && !isOwner && !isSupervisor)
         ? []
-        : isOwner
-          ? mergedOwnerSystemStock
-          : isSupervisor
-            ? mergedOwnerSystemStock
-            : hasDedicatedExcel && dedicatedDataset
-              ? dedicatedDataset.items
-              : systemStock;
+        : isOwner || isSupervisor
+          ? (mergedOwnerSystemStock.length > 0 ? mergedOwnerSystemStock : catalogItemsAsSystemStock)
+          : hasDedicatedExcel && dedicatedDataset && dedicatedDataset.items.length > 0
+            ? dedicatedDataset.items
+            : systemStock.length > 0
+              ? systemStock
+              : catalogItemsAsSystemStock;
 
     const normShelf = (s: string) => s.trim().replace(/\s+/g, ' ').toLowerCase();
     const myNameLower = currentUser.name.trim().toLowerCase();
 
-    // For a shared session-level Excel (no per-user file), scope to assigned tree/shelves if any match
+    // For a counter: if restricted shelves/categories are assigned, filter by them; otherwise show all items
     let sourceItems = rawItems;
-    if (isCounter && !hasDedicatedExcel && hasRestrictedShelves && userAssignedShelves.length > 0) {
-      const matchingRestricted = rawItems.filter((it) =>
-        itemMatchesAssignedShelves(it, userAssignedShelves)
-      );
-      if (matchingRestricted.length > 0) {
-        sourceItems = matchingRestricted;
+    if (isCounter && !hasDedicatedExcel) {
+      if (hasRestrictedShelves && userAssignedShelves.length > 0) {
+        sourceItems = rawItems.filter((it) =>
+          itemMatchesAssignedShelves(it, userAssignedShelves)
+        );
+      } else {
+        sourceItems = rawItems;
       }
     }
 
@@ -1507,18 +1583,28 @@ export function QuickCountTab({
       .map((ds) => ds.fileName)
       .filter(Boolean)
       .join('، ');
+
+    const isUsingLocalCatalog =
+      !hasDedicatedExcel &&
+      systemStock.length === 0 &&
+      catalogItemsAsSystemStock.length > 0;
+
     const resolvedFileName = isOwner
-      ? systemFileName || userFilesLabel
+      ? systemFileName || userFilesLabel || catalogMeta?.fileName || 'الكتالوج المحلي المعتمد'
       : hasDedicatedExcel && dedicatedDataset
         ? dedicatedDataset.fileName
-        : systemFileName;
+        : systemFileName || catalogMeta?.fileName || 'الكتالوج المحلي المعتمد';
+
+    const resolvedMode = canViewAllUsers
+      ? ('owner' as const)
+      : hasDedicatedExcel
+        ? ('dedicated' as const)
+        : isUsingLocalCatalog
+          ? ('catalog' as const)
+          : ('session' as const);
 
     return {
-      mode: canViewAllUsers
-        ? ('owner' as const)
-        : hasDedicatedExcel
-          ? ('dedicated' as const)
-          : ('session' as const),
+      mode: resolvedMode,
       fileName: resolvedFileName,
       totalCount: allMapped.length,
       countedCount,
@@ -1533,6 +1619,8 @@ export function QuickCountTab({
     isCounter,
     canViewAllUsers,
     mergedOwnerSystemStock,
+    catalogItemsAsSystemStock,
+    catalogMeta,
     hasDedicatedExcel,
     dedicatedDataset,
     systemStock,
@@ -2300,22 +2388,27 @@ export function QuickCountTab({
           <div className="flex flex-wrap items-center gap-2 text-xs sm:text-sm">
             <FileSpreadsheet
               className={`w-4 h-4 shrink-0 ${
-                systemStock.length > 0 ? 'text-emerald-600' : 'text-neutral-400'
+                systemStock.length > 0 || catalogItemsAsSystemStock.length > 0 ? 'text-emerald-600' : 'text-neutral-400'
               }`}
               aria-hidden="true"
             />
             <span
               className={
-                systemStock.length > 0
+                systemStock.length > 0 || catalogItemsAsSystemStock.length > 0
                   ? 'font-bold text-emerald-700 dark:text-emerald-400'
                   : 'text-neutral-600 dark:text-neutral-400'
               }
             >
               {systemStock.length > 0
                 ? qc.preStockBannerTitle(systemStock.length, systemFileName)
-                : qc.preStockBannerEmpty}
+                : catalogItemsAsSystemStock.length > 0
+                  ? qc.preStockBannerTitle(
+                      catalogItemsAsSystemStock.length,
+                      catalogMeta?.fileName || 'الكتالوج المحلي المعتمد'
+                    )
+                  : qc.preStockBannerEmpty}
             </span>
-            {systemStock.length > 0 && (
+            {(systemStock.length > 0 || catalogItemsAsSystemStock.length > 0) && (
               <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-extrabold bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-800">
                 {strings.owner.lockedCatalogBadge}
               </span>
@@ -2876,7 +2969,9 @@ export function QuickCountTab({
                 <span className="break-words">
                   {sessionExcelChecklist.mode === 'dedicated'
                     ? qc.dedicatedListTitle
-                    : qc.sessionExcelListTitle}
+                    : sessionExcelChecklist.mode === 'catalog'
+                      ? 'أصناف الكتالوج المحلي المعتمد'
+                      : qc.sessionExcelListTitle}
                 </span>
               </h3>
               <p className="text-xs text-neutral-600 dark:text-neutral-300 mt-0.5 break-words">
