@@ -109,13 +109,26 @@ export async function ensurePreloadedCatalogSeeded(): Promise<void> {
     await deleteCatalogItemsByBarcodes(LEGACY_DUMMY_BARCODES);
 
     const existing = await getAllCatalogItems();
+    if (existing.length > 0) return;
+
+    try {
+      const res = await fetch('/catalog.json');
+      if (res.ok) {
+        const json = await res.json();
+        if (Array.isArray(json) && json.length > 0) {
+          await upsertCatalogItems(json);
+          return;
+        }
+      }
+    } catch {
+      // Ignore fetch error
+    }
+
     const existingSet = new Set(existing.map((i) => i.barcode.trim()));
     const missingReal = PRELOADED_CATALOG.filter((item) => !existingSet.has(item.barcode.trim()));
     if (missingReal.length > 0) {
       await upsertCatalogItems(missingReal);
     }
-
-    localStorage.setItem(SEEDED_FLAG_KEY, '1');
   } catch {
     // Ignore IndexedDB unavailability
   }

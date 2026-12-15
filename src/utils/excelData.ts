@@ -457,6 +457,15 @@ export async function parseSystemStockExcelWithStores(
       normHierarchyKey(sn),
     ].join('::');
 
+    const extraColumns: Record<string, string | number> = {};
+    for (let c = 0; c < headerRow.length; c += 1) {
+      const hKey = normalizeHeaderCell(headerRow[c]) || `Col_${c + 1}`;
+      const cellVal = unwrapCellText(row[c]);
+      if (hKey && cellVal !== '') {
+        extraColumns[hKey] = cellVal;
+      }
+    }
+
     const existing = map.get(key);
     if (!existing) {
       map.set(key, {
@@ -480,6 +489,7 @@ export async function parseSystemStockExcelWithStores(
         systemQty,
         ...(imageUrl ? { imageUrl } : {}),
         ...(storeName.trim() ? { storeName: storeName.trim() } : {}),
+        ...(Object.keys(extraColumns).length > 0 ? { extraColumns } : {}),
       });
     } else {
       existing.systemQty += systemQty;
@@ -570,6 +580,7 @@ export function convertSystemStockToCatalogItems(items: SystemStockItem[]): Cata
       ...(row.variance !== undefined ? { variance: row.variance } : {}),
       ...(row.note ? { note: row.note } : {}),
       ...(row.imageUrl ? { imageUrl: row.imageUrl } : {}),
+      ...(row.extraColumns ? { extraColumns: row.extraColumns } : {}),
       source: 'imported',
       updatedAt: now,
     };
@@ -758,6 +769,15 @@ export async function parseCatalogExcel(file: File): Promise<CatalogItem[]> {
     const imageUrl =
       best.imageCol >= 0 ? sanitizeItemImageUrl(unwrapCellText(row[best.imageCol])) : '';
 
+    const extraColumns: Record<string, string | number> = {};
+    for (let c = 0; c < headerRow.length; c += 1) {
+      const hKey = normalizeHeaderCell(headerRow[c]) || `Col_${c + 1}`;
+      const cellVal = unwrapCellText(row[c]);
+      if (hKey && cellVal !== '') {
+        extraColumns[hKey] = cellVal;
+      }
+    }
+
     const baseItem: CatalogItem = {
       barcode,
       nameAr,
@@ -778,6 +798,7 @@ export async function parseCatalogExcel(file: File): Promise<CatalogItem[]> {
       ...(variance !== undefined ? { variance } : {}),
       ...(note ? { note } : {}),
       ...(imageUrl ? { imageUrl } : {}),
+      ...(Object.keys(extraColumns).length > 0 ? { extraColumns } : {}),
       source: 'imported',
       updatedAt: now,
     };
@@ -908,8 +929,19 @@ export function exportQuickCountExcel(params: {
   } = params;
   if (items.length === 0) return;
 
+  const extraKeysSet = new Set<string>();
+  for (const item of items) {
+    if (item.extraColumns) {
+      for (const k of Object.keys(item.extraColumns)) {
+        extraKeysSet.add(k);
+      }
+    }
+  }
+  const extraKeys = Array.from(extraKeysSet);
+
   const headers = [
     ...UNIFIED_EXCEL_HEADERS[locale],
+    ...extraKeys,
     'Actual Category',
     'Actual Location',
     'Trax location',
@@ -917,6 +949,7 @@ export function exportQuickCountExcel(params: {
     'bin',
     'pn',
     'sn',
+    locale === 'ar' ? 'وقت الجرد' : 'Count Timestamp',
   ];
   const targetUserLower = userFilterName?.trim().toLowerCase();
 
@@ -953,6 +986,9 @@ export function exportQuickCountExcel(params: {
         (storeName === 'ALL' ? '' : storeName) ||
         '';
 
+      const extraValues = extraKeys.map((k) => item.extraColumns?.[k] ?? '');
+      const timestampStr = new Date(item.updatedAt || Date.now()).toLocaleString();
+
       return [
         unwrapBarcodeText(item.barcode),
         item.name || (locale === 'ar' ? 'صنف غير مسمى' : 'Unnamed Item'),
@@ -964,6 +1000,7 @@ export function exportQuickCountExcel(params: {
         userLabel,
         rowStoreName,
         formatPictureForExcelCell(item.imageUrl),
+        ...extraValues,
         item.actualCategory || '',
         item.actualLocation || '',
         item.traxLocation || '',
@@ -971,6 +1008,7 @@ export function exportQuickCountExcel(params: {
         item.bin || '',
         item.pn || '',
         item.sn || '',
+        timestampStr,
       ];
     }),
   ];

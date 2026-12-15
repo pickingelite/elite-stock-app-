@@ -13,7 +13,8 @@ export function searchCatalogInMemory(
   const matches: CatalogItem[] = [];
 
   for (const item of items) {
-    const haystack = `${item.barcode} ${item.gtin14 ?? ''} ${item.batchBarcode ?? ''} ${item.pn ?? ''} ${item.sn ?? ''} ${item.nameAr} ${item.nameEn} ${item.description ?? ''} ${item.shelf ?? ''} ${item.bin ?? ''} ${item.actualLocation ?? ''} ${item.traxLocation ?? ''} ${item.actualCategory ?? ''} ${item.traxCategory ?? ''} ${item.category} ${item.note ?? ''}`.toLowerCase();
+    const extraStr = item.extraColumns ? Object.values(item.extraColumns).join(' ') : '';
+    const haystack = `${item.barcode} ${item.gtin14 ?? ''} ${item.batchBarcode ?? ''} ${item.pn ?? ''} ${item.sn ?? ''} ${item.nameAr} ${item.nameEn} ${item.description ?? ''} ${item.shelf ?? ''} ${item.bin ?? ''} ${item.actualLocation ?? ''} ${item.traxLocation ?? ''} ${item.actualCategory ?? ''} ${item.traxCategory ?? ''} ${item.category} ${item.note ?? ''} ${extraStr}`.toLowerCase();
     const ok = tokens.every((tok) => haystack.includes(tok));
     if (ok) {
       matches.push(item);

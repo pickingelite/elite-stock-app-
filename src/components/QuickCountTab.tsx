@@ -159,6 +159,7 @@ type LookupState =
       fromPreStock: boolean;
       expiryDate: string;
       batchNumber: string;
+      extraColumns?: Record<string, string | number>;
     }
   | {
       mode: 'multi';

@@ -86,6 +86,7 @@ export interface CatalogItem {
   imageUrl?: string;
   source: 'imported' | 'learned';
   updatedAt: number;
+  extraColumns?: Record<string, string | number>;
 }
 
 export interface StocktakeSession {
@@ -134,6 +135,7 @@ export interface CountedItem {
   userBreakdown: Record<string, number>;
   imageUrl?: string;
   updatedAt: number;
+  extraColumns?: Record<string, string | number>;
 }
 
 export interface SystemStockItem {
@@ -156,6 +158,7 @@ export interface SystemStockItem {
   note?: string;
   systemQty: number;
   imageUrl?: string;
+  extraColumns?: Record<string, string | number>;
 }
 
 export interface UserSystemStockDataset {
