@@ -36,9 +36,9 @@ import {
 import { sanitizePermissionsMap } from './permissions';
 import {
   auth,
-  BOOTSTRAPPED_OWNER_EMAIL,
   db,
   handleFirestoreError,
+  isBootstrappedOwnerEmail,
   OperationType,
 } from './firebase';
 import {
@@ -288,7 +288,7 @@ export async function resolveAndSyncEmailUser(params: {
   permissions?: Partial<UserPermissions>;
 }> {
   const cleanEmail = params.email.trim().toLowerCase();
-  const isBootstrapped = cleanEmail === BOOTSTRAPPED_OWNER_EMAIL.toLowerCase();
+  const isBootstrapped = isBootstrappedOwnerEmail(cleanEmail);
 
   let role: UserRole = 'owner';
   let displayName = params.displayName || cleanEmail.split('@')[0];
@@ -448,6 +448,14 @@ export function subscribeToSessions(
                     Object.entries(d.userUploadExcelMap as Record<string, unknown>).map(
                       ([uidKey, val]) => [uidKey, Boolean(val)]
                     )
+                  )
+                : undefined,
+            completedByUserMap:
+              d.completedByUserMap && typeof d.completedByUserMap === 'object'
+                ? Object.fromEntries(
+                    Object.entries(d.completedByUserMap as Record<string, unknown>)
+                      .map(([uidKey, val]) => [uidKey, Number(val)])
+                      .filter(([, v]) => Number.isFinite(v) && (v as number) > 0)
                   )
                 : undefined,
             updatedAt: Number(d.clientUpdatedAt || Date.now()),
@@ -824,8 +832,10 @@ export function subscribeToStocktakeNotifications(
 ): () => void {
   if (!auth.currentUser || !isOwnerRole) return () => {};
   const path = 'stocktakeNotifications';
-  const isVerifiedEmailOwner = Boolean(auth.currentUser.emailVerified);
-  const q = isVerifiedEmailOwner
+  const isAuthenticatedEmailOwner = Boolean(
+    auth.currentUser.emailVerified || !auth.currentUser.isAnonymous
+  );
+  const q = isAuthenticatedEmailOwner
     ? query(collection(db, path), limit(120))
     : query(
         collection(db, path),
@@ -917,6 +927,17 @@ async function writeSessionToCloud(session: StocktakeSession): Promise<void> {
     }
   }
 
+  const safeCompletedByUserMap: Record<string, number> = {};
+  if (session.completedByUserMap && typeof session.completedByUserMap === 'object') {
+    for (const [key, ts] of Object.entries(session.completedByUserMap).slice(0, 100)) {
+      const cleanKey = sanitizeFirestoreId(key);
+      const numTs = Number(ts);
+      if (cleanKey && Number.isFinite(numTs) && numTs > 0) {
+        safeCompletedByUserMap[cleanKey] = numTs;
+      }
+    }
+  }
+
   if (!existing.exists()) {
     await setDoc(ref, {
       id: sessionId,
@@ -935,6 +956,7 @@ async function writeSessionToCloud(session: StocktakeSession): Promise<void> {
       userShelfMap: safeUserShelfMap,
       userFileMap: safeUserFileMap,
       userUploadExcelMap: safeUserUploadExcelMap,
+      completedByUserMap: safeCompletedByUserMap,
       clientCreatedAt: session.createdAt,
       clientUpdatedAt: session.updatedAt ?? Date.now(),
       createdAt: serverTimestamp(),
@@ -955,6 +977,7 @@ async function writeSessionToCloud(session: StocktakeSession): Promise<void> {
       userShelfMap: safeUserShelfMap,
       userFileMap: safeUserFileMap,
       userUploadExcelMap: safeUserUploadExcelMap,
+      completedByUserMap: safeCompletedByUserMap,
       clientUpdatedAt: Date.now(),
       updatedAt: serverTimestamp(),
     });

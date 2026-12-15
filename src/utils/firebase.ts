@@ -15,6 +15,16 @@ import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 export const BOOTSTRAPPED_OWNER_EMAIL = 'pickingelite@gmail.com';
+export const BOOTSTRAPPED_OWNER_EMAILS = [
+  'pickingelite@gmail.com',
+  'razanmart2026@gmail.com',
+] as const;
+
+export function isBootstrappedOwnerEmail(email: string | null | undefined): boolean {
+  if (!email) return false;
+  const clean = email.trim().toLowerCase();
+  return BOOTSTRAPPED_OWNER_EMAILS.some((e) => e.toLowerCase() === clean);
+}
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);

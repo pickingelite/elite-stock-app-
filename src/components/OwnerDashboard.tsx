@@ -80,6 +80,7 @@ import {
   verifySaltedPassword,
 } from '../utils/securityCrypto';
 import { SessionComparisonDataset } from './ComparisonTab';
+import { DashboardModal } from './DashboardModal';
 import { PermissionsMatrix } from './PermissionsMatrix';
 
 interface OwnerDashboardProps {
@@ -256,15 +257,21 @@ export function OwnerDashboard({
   const createPreStockInputRef = useRef<HTMLInputElement | null>(null);
   const editPreStockInputRef = useRef<HTMLInputElement | null>(null);
 
+  const [showCreateSessionModal, setShowCreateSessionModal] = useState(false);
+  const [showAddMemberModal, setShowAddMemberModal] = useState(false);
+  const [showAddInviteModal, setShowAddInviteModal] = useState(false);
+
   // Team PIN accounts state
   const [memberName, setMemberName] = useState('');
   const [memberPin, setMemberPin] = useState('');
   const [memberRole, setMemberRole] = useState<UserRole>('counter');
+  const [memberShelvesText, setMemberShelvesText] = useState('');
   const [memberPermissions, setMemberPermissions] = useState<UserPermissions>(() =>
     getDefaultPermissionsForRole('counter')
   );
   const [editingTeamId, setEditingTeamId] = useState<string | null>(null);
   const [editingTeamRole, setEditingTeamRole] = useState<UserRole>('counter');
+  const [editingTeamShelvesText, setEditingTeamShelvesText] = useState('');
   const [editingTeamPerms, setEditingTeamPerms] = useState<UserPermissions>(() =>
     getDefaultPermissionsForRole('counter')
   );
@@ -316,6 +323,22 @@ export function OwnerDashboard({
   // Categories state
   const [catNameAr, setCatNameAr] = useState('');
   const [catNameEn, setCatNameEn] = useState('');
+
+  useEffect(() => {
+    if (!cancelSessionTarget && !previewImageUrl) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (previewImageUrl) {
+        setPreviewImageUrl(null);
+      } else if (cancelSessionTarget && !isVerifyingCancel) {
+        setCancelSessionTarget(null);
+        setCancelPasswordInput('');
+        setCancelPasswordError('');
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [cancelSessionTarget, isVerifyingCancel, previewImageUrl]);
 
   const allowedSubTabs = useMemo<OwnerSubTab[]>(() => {
     const tabs: OwnerSubTab[] = [];
@@ -717,6 +740,7 @@ export function OwnerDashboard({
         canUploadExcel: false,
       },
     ]);
+    setShowCreateSessionModal(false);
   };
 
   const startEditingSession = (sess: StocktakeSession) => {
@@ -951,22 +975,37 @@ export function OwnerDashboard({
     setInvitePermissions(getDefaultPermissionsForRole(nextRole));
   };
 
+  const parseCommaShelves = (raw: string): string[] =>
+    Array.from(
+      new Set(
+        raw
+          .split(/[,،\n]+/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+      )
+    );
+
   const handleAddTeamMember = (e: FormEvent) => {
     e.preventDefault();
     if (!memberName.trim() || !memberPin.trim()) return;
+    const parsedShelves = parseCommaShelves(memberShelvesText);
     onSaveTeamAccount({
       id: `team_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
       name: memberName.trim(),
       pin: memberPin.trim(),
       role: memberRole,
       isActive: true,
+      locationMode: parsedShelves.length > 0 ? 'restricted' : 'unrestricted',
+      assignedShelves: parsedShelves,
       canUploadExcel: Boolean(memberPermissions.canUploadExcel),
       permissions: { ...memberPermissions },
       createdAt: Date.now(),
     });
     setMemberName('');
     setMemberPin('');
+    setMemberShelvesText('');
     setMemberPermissions(getDefaultPermissionsForRole(memberRole));
+    setShowAddMemberModal(false);
   };
 
   const handleSaveSecurityPasswordForm = async (e: FormEvent) => {
@@ -1076,6 +1115,7 @@ export function OwnerDashboard({
       setInviteName('');
       setInvitePassword('');
       setInvitePermissions(getDefaultPermissionsForRole(inviteRole));
+      setShowAddInviteModal(false);
     } catch {
       onNotify(
         locale === 'ar' ? 'تعذر حفظ الدعوة.' : 'Failed to save invite.',
@@ -1622,10 +1662,14 @@ export function OwnerDashboard({
             </section>
           )}
 
-          {/* Create Session Card */}
+          {/* Create Session Modal */}
           {ownerPerms.canManageSessions && (
-          <section className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-4 sm:p-5 space-y-4">
-            <h3 className="text-base font-extrabold">{ow.createSessionTitle}</h3>
+          <DashboardModal
+            isOpen={showCreateSessionModal}
+            title={ow.createSessionTitle}
+            maxWidthClass="max-w-4xl"
+            onClose={() => setShowCreateSessionModal(false)}
+          >
             <form onSubmit={handleCreateSessionSubmit} className="space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
@@ -2268,20 +2312,41 @@ export function OwnerDashboard({
                 )}
               </div>
 
-              <button
-                type="submit"
-                className="min-h-[46px] px-5 inline-flex items-center gap-2 rounded-xl bg-neutral-900 dark:bg-white text-white dark:text-neutral-950 hover:bg-[#F75D08] dark:hover:bg-[#F75D08] dark:hover:text-white text-sm font-extrabold cursor-pointer"
-              >
-                <Plus className="w-4 h-4" />
-                <span>{ow.createSessionBtn}</span>
-              </button>
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-neutral-200 dark:border-neutral-800">
+                <button
+                  type="button"
+                  onClick={() => setShowCreateSessionModal(false)}
+                  className="min-h-[44px] px-4 rounded-xl border border-neutral-300 dark:border-neutral-700 text-xs sm:text-sm font-bold text-neutral-700 dark:text-neutral-300 cursor-pointer"
+                >
+                  {ow.cancelAction}
+                </button>
+                <button
+                  type="submit"
+                  className="min-h-[44px] px-5 inline-flex items-center gap-2 rounded-xl bg-neutral-900 dark:bg-white text-white dark:text-neutral-950 hover:bg-[#F75D08] dark:hover:bg-[#F75D08] dark:hover:text-white text-sm font-extrabold cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>{ow.createSessionBtn}</span>
+                </button>
+              </div>
             </form>
-          </section>
+          </DashboardModal>
           )}
 
           {/* Active & Archived Sessions */}
           <section className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-4 sm:p-5 space-y-4">
-            <h3 className="text-base font-extrabold">{ow.activeSessionsTitle}</h3>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-base font-extrabold">{ow.activeSessionsTitle}</h3>
+              {ownerPerms.canManageSessions && (
+                <button
+                  type="button"
+                  onClick={() => setShowCreateSessionModal(true)}
+                  className="min-h-[40px] px-4 inline-flex items-center gap-1.5 rounded-xl bg-[#F75D08] hover:bg-[#e15306] text-white text-xs sm:text-sm font-extrabold cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" aria-hidden="true" />
+                  <span>{ow.createSessionTitle}</span>
+                </button>
+              )}
+            </div>
             <div className="space-y-2.5">
               {activeSessions.map((sess) => {
                 const isCurrent = activeSession?.id === sess.id;
@@ -2574,7 +2639,13 @@ export function OwnerDashboard({
                         editSessMergedSystemItems.length > 0;
 
                       return (
-                      <div className="pt-3 border-t border-neutral-200 dark:border-neutral-800 space-y-3">
+                      <DashboardModal
+                        isOpen={isEditing}
+                        title={`${ow.editSessionBtn} — ${sess.clientName}`}
+                        maxWidthClass="max-w-4xl"
+                        onClose={() => setEditingSessionId(null)}
+                      >
+                      <div className="space-y-3">
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                           <div>
                             <label className="block text-xs font-bold mb-1">
@@ -3170,7 +3241,14 @@ export function OwnerDashboard({
                           )}
                         </div>
 
-                        <div className="flex flex-wrap items-center gap-2">
+                        <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-neutral-200 dark:border-neutral-800">
+                          <button
+                            type="button"
+                            onClick={() => setEditingSessionId(null)}
+                            className="min-h-[38px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 text-xs font-semibold cursor-pointer"
+                          >
+                            {ow.cancelAction}
+                          </button>
                           <button
                             type="button"
                             onClick={() => handleSaveSessionEdit(sess)}
@@ -3179,15 +3257,9 @@ export function OwnerDashboard({
                             <Save className="w-3.5 h-3.5" />
                             <span>{ow.saveSessionChangesBtn}</span>
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => setEditingSessionId(null)}
-                            className="min-h-[38px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 text-xs font-semibold cursor-pointer"
-                          >
-                            {ow.cancelAction}
-                          </button>
                         </div>
                       </div>
+                      </DashboardModal>
                       );
                     })()}
                   </div>
@@ -3253,54 +3325,98 @@ export function OwnerDashboard({
         <div className="space-y-5">
           {/* PIN Team Accounts */}
           <section className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-4 sm:p-5 space-y-4">
-            <div>
-              <h3 className="text-base font-extrabold">{ow.teamPinTitle}</h3>
-              <p className="text-xs text-neutral-500">{ow.teamPinSubtitle}</p>
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h3 className="text-base font-extrabold">{ow.teamPinTitle}</h3>
+                <p className="text-xs text-neutral-500">{ow.teamPinSubtitle}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowAddMemberModal(true)}
+                className="min-h-[40px] px-4 inline-flex items-center gap-1.5 rounded-xl bg-[#F75D08] hover:bg-[#e15306] text-white font-extrabold text-xs sm:text-sm cursor-pointer"
+              >
+                <Plus className="w-4 h-4" aria-hidden="true" />
+                <span>{ow.addMemberBtn}</span>
+              </button>
             </div>
 
-            <form onSubmit={handleAddTeamMember} className="space-y-3">
-              <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
-                <input
-                  type="text"
-                  value={memberName}
-                  onChange={(e) => setMemberName(e.target.value)}
-                  placeholder={ow.memberNamePlaceholder}
-                  required
-                  className="min-h-[44px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-sm"
-                />
-                <input
-                  type="text"
-                  dir="ltr"
-                  value={memberPin}
-                  onChange={(e) => setMemberPin(e.target.value)}
-                  placeholder={ow.memberPinPlaceholder}
-                  required
-                  className="min-h-[44px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-sm font-mono"
-                />
-                <select
-                  value={memberRole}
-                  onChange={(e) => handleMemberRoleSelectChange(e.target.value as UserRole)}
-                  className="min-h-[44px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-sm font-bold"
-                >
-                  <option value="counter">{strings.roles.counter}</option>
-                  <option value="viewer">{strings.roles.viewer}</option>
-                  <option value="supervisor">{strings.roles.supervisor}</option>
-                  <option value="owner">{strings.roles.owner}</option>
-                </select>
-                <button
-                  type="submit"
-                  className="min-h-[44px] px-4 rounded-xl bg-[#F75D08] text-white font-bold text-sm cursor-pointer"
-                >
-                  {ow.addMemberBtn}
-                </button>
-              </div>
+            <DashboardModal
+              isOpen={showAddMemberModal}
+              title={ow.addMemberBtn}
+              subtitle={ow.teamPinSubtitle}
+              maxWidthClass="max-w-3xl"
+              onClose={() => setShowAddMemberModal(false)}
+            >
+              <form onSubmit={handleAddTeamMember} className="space-y-3.5">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <input
+                    type="text"
+                    value={memberName}
+                    onChange={(e) => setMemberName(e.target.value)}
+                    placeholder={ow.memberNamePlaceholder}
+                    required
+                    className="min-h-[44px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-sm"
+                  />
+                  <input
+                    type="text"
+                    dir="ltr"
+                    value={memberPin}
+                    onChange={(e) => setMemberPin(e.target.value)}
+                    placeholder={ow.memberPinPlaceholder}
+                    required
+                    className="min-h-[44px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-sm font-mono"
+                  />
+                  <select
+                    value={memberRole}
+                    onChange={(e) => handleMemberRoleSelectChange(e.target.value as UserRole)}
+                    className="min-h-[44px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-sm font-bold"
+                  >
+                    <option value="counter">{strings.roles.counter}</option>
+                    <option value="viewer">{strings.roles.viewer}</option>
+                    <option value="supervisor">{strings.roles.supervisor}</option>
+                    <option value="owner">{strings.roles.owner}</option>
+                  </select>
+                </div>
 
-              <PermissionsMatrix
-                strings={strings}
-                value={memberPermissions}
-                onChange={setMemberPermissions}
-              />
-            </form>
+                <div>
+                  <label className="block text-xs font-bold text-neutral-600 dark:text-neutral-300 mb-1">
+                    {locale === 'ar'
+                      ? 'الرفوف / المواقع المخصصة (اختياري، افصل بينها بفاصلة مثل: A1, B2, T3B)'
+                      : 'Assigned Shelves / Bins (optional, comma-separated e.g. A1, B2, T3B)'}
+                  </label>
+                  <input
+                    type="text"
+                    dir="ltr"
+                    value={memberShelvesText}
+                    onChange={(e) => setMemberShelvesText(e.target.value)}
+                    placeholder="B1, T3B, SERENG"
+                    className="w-full min-h-[40px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-xs sm:text-sm font-mono"
+                  />
+                </div>
+
+                <PermissionsMatrix
+                  strings={strings}
+                  value={memberPermissions}
+                  onChange={setMemberPermissions}
+                />
+
+                <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-neutral-200 dark:border-neutral-800">
+                  <button
+                    type="button"
+                    onClick={() => setShowAddMemberModal(false)}
+                    className="min-h-[42px] px-4 rounded-xl border border-neutral-300 dark:border-neutral-700 text-xs sm:text-sm font-bold cursor-pointer"
+                  >
+                    {ow.cancelAction}
+                  </button>
+                  <button
+                    type="submit"
+                    className="min-h-[42px] px-5 rounded-xl bg-[#F75D08] hover:bg-[#e15306] text-white font-extrabold text-sm cursor-pointer"
+                  >
+                    {ow.addMemberBtn}
+                  </button>
+                </div>
+              </form>
+            </DashboardModal>
 
             <div className="space-y-2.5">
               {teamAccounts.map((acc) => {
@@ -3344,6 +3460,7 @@ export function OwnerDashboard({
                             } else {
                               setEditingTeamId(acc.id);
                               setEditingTeamRole(acc.role);
+                              setEditingTeamShelvesText((acc.assignedShelves || []).join(', '));
                               setEditingTeamPerms(resolveUserPermissions(acc));
                             }
                           }}
@@ -3378,66 +3495,95 @@ export function OwnerDashboard({
                     </div>
 
                     {isEditingPerms && (
-                      <div className="pt-2 border-t border-neutral-200 dark:border-neutral-800 space-y-3">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <label className="text-xs font-bold text-neutral-600 dark:text-neutral-300">
-                            {ow.memberRoleLabel}:
-                          </label>
-                          <select
-                            value={editingTeamRole}
-                            onChange={(e) => {
-                              const nextRole = e.target.value as UserRole;
-                              setEditingTeamRole(nextRole);
-                              setEditingTeamPerms(getDefaultPermissionsForRole(nextRole));
-                            }}
-                            className="min-h-[38px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-xs font-bold"
-                          >
-                            <option value="counter">{strings.roles.counter}</option>
-                            <option value="viewer">{strings.roles.viewer}</option>
-                            <option value="supervisor">{strings.roles.supervisor}</option>
-                            <option value="owner">{strings.roles.owner}</option>
-                          </select>
-                        </div>
+                      <DashboardModal
+                        isOpen={isEditingPerms}
+                        title={`${ow.editPermissionsBtn} — ${acc.name}`}
+                        subtitle={`PIN: ${acc.pin}`}
+                        maxWidthClass="max-w-3xl"
+                        onClose={() => setEditingTeamId(null)}
+                      >
+                        <div className="space-y-3.5">
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            <div>
+                              <label className="block text-xs font-bold text-neutral-600 dark:text-neutral-300 mb-1">
+                                {ow.memberRoleLabel}
+                              </label>
+                              <select
+                                value={editingTeamRole}
+                                onChange={(e) => {
+                                  const nextRole = e.target.value as UserRole;
+                                  setEditingTeamRole(nextRole);
+                                  setEditingTeamPerms(getDefaultPermissionsForRole(nextRole));
+                                }}
+                                className="w-full min-h-[40px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-xs font-bold"
+                              >
+                                <option value="counter">{strings.roles.counter}</option>
+                                <option value="viewer">{strings.roles.viewer}</option>
+                                <option value="supervisor">{strings.roles.supervisor}</option>
+                                <option value="owner">{strings.roles.owner}</option>
+                              </select>
+                            </div>
 
-                        <PermissionsMatrix
-                          strings={strings}
-                          value={editingTeamPerms}
-                          onChange={setEditingTeamPerms}
-                          compact
-                        />
+                            <div>
+                              <label className="block text-xs font-bold text-neutral-600 dark:text-neutral-300 mb-1">
+                                {locale === 'ar'
+                                  ? 'الرفوف / المواقع المخصصة (افصل بفاصلة)'
+                                  : 'Assigned Shelves / Bins (comma-separated)'}
+                              </label>
+                              <input
+                                type="text"
+                                dir="ltr"
+                                value={editingTeamShelvesText}
+                                onChange={(e) => setEditingTeamShelvesText(e.target.value)}
+                                placeholder="B1, T3B, SERENG"
+                                className="w-full min-h-[40px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-xs font-mono"
+                              />
+                            </div>
+                          </div>
 
-                        <div className="flex flex-wrap items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              onSaveTeamAccount({
-                                ...acc,
-                                role: editingTeamRole,
-                                canUploadExcel: Boolean(editingTeamPerms.canUploadExcel),
-                                permissions: { ...editingTeamPerms },
-                              });
-                              setEditingTeamId(null);
-                              onNotify(
-                                locale === 'ar'
-                                  ? `تم حفظ صلاحيات ${acc.name}`
-                                  : `Saved permissions for ${acc.name}`,
-                                'success'
-                              );
-                            }}
-                            className="min-h-[38px] px-4 inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold cursor-pointer"
-                          >
-                            <Save className="w-3.5 h-3.5" aria-hidden="true" />
-                            <span>{ow.savePermissionsBtn}</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setEditingTeamId(null)}
-                            className="min-h-[38px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 text-xs font-semibold cursor-pointer"
-                          >
-                            {ow.cancelAction}
-                          </button>
+                          <PermissionsMatrix
+                            strings={strings}
+                            value={editingTeamPerms}
+                            onChange={setEditingTeamPerms}
+                            compact
+                          />
+
+                          <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-neutral-200 dark:border-neutral-800">
+                            <button
+                              type="button"
+                              onClick={() => setEditingTeamId(null)}
+                              className="min-h-[38px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 text-xs font-semibold cursor-pointer"
+                            >
+                              {ow.cancelAction}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const parsedShelves = parseCommaShelves(editingTeamShelvesText);
+                                onSaveTeamAccount({
+                                  ...acc,
+                                  role: editingTeamRole,
+                                  locationMode: parsedShelves.length > 0 ? 'restricted' : 'unrestricted',
+                                  assignedShelves: parsedShelves,
+                                  canUploadExcel: Boolean(editingTeamPerms.canUploadExcel),
+                                  permissions: { ...editingTeamPerms },
+                                });
+                                setEditingTeamId(null);
+                                onNotify(
+                                  locale === 'ar'
+                                    ? `تم حفظ صلاحيات ${acc.name}`
+                                    : `Saved permissions for ${acc.name}`,
+                                  'success'
+                                );
+                              }}
+                              className="min-h-[38px] px-4 inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold cursor-pointer"
+                            >
+                              <Save className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span>{ow.savePermissionsBtn}</span>
+                            </button>
+                          </div>
                         </div>
-                      </div>
+                      </DashboardModal>
                     )}
                   </div>
                 );
@@ -3447,98 +3593,123 @@ export function OwnerDashboard({
 
           {/* Email Invites + Password Eye Toggle + Reset Password + Granular Permissions */}
           <section className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-4 sm:p-5 space-y-4">
-            <div>
-              <h3 className="text-base font-extrabold flex items-center gap-2">
-                <Shield className="w-4 h-4 text-[#F75D08]" />
-                <span>{ow.invitesTitle}</span>
-              </h3>
-              <p className="text-xs text-neutral-500 mt-0.5">{ow.invitesSubtitle}</p>
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h3 className="text-base font-extrabold flex items-center gap-2">
+                  <Shield className="w-4 h-4 text-[#F75D08]" />
+                  <span>{ow.invitesTitle}</span>
+                </h3>
+                <p className="text-xs text-neutral-500 mt-0.5">{ow.invitesSubtitle}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowAddInviteModal(true)}
+                className="min-h-[40px] px-4 inline-flex items-center gap-1.5 rounded-xl bg-neutral-900 dark:bg-white text-white dark:text-neutral-950 hover:bg-[#F75D08] dark:hover:bg-[#F75D08] dark:hover:text-white font-extrabold text-xs sm:text-sm cursor-pointer"
+              >
+                <Plus className="w-4 h-4" aria-hidden="true" />
+                <span>{ow.addInviteBtn}</span>
+              </button>
             </div>
 
-            <form onSubmit={handleAddInviteSubmit} className="space-y-3">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-bold mb-1">{ow.inviteEmailLabel}</label>
-                  <input
-                    type="email"
-                    dir="ltr"
-                    value={inviteEmail}
-                    onChange={(e) => setInviteEmail(e.target.value)}
-                    placeholder={ow.inviteEmailPlaceholder}
-                    required
-                    className="w-full min-h-[44px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-sm"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-bold mb-1">{ow.inviteNameLabel}</label>
-                  <input
-                    type="text"
-                    value={inviteName}
-                    onChange={(e) => setInviteName(e.target.value)}
-                    placeholder={ow.inviteNamePlaceholder}
-                    className="w-full min-h-[44px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-sm"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-bold mb-1">{ow.invitePasswordLabel}</label>
-                  <div className="relative">
+            <DashboardModal
+              isOpen={showAddInviteModal}
+              title={ow.addInviteBtn}
+              subtitle={ow.invitesSubtitle}
+              maxWidthClass="max-w-3xl"
+              onClose={() => setShowAddInviteModal(false)}
+            >
+              <form onSubmit={handleAddInviteSubmit} className="space-y-3.5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-bold mb-1">{ow.inviteEmailLabel}</label>
                     <input
-                      type={showInvitePassword ? 'text' : 'password'}
+                      type="email"
                       dir="ltr"
-                      minLength={6}
-                      value={invitePassword}
-                      onChange={(e) => setInvitePassword(e.target.value)}
-                      placeholder={ow.invitePasswordPlaceholder}
-                      className="w-full min-h-[44px] ps-3 pe-10 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-sm focus:outline-none focus:border-[#F75D08]"
+                      value={inviteEmail}
+                      onChange={(e) => setInviteEmail(e.target.value)}
+                      placeholder={ow.inviteEmailPlaceholder}
+                      required
+                      className="w-full min-h-[44px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-sm"
                     />
-                    <button
-                      type="button"
-                      onClick={() => setShowInvitePassword((v) => !v)}
-                      aria-label={
-                        showInvitePassword
-                          ? strings.login.hidePasswordAria
-                          : strings.login.showPasswordAria
-                      }
-                      className="absolute inset-y-0 end-1 my-auto w-9 h-9 flex items-center justify-center text-neutral-400 hover:text-neutral-700 cursor-pointer"
-                    >
-                      {showInvitePassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
                   </div>
-                  <p className="text-[11px] text-neutral-500 mt-1">{ow.inviteEmailPasswordHint}</p>
+
+                  <div>
+                    <label className="block text-xs font-bold mb-1">{ow.inviteNameLabel}</label>
+                    <input
+                      type="text"
+                      value={inviteName}
+                      onChange={(e) => setInviteName(e.target.value)}
+                      placeholder={ow.inviteNamePlaceholder}
+                      className="w-full min-h-[44px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-sm"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-bold mb-1">{ow.invitePasswordLabel}</label>
+                    <div className="relative">
+                      <input
+                        type={showInvitePassword ? 'text' : 'password'}
+                        dir="ltr"
+                        minLength={6}
+                        value={invitePassword}
+                        onChange={(e) => setInvitePassword(e.target.value)}
+                        placeholder={ow.invitePasswordPlaceholder}
+                        className="w-full min-h-[44px] ps-3 pe-10 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-sm focus:outline-none focus:border-[#F75D08]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowInvitePassword((v) => !v)}
+                        aria-label={
+                          showInvitePassword
+                            ? strings.login.hidePasswordAria
+                            : strings.login.showPasswordAria
+                        }
+                        className="absolute inset-y-0 end-1 my-auto w-9 h-9 flex items-center justify-center text-neutral-400 hover:text-neutral-700 cursor-pointer"
+                      >
+                        {showInvitePassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                    <p className="text-[11px] text-neutral-500 mt-1">{ow.inviteEmailPasswordHint}</p>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-bold mb-1">{ow.memberRoleLabel}</label>
+                    <select
+                      value={inviteRole}
+                      onChange={(e) => handleInviteRoleSelectChange(e.target.value as UserRole)}
+                      className="w-full min-h-[44px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-sm font-bold"
+                    >
+                      <option value="owner">{strings.roles.owner}</option>
+                      <option value="supervisor">{strings.roles.supervisor}</option>
+                      <option value="viewer">{strings.roles.viewer}</option>
+                      <option value="counter">{strings.roles.counter}</option>
+                    </select>
+                  </div>
                 </div>
 
-                <div>
-                  <label className="block text-xs font-bold mb-1">{ow.memberRoleLabel}</label>
-                  <select
-                    value={inviteRole}
-                    onChange={(e) => handleInviteRoleSelectChange(e.target.value as UserRole)}
-                    className="w-full min-h-[44px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-sm font-bold"
+                <PermissionsMatrix
+                  strings={strings}
+                  value={invitePermissions}
+                  onChange={setInvitePermissions}
+                />
+
+                <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-neutral-200 dark:border-neutral-800">
+                  <button
+                    type="button"
+                    onClick={() => setShowAddInviteModal(false)}
+                    className="min-h-[42px] px-4 rounded-xl border border-neutral-300 dark:border-neutral-700 text-xs sm:text-sm font-bold cursor-pointer"
                   >
-                    <option value="owner">{strings.roles.owner}</option>
-                    <option value="supervisor">{strings.roles.supervisor}</option>
-                    <option value="viewer">{strings.roles.viewer}</option>
-                    <option value="counter">{strings.roles.counter}</option>
-                  </select>
+                    {ow.cancelAction}
+                  </button>
+                  <button
+                    type="submit"
+                    className="min-h-[42px] px-5 rounded-xl bg-neutral-900 dark:bg-white text-white dark:text-neutral-950 hover:bg-[#F75D08] dark:hover:bg-[#F75D08] dark:hover:text-white font-extrabold text-sm cursor-pointer"
+                  >
+                    {ow.addInviteBtn}
+                  </button>
                 </div>
-              </div>
-
-              <PermissionsMatrix
-                strings={strings}
-                value={invitePermissions}
-                onChange={setInvitePermissions}
-              />
-
-              <div>
-                <button
-                  type="submit"
-                  className="min-h-[44px] px-5 rounded-xl bg-neutral-900 dark:bg-white text-white dark:text-neutral-950 font-extrabold text-sm cursor-pointer"
-                >
-                  {ow.addInviteBtn}
-                </button>
-              </div>
-            </form>
+              </form>
+            </DashboardModal>
 
             <div className="space-y-2.5">
               {ownerInvites.map((inv) => {
@@ -3615,68 +3786,76 @@ export function OwnerDashboard({
                     </div>
 
                     {isEditingInv && (
-                      <div className="pt-2 border-t border-neutral-200 dark:border-neutral-800 space-y-3">
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                          <div>
-                            <label className="block text-xs font-bold mb-1">
-                              {ow.memberRoleLabel}
-                            </label>
-                            <select
-                              value={editingInviteRole}
-                              onChange={(e) => {
-                                const nextRole = e.target.value as UserRole;
-                                setEditingInviteRole(nextRole);
-                                setEditingInvitePerms(getDefaultPermissionsForRole(nextRole));
-                              }}
-                              className="w-full min-h-[40px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-xs font-bold"
+                      <DashboardModal
+                        isOpen={isEditingInv}
+                        title={`${ow.editPermissionsBtn} — ${inv.displayName}`}
+                        subtitle={inv.email}
+                        maxWidthClass="max-w-3xl"
+                        onClose={() => setEditingInviteId(null)}
+                      >
+                        <div className="space-y-3.5">
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            <div>
+                              <label className="block text-xs font-bold mb-1">
+                                {ow.memberRoleLabel}
+                              </label>
+                              <select
+                                value={editingInviteRole}
+                                onChange={(e) => {
+                                  const nextRole = e.target.value as UserRole;
+                                  setEditingInviteRole(nextRole);
+                                  setEditingInvitePerms(getDefaultPermissionsForRole(nextRole));
+                                }}
+                                className="w-full min-h-[40px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-xs font-bold"
+                              >
+                                <option value="owner">{strings.roles.owner}</option>
+                                <option value="supervisor">{strings.roles.supervisor}</option>
+                                <option value="viewer">{strings.roles.viewer}</option>
+                                <option value="counter">{strings.roles.counter}</option>
+                              </select>
+                            </div>
+
+                            <div>
+                              <label className="block text-xs font-bold mb-1">
+                                {ow.invitePasswordLabel}
+                              </label>
+                              <input
+                                type="password"
+                                dir="ltr"
+                                value={editingInvitePassword}
+                                onChange={(e) => setEditingInvitePassword(e.target.value)}
+                                placeholder={ow.invitePasswordPlaceholder}
+                                className="w-full min-h-[40px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-xs focus:outline-none focus:border-[#F75D08]"
+                              />
+                            </div>
+                          </div>
+
+                          <PermissionsMatrix
+                            strings={strings}
+                            value={editingInvitePerms}
+                            onChange={setEditingInvitePerms}
+                            compact
+                          />
+
+                          <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-neutral-200 dark:border-neutral-800">
+                            <button
+                              type="button"
+                              onClick={() => setEditingInviteId(null)}
+                              className="min-h-[38px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 text-xs font-semibold cursor-pointer"
                             >
-                              <option value="owner">{strings.roles.owner}</option>
-                              <option value="supervisor">{strings.roles.supervisor}</option>
-                              <option value="viewer">{strings.roles.viewer}</option>
-                              <option value="counter">{strings.roles.counter}</option>
-                            </select>
-                          </div>
-
-                          <div>
-                            <label className="block text-xs font-bold mb-1">
-                              {ow.invitePasswordLabel}
-                            </label>
-                            <input
-                              type="password"
-                              dir="ltr"
-                              value={editingInvitePassword}
-                              onChange={(e) => setEditingInvitePassword(e.target.value)}
-                              placeholder={ow.invitePasswordPlaceholder}
-                              className="w-full min-h-[40px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-xs focus:outline-none focus:border-[#F75D08]"
-                            />
+                              {ow.cancelAction}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleSaveInvitePermissionsEdit(inv)}
+                              className="min-h-[38px] px-4 inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold cursor-pointer"
+                            >
+                              <Save className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span>{ow.savePermissionsBtn}</span>
+                            </button>
                           </div>
                         </div>
-
-                        <PermissionsMatrix
-                          strings={strings}
-                          value={editingInvitePerms}
-                          onChange={setEditingInvitePerms}
-                          compact
-                        />
-
-                        <div className="flex flex-wrap items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => void handleSaveInvitePermissionsEdit(inv)}
-                            className="min-h-[38px] px-4 inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold cursor-pointer"
-                          >
-                            <Save className="w-3.5 h-3.5" aria-hidden="true" />
-                            <span>{ow.savePermissionsBtn}</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setEditingInviteId(null)}
-                            className="min-h-[38px] px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 text-xs font-semibold cursor-pointer"
-                          >
-                            {ow.cancelAction}
-                          </button>
-                        </div>
-                      </div>
+                      </DashboardModal>
                     )}
                   </div>
                 );
@@ -4193,9 +4372,17 @@ export function OwnerDashboard({
           role="dialog"
           aria-modal="true"
           aria-labelledby="cancel-session-modal-title"
+          onClick={() => {
+            if (!isVerifyingCancel) {
+              setCancelSessionTarget(null);
+              setCancelPasswordInput('');
+              setCancelPasswordError('');
+            }
+          }}
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-xs p-4"
         >
           <form
+            onClick={(e) => e.stopPropagation()}
             onSubmit={(e) => void handleConfirmCancelSession(e)}
             className="w-full max-w-md rounded-2xl border border-rose-300 dark:border-rose-800 bg-white dark:bg-neutral-900 p-5 space-y-4 shadow-xl"
           >

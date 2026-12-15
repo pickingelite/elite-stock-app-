@@ -105,8 +105,8 @@ function detectSystemStockColumns(rawRow: unknown[]) {
   const headers = rawRow.map(normalizeHeaderCell);
 
   const barcodeCol = findBestHeaderIndex(headers, [
-    (h) => /^(الباركود|باركود|barcode|ean|upc|sku)$/.test(h),
-    (h) => /باركود|الباركود|barcode|ean|upc|sku/.test(h),
+    (h) => /^(الباركود|باركود|barcode|barcod|batch barcod|batch barcode|ean|upc|sku)$/.test(h),
+    (h) => /باركود|الباركود|barcod|barcode|ean|upc|sku/.test(h),
     (h) => /رقم الصنف|كود الصنف|رمز الصنف|item code|product code|كود|رمز|code/.test(h),
   ]);
 
@@ -124,10 +124,11 @@ function detectSystemStockColumns(rawRow: unknown[]) {
   ]);
 
   const shelfCol = findBestHeaderIndex(headers, [
+    (h) => !isImageHeaderCell(h) && /^(bin|shelf|rack|aisle|الرف|رف|الموقع|موقع)$/.test(h),
     (h) => !isImageHeaderCell(h) && /الموقع|الرف|موقع|رف/.test(h),
     (h) =>
       !isImageHeaderCell(h) &&
-      /location|loc|shelf|aisle|rack|bin|warehouse|مكان|ممر|مستودع/.test(h),
+      /bin|shelf|aisle|rack|location|loc|warehouse|مكان|ممر|مستودع/.test(h),
   ]);
 
   const categoryCol = findBestHeaderIndex(headers, [
@@ -155,7 +156,7 @@ function detectSystemStockColumns(rawRow: unknown[]) {
       !isStoreHeaderCell(h) &&
       !isUserHeaderCell(h) &&
       !isImageHeaderCell(h) &&
-      /كميه النظام|كميه نظام|الكميه السابقه|كميه سابقه|رصيد النظام|الرصيد السابق|مخزون النظام|الكميه الدفتريه|كميه دفتريه|رصيد دفتري|قبل الجرد|جرد النظام|system qty|system quantity|systemqty|systemquantity|sys qty|sysqty|prev qty|previous qty|system stock|book qty|opening stock|opening qty|expected qty/.test(
+      /كميه النظام|كميه نظام|الكميه السابقه|كميه سابقه|رصيد النظام|الرصيد السابق|مخزون النظام|الكميه الدفتريه|كميه دفتريه|رصيد دفتري|قبل الجرد|جرد النظام|system qty|system quantity|systemqty|systemquantity|sys qty|sysqty|all qty|all quantity|prev qty|previous qty|system stock|book qty|opening stock|opening qty|expected qty/.test(
         h
       ),
     (h) =>
@@ -379,42 +380,68 @@ export async function parseCatalogExcel(file: File): Promise<CatalogItem[]> {
   const rows = await parseSpreadsheetFile(file);
   if (rows.length === 0) return [];
 
-  const firstRow = rows[0];
-  const headers = firstRow.map(normalizeHeaderCell);
-
   const isStoreHeader = (h: string) => /محل|عميل|store|client/.test(h);
 
-  const barcodeCol = headers.findIndex((h) =>
-    /barcode|sku|code|ean|upc|باركود|الباركود|رمز|كود/.test(h)
-  );
-  const nameArCol = headers.findIndex(
-    (h) =>
-      !isStoreHeader(h) &&
-      /namear|arabic|عربي|اسم الصنف بالعربي|الاسم بالعربي/.test(h)
-  );
-  const nameEnCol = headers.findIndex(
-    (h) =>
-      !isStoreHeader(h) &&
-      /nameen|english|انجليزي|إنجليزي|الاسم بالانجليزي/.test(h)
-  );
-  const genericNameCol = headers.findIndex(
-    (h) =>
-      !isStoreHeader(h) &&
-      !isImageHeaderCell(h) &&
-      /name|item|product|title|اسم الصنف|اسم|الصنف|المنتج/.test(h)
-  );
-  const categoryCol = headers.findIndex(
-    (h) => !isImageHeaderCell(h) && /category|cat|group|تصنيف|التصنيف|فئه|الفئه/.test(h)
-  );
-  const shelfCol = headers.findIndex(
-    (h) =>
-      !isImageHeaderCell(h) &&
-      /location|loc|shelf|aisle|rack|bin|الموقع|موقع|الرف|رف|مكان/.test(h)
-  );
-  const imageCol = headers.findIndex((h) => isImageHeaderCell(h));
+  const detectCatalogHeaderRow = (rawRow: unknown[]) => {
+    const hList = rawRow.map(normalizeHeaderCell);
+    const bCol = hList.findIndex((h) =>
+      /barcod|barcode|sku|code|ean|upc|باركود|الباركود|رمز|كود/.test(h)
+    );
+    const nArCol = hList.findIndex(
+      (h) =>
+        !isStoreHeader(h) &&
+        /namear|arabic|عربي|اسم الصنف بالعربي|الاسم بالعربي/.test(h)
+    );
+    const nEnCol = hList.findIndex(
+      (h) =>
+        !isStoreHeader(h) &&
+        /nameen|english|انجليزي|إنجليزي|الاسم بالانجليزي/.test(h)
+    );
+    const gNameCol = hList.findIndex(
+      (h) =>
+        !isStoreHeader(h) &&
+        !isImageHeaderCell(h) &&
+        /name|item|product|title|description|اسم الصنف|اسم|الصنف|المنتج|الوصف/.test(h)
+    );
+    const catCol = hList.findIndex(
+      (h) => !isImageHeaderCell(h) && /category|cat|group|تصنيف|التصنيف|فئه|الفئه/.test(h)
+    );
+    const shCol = findBestHeaderIndex(hList, [
+      (h) => !isImageHeaderCell(h) && /^(bin|shelf|rack|aisle|الرف|رف|الموقع|موقع)$/.test(h),
+      (h) =>
+        !isImageHeaderCell(h) &&
+        /bin|shelf|aisle|rack|location|loc|الموقع|موقع|الرف|رف|مكان/.test(h),
+    ]);
+    const imgCol = hList.findIndex((h) => isImageHeaderCell(h));
+    const score =
+      (bCol !== -1 ? 3 : 0) +
+      (nArCol !== -1 || nEnCol !== -1 || gNameCol !== -1 ? 2 : 0) +
+      (shCol !== -1 ? 1 : 0) +
+      (catCol !== -1 ? 1 : 0);
+    return { bCol, nArCol, nEnCol, gNameCol, catCol, shCol, imgCol, score };
+  };
+
+  let headerIdx = 0;
+  let best = detectCatalogHeaderRow(rows[0]);
+  const maxScan = Math.min(10, rows.length);
+  for (let r = 1; r < maxScan; r += 1) {
+    const cand = detectCatalogHeaderRow(rows[r]);
+    if (cand.score > best.score) {
+      best = cand;
+      headerIdx = r;
+    }
+  }
+
+  const barcodeCol = best.bCol;
+  const nameArCol = best.nArCol;
+  const nameEnCol = best.nEnCol;
+  const genericNameCol = best.gNameCol;
+  const categoryCol = best.catCol;
+  const shelfCol = best.shCol;
+  const imageCol = best.imgCol;
 
   const hasHeader = barcodeCol !== -1 || nameArCol !== -1 || genericNameCol !== -1;
-  const startIdx = hasHeader ? 1 : 0;
+  const startIdx = hasHeader ? headerIdx + 1 : 0;
   const rBarcode = barcodeCol !== -1 ? barcodeCol : 0;
   const rNameAr = nameArCol !== -1 ? nameArCol : genericNameCol !== -1 ? genericNameCol : 1;
   const rNameEn = nameEnCol !== -1 ? nameEnCol : genericNameCol !== -1 ? genericNameCol : 1;

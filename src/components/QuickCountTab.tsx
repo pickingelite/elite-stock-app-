@@ -269,6 +269,51 @@ export function QuickCountTab({
     lastCompletedAt !== null &&
     latestExcelUploadedAt <= lastCompletedAt;
 
+  // Auto-focus barcode input for rapid external scanner / one-handed mobile entry
+  useEffect(() => {
+    if (
+      !activeSession ||
+      isArchived ||
+      isAwaitingNewExcel ||
+      !canCount ||
+      lookup.mode !== 'idle' ||
+      cameraOpen ||
+      showCompleteConfirmModal ||
+      Boolean(duplicateCandidate) ||
+      Boolean(previewImageUrl)
+    ) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      barcodeInputRef.current?.focus();
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [
+    activeSession,
+    isArchived,
+    isAwaitingNewExcel,
+    canCount,
+    lookup.mode,
+    cameraOpen,
+    showCompleteConfirmModal,
+    duplicateCandidate,
+    previewImageUrl,
+  ]);
+
+  useEffect(() => {
+    if (!showCompleteConfirmModal && !previewImageUrl) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (previewImageUrl) setPreviewImageUrl(null);
+        else if (showCompleteConfirmModal && !isSubmittingStocktake) {
+          setShowCompleteConfirmModal(false);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showCompleteConfirmModal, isSubmittingStocktake, previewImageUrl]);
+
   const [selectedAssignedShelf, setSelectedAssignedShelf] = useState<string>('');
 
   useEffect(() => {
@@ -1864,6 +1909,28 @@ export function QuickCountTab({
   ]);
 
   if (!activeSession) {
+    const hasCompletedAssigned =
+      isCounter &&
+      allSessions.some(
+        (s) =>
+          s.completedByUserMap &&
+          Number(s.completedByUserMap[currentUser.id] || 0) > 0
+      );
+    if (hasCompletedAssigned) {
+      return (
+        <div className="rounded-2xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 p-8 text-center space-y-3">
+          <div className="w-12 h-12 rounded-2xl bg-emerald-600 text-white inline-flex items-center justify-center mx-auto">
+            <CheckCircle2 className="w-6 h-6" aria-hidden="true" />
+          </div>
+          <h2 className="text-lg font-extrabold text-emerald-950 dark:text-emerald-100">
+            {qc.awaitingNewExcelTitle}
+          </h2>
+          <p className="text-sm text-emerald-900/80 dark:text-emerald-200/80 max-w-md mx-auto">
+            {qc.awaitingNewExcelBody}
+          </p>
+        </div>
+      );
+    }
     return (
       <div className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-8 text-center space-y-2">
         <h2 className="text-lg font-extrabold text-neutral-900 dark:text-white">
@@ -2111,27 +2178,30 @@ export function QuickCountTab({
                 unlockAudio();
                 setCameraOpen(true);
               }}
-              className="sm:w-auto min-h-[60px] px-5 rounded-2xl bg-[#F75D08] hover:bg-[#e15306] text-white font-extrabold text-sm sm:text-base inline-flex items-center justify-center gap-2 transition-colors cursor-pointer shrink-0 shadow-xs"
+              className="sm:w-auto min-h-[64px] px-5 rounded-2xl bg-[#F75D08] hover:bg-[#e15306] text-white font-extrabold text-base inline-flex items-center justify-center gap-2 transition-colors cursor-pointer shrink-0 shadow-xs"
             >
-              <Camera className="w-5 h-5" aria-hidden="true" />
+              <Camera className="w-6 h-6" aria-hidden="true" />
               <span>{strings.camera.openButton}</span>
             </button>
 
             <form onSubmit={handleBarcodeFormSubmit} className="flex-1 flex gap-2.5">
               <div className="relative flex-1">
                 <ScanBarcode
-                  className="w-6 h-6 text-[#F75D08] absolute top-1/2 -translate-y-1/2 start-3.5 pointer-events-none"
+                  className="w-7 h-7 text-[#F75D08] absolute top-1/2 -translate-y-1/2 start-3.5 pointer-events-none"
                   aria-hidden="true"
                 />
                 <input
                   ref={barcodeInputRef}
                   type="text"
                   dir="ltr"
+                  autoFocus
+                  inputMode="text"
+                  enterKeyHint="search"
                   value={barcodeInput}
                   onChange={(e) => setBarcodeInput(e.target.value)}
                   placeholder={qc.barcodePlaceholder}
                   autoComplete="off"
-                  className="w-full min-h-[60px] ps-12 pe-10 rounded-2xl border-2 border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 font-mono text-base sm:text-lg font-extrabold text-neutral-900 dark:text-white focus:outline-none focus:border-[#F75D08] shadow-xs"
+                  className="w-full min-h-[64px] ps-13 pe-11 rounded-2xl border-2 border-[#F75D08]/50 dark:border-[#F75D08]/60 bg-neutral-50 dark:bg-neutral-950 font-mono text-lg sm:text-xl font-extrabold text-neutral-900 dark:text-white focus:outline-none focus:border-[#F75D08] focus:ring-2 focus:ring-[#F75D08]/20 shadow-xs"
                 />
                 {barcodeInput && (
                   <button
@@ -2139,8 +2209,9 @@ export function QuickCountTab({
                     onClick={() => {
                       setBarcodeInput('');
                       setLookup({ mode: 'idle' });
+                      barcodeInputRef.current?.focus();
                     }}
-                    className="absolute inset-y-0 end-2 my-auto w-9 h-9 flex items-center justify-center text-neutral-400 hover:text-neutral-700 cursor-pointer"
+                    className="absolute inset-y-0 end-2 my-auto w-10 h-10 flex items-center justify-center text-neutral-400 hover:text-neutral-700 cursor-pointer"
                   >
                     <X className="w-5 h-5" />
                   </button>
@@ -2150,7 +2221,7 @@ export function QuickCountTab({
               <button
                 type="submit"
                 disabled={!barcodeInput.trim()}
-                className="min-h-[60px] px-5 rounded-2xl bg-neutral-900 dark:bg-white text-white dark:text-neutral-950 font-extrabold text-sm sm:text-base hover:bg-[#F75D08] dark:hover:bg-[#F75D08] dark:hover:text-white disabled:opacity-40 cursor-pointer shrink-0"
+                className="min-h-[64px] px-6 rounded-2xl bg-neutral-900 dark:bg-white text-white dark:text-neutral-950 font-extrabold text-sm sm:text-base hover:bg-[#F75D08] dark:hover:bg-[#F75D08] dark:hover:text-white disabled:opacity-40 cursor-pointer shrink-0"
               >
                 {qc.lookupBtn}
               </button>
@@ -3684,9 +3755,15 @@ export function QuickCountTab({
           role="dialog"
           aria-modal="true"
           aria-labelledby="complete-stocktake-confirm-title"
+          onClick={() => {
+            if (!isSubmittingStocktake) setShowCompleteConfirmModal(false);
+          }}
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-xs p-4"
         >
-          <div className="w-full max-w-md rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-5 space-y-4 shadow-xl">
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-5 space-y-4 shadow-xl"
+          >
             <div className="flex items-start gap-3">
               <div className="w-10 h-10 rounded-xl bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400 flex items-center justify-center shrink-0">
                 <CheckCircle2 className="w-5 h-5" aria-hidden="true" />

@@ -98,7 +98,7 @@ export function getDefaultPermissionsForRole(role: UserRole): UserPermissions {
         viewQuickCount: true,
         viewComparison: false,
         viewOwnerDashboard: false,
-        viewSystemQty: true,
+        viewSystemQty: false,
         canCountItems: true,
         canEditDeleteCounts: true,
         canUploadExcel: false,

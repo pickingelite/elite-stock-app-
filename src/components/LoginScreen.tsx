@@ -26,8 +26,10 @@ import {
 import { resolveAndSyncEmailUser } from '../utils/cloudSync';
 import {
   findMatchingTeamAccount,
+  isSessionCompletedForUser,
   isUserAssignedToSession,
 } from '../utils/sessionAccess';
+import { loadBatchCompletedAt } from '../utils/storage';
 import { resolveUserPermissions } from '../utils/permissions';
 import { BrandLogo } from './BrandLogo';
 
@@ -89,7 +91,10 @@ export function LoginScreen({
       return assigned.length > 0 ? assigned : sessions.filter((s) => s.status === 'active');
     }
     return sessions.filter(
-      (s) => s.status === 'active' && isUserAssignedToSession(matched, s)
+      (s) =>
+        s.status === 'active' &&
+        isUserAssignedToSession(matched, s) &&
+        !isSessionCompletedForUser(matched, s, loadBatchCompletedAt(s.id, matched.id))
     );
   }, [liveAccountMatch, sessions]);
 
@@ -112,7 +117,10 @@ export function LoginScreen({
     const matched = lookup.matched;
     const perms = resolveUserPermissions(matched);
     const assignedDirect = sessions.filter(
-      (s) => s.status === 'active' && isUserAssignedToSession(matched, s)
+      (s) =>
+        s.status === 'active' &&
+        isUserAssignedToSession(matched, s) &&
+        !isSessionCompletedForUser(matched, s, loadBatchCompletedAt(s.id, matched.id))
     );
     const assigned =
       matched.role === 'owner' ||

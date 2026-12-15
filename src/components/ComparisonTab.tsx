@@ -75,6 +75,7 @@ interface ComparisonTabProps {
   systemFileName: string;
   sessionReviews?: Record<string, ComparisonReview>;
   onUpsertComparisonReview?: (review: ComparisonReview) => void;
+  onInlineEditCountedQty?: (row: ComparisonRow, newQty: number) => Promise<void> | void;
   onDeleteComparisonRow?: (row: ComparisonRow) => Promise<void> | void;
   onDeleteComparisonRowsBatch?: (rows: ComparisonRow[]) => Promise<void> | void;
   onUploadSystemStock: (items: SystemStockItem[], fileName: string) => void;
@@ -383,6 +384,7 @@ export function ComparisonTab({
   systemFileName,
   sessionReviews = {},
   onUpsertComparisonReview,
+  onInlineEditCountedQty,
   onDeleteComparisonRow,
   onDeleteComparisonRowsBatch,
   onUploadSystemStock,
@@ -396,10 +398,15 @@ export function ComparisonTab({
   const perms: UserPermissions = permissions ?? getDefaultPermissionsForRole(effectiveRole);
   const canUploadSystem = perms.canUploadExcel || perms.canManageSessions;
   const canReview = perms.canReviewComparison;
+  const canInlineEditQty =
+    Boolean(onInlineEditCountedQty) &&
+    perms.canEditDeleteCounts &&
+    (effectiveRole === 'owner' || effectiveRole === 'supervisor' || perms.canReviewComparison);
   const canDeleteRows = perms.canDeleteComparisonRows;
   const canViewSysQty = perms.viewSystemQty;
   const canExport = perms.canExportReports;
-  const isReadOnlyComparison = !canReview && !canDeleteRows && !canUploadSystem;
+  const isReadOnlyComparison =
+    !canReview && !canDeleteRows && !canUploadSystem && !canInlineEditQty;
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -409,12 +416,23 @@ export function ComparisonTab({
   const [userFilter, setUserFilter] = useState<string>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
   const [notesDraftByKey, setNotesDraftByKey] = useState<Record<string, string>>({});
+  const [qtyDraftByKey, setQtyDraftByKey] = useState<Record<string, string>>({});
+  const [savingQtyKey, setSavingQtyKey] = useState<string | null>(null);
   const [uploadSummaryBanner, setUploadSummaryBanner] = useState<string | null>(null);
   const [confirmDeleteRowKey, setConfirmDeleteRowKey] = useState<string | null>(null);
   const [confirmClearBatchOpen, setConfirmClearBatchOpen] = useState(false);
   const [isDeletingBatch, setIsDeletingBatch] = useState(false);
   const [currentPage, setCurrentPage] = useState(1);
   const [previewImageUrl, setPreviewImageUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!previewImageUrl) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPreviewImageUrl(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [previewImageUrl]);
 
   const scopedSessions = useMemo(() => {
     if (allSessions.length === 0) return activeSession ? [activeSession] : [];
@@ -866,6 +884,32 @@ export function ComparisonTab({
       notes: nextNotes,
       updatedAt: Date.now(),
     });
+  };
+
+  const commitCountedQty = async (r: ComparisonRow) => {
+    if (!canInlineEditQty || !onInlineEditCountedQty) return;
+    if (!Object.prototype.hasOwnProperty.call(qtyDraftByKey, r.key)) return;
+    const raw = (qtyDraftByKey[r.key] ?? '').trim();
+    setQtyDraftByKey((prev) => {
+      const copy = { ...prev };
+      delete copy[r.key];
+      return copy;
+    });
+    if (!raw) return;
+    const parsed = Number.parseInt(raw, 10);
+    if (Number.isNaN(parsed) || parsed < 0 || parsed === r.countedQty) return;
+    setSavingQtyKey(r.key);
+    try {
+      await onInlineEditCountedQty(r, parsed);
+      onNotify(
+        locale === 'ar'
+          ? `تم تحديث الكمية المجرودة للصنف (${r.name || r.barcode}) إلى ${parsed}`
+          : `Updated counted quantity for (${r.name || r.barcode}) to ${parsed}`,
+        'success'
+      );
+    } finally {
+      setSavingQtyKey((cur) => (cur === r.key ? null : cur));
+    }
   };
 
   const renderStatusBadge = (row: ComparisonRow) => {
@@ -1384,8 +1428,42 @@ export function ComparisonTab({
                             {r.systemQty}
                           </td>
                         )}
-                        <td className="py-3 px-3 text-center font-mono font-extrabold tabular-nums">
-                          {r.countedQty}
+                        <td className="py-2.5 px-3 text-center font-mono font-extrabold tabular-nums">
+                          {canInlineEditQty ? (
+                            <input
+                              type="number"
+                              min={0}
+                              step={1}
+                              dir="ltr"
+                              disabled={savingQtyKey === r.key}
+                              aria-label={cp.columns.countedQty}
+                              value={
+                                Object.prototype.hasOwnProperty.call(qtyDraftByKey, r.key)
+                                  ? qtyDraftByKey[r.key]
+                                  : String(r.countedQty)
+                              }
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setQtyDraftByKey((prev) => ({ ...prev, [r.key]: val }));
+                              }}
+                              onBlur={() => void commitCountedQty(r)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.currentTarget.blur();
+                                } else if (e.key === 'Escape') {
+                                  setQtyDraftByKey((prev) => {
+                                    const copy = { ...prev };
+                                    delete copy[r.key];
+                                    return copy;
+                                  });
+                                  e.currentTarget.blur();
+                                }
+                              }}
+                              className="w-20 min-h-[34px] px-2 text-center font-mono text-xs sm:text-sm font-extrabold tabular-nums rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 focus:outline-none focus:border-[#F75D08] focus:bg-white dark:focus:bg-neutral-900 disabled:opacity-50"
+                            />
+                          ) : (
+                            r.countedQty
+                          )}
                         </td>
                         {canViewSysQty && (
                           <td className="py-3 px-3 text-center font-mono font-extrabold tabular-nums">

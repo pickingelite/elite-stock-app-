@@ -92,6 +92,7 @@ export interface StocktakeSession {
   userShelfMap?: Record<string, string[]>;
   userFileMap?: Record<string, string>;
   userUploadExcelMap?: Record<string, boolean>;
+  completedByUserMap?: Record<string, number>;
   updatedAt?: number;
 }
 

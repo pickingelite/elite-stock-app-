@@ -301,6 +301,10 @@
           "type": "object",
           "description": "Map of userId to boolean permission allowing that user to upload their own Excel file."
         },
+        "completedByUserMap": {
+          "type": "object",
+          "description": "Map of userId to completion timestamp in milliseconds for hiding completed sessions from counters until reopened or refreshed."
+        },
         "clientCreatedAt": {
           "type": "number"
         },

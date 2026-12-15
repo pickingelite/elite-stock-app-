@@ -75,10 +75,11 @@ import {
   saveLocalSecurityConfig,
   SecurityPasswordRecord,
 } from './utils/securityCrypto';
-import { isUserAssignedToSession } from './utils/sessionAccess';
+import { isSessionCompletedForUser, isUserAssignedToSession } from './utils/sessionAccess';
 import {
   loadActiveSessionId,
   loadActiveTab,
+  loadBatchCompletedAt,
   loadCategories,
   loadCurrentUser,
   loadLocale,
@@ -97,6 +98,7 @@ import {
   removeSessionStorage,
   saveActiveSessionId,
   saveActiveTab,
+  saveBatchCompletedAt,
   saveCategories,
   saveCurrentUser,
   saveLocale,
@@ -302,6 +304,17 @@ export default function App() {
     if (!currentUser) return [];
     if (currentUser.role === 'owner' || currentUserPerms?.viewOwnerDashboard) return sessions;
     const assigned = sessions.filter((s) => isUserAssignedToSession(currentUser, s));
+    if (currentUser.role === 'counter') {
+      return assigned.filter(
+        (s) =>
+          s.status === 'active' &&
+          !isSessionCompletedForUser(
+            currentUser,
+            s,
+            loadBatchCompletedAt(s.id, currentUser.id)
+          )
+      );
+    }
     if (
       (currentUser.role === 'supervisor' ||
         currentUser.role === 'viewer' ||
@@ -1149,8 +1162,12 @@ export default function App() {
       status: 'active',
       finishedAt: null,
       expiresAt: null,
+      completedByUserMap: {},
       updatedAt: Date.now(),
     };
+    if (currentUser) {
+      saveBatchCompletedAt(session.id, currentUser.id, null);
+    }
     setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
     void syncOrQueueMutation({
       type: 'upsert-session',
@@ -1227,8 +1244,12 @@ export default function App() {
         const updatedSession: StocktakeSession = {
           ...targetSess,
           systemFileName: fileName,
+          ...(items.length > 0 ? { completedByUserMap: {} } : {}),
           updatedAt: uploadedAt,
         };
+        if (items.length > 0 && currentUser) {
+          saveBatchCompletedAt(targetSessionId, currentUser.id, null);
+        }
         setSessions((prev) =>
           prev.map((s) => (s.id === updatedSession.id ? updatedSession : s))
         );
@@ -1348,14 +1369,18 @@ export default function App() {
       const targetSess = sessions.find((s) => s.id === targetSessionId);
       if (targetSess) {
         const nextFileMap = { ...(targetSess.userFileMap || {}) };
+        const nextCompletedMap = { ...(targetSess.completedByUserMap || {}) };
         if (items.length > 0 && fileName) {
           nextFileMap[targetUserId] = fileName;
+          delete nextCompletedMap[targetUserId];
+          saveBatchCompletedAt(targetSessionId, targetUserId, null);
         } else {
           delete nextFileMap[targetUserId];
         }
         const updatedSession: StocktakeSession = {
           ...targetSess,
           userFileMap: nextFileMap,
+          completedByUserMap: nextCompletedMap,
           updatedAt: uploadedAt,
         };
         setSessions((prev) =>
@@ -1983,6 +2008,101 @@ export default function App() {
     await handleDeleteComparisonRowsBatch([row]);
   };
 
+  const handleInlineEditComparisonQty = async (row: ComparisonRow, newQty: number) => {
+    if (!currentUser || !currentUserPerms?.canEditDeleteCounts) return;
+    const safeQty = Math.max(0, Math.round(Number(newQty) || 0));
+    const sId = row.sessionId || effectiveActiveSessionId;
+    if (!sId) return;
+
+    const normShelf = (s: string) => s.trim().replace(/\s+/g, ' ').toLowerCase();
+    const cleanCode = unwrapBarcodeText(row.barcode);
+    const candidates = new Set(expandBarcodeCandidates(cleanCode));
+    const rawShelf = (row.shelf || '').trim();
+    const splitShelves = rawShelf
+      .split(/،|,/)
+      .map((x) => normShelf(x))
+      .filter(Boolean);
+    const shelfSet = new Set<string>(splitShelves);
+    if (normShelf(rawShelf)) shelfSet.add(normShelf(rawShelf));
+    const isCombined = (row.rowKey || '').endsWith('::__combined__');
+
+    const isActive = sId === effectiveActiveSessionId;
+    const sessionItemsList = isActive
+      ? countedItems
+      : otherSessionsData[sId]?.countedItems ?? loadSessionItems(sId);
+    const sessionSysList = isActive
+      ? systemStock
+      : otherSessionsData[sId]?.systemStock ?? loadSessionSystemStock(sId).items;
+
+    const matchedItems = sessionItemsList.filter((cItem) => {
+      const code = unwrapBarcodeText(cItem.barcode);
+      if (!code) return false;
+      const codeCands = expandBarcodeCandidates(code);
+      if (!codeCands.some((c) => candidates.has(c))) return false;
+      if (isCombined) return true;
+      const cNorm = normShelf(cItem.shelf || '');
+      if (shelfSet.size === 0 && !cNorm) return true;
+      if (shelfSet.has(cNorm)) return true;
+      if (!cNorm) {
+        const sysHitsForCode = sessionSysList.filter((it) =>
+          expandBarcodeCandidates(unwrapBarcodeText(it.barcode)).some((c) =>
+            candidates.has(c)
+          )
+        );
+        if (
+          sysHitsForCode.length === 1 &&
+          shelfSet.has(normShelf(sysHitsForCode[0].shelf || ''))
+        ) {
+          return true;
+        }
+      }
+      return false;
+    });
+
+    const now = Date.now();
+    const targetSessionObj = sessions.find((s) => s.id === sId);
+
+    if (matchedItems.length > 0) {
+      const primary = matchedItems[0];
+      const updatedItem: CountedItem = {
+        ...primary,
+        quantity: safeQty,
+        countedById: currentUser.id,
+        countedByName: currentUser.name,
+        deviceUid: auth.currentUser?.uid || currentUser.id,
+        userBreakdown: { [currentUser.name]: safeQty },
+        updatedAt: now,
+      };
+      handleUpsertCountedItem(updatedItem);
+
+      if (matchedItems.length > 1) {
+        await handleDeleteCountedItemsBatch(
+          matchedItems.slice(1).map((extra) => ({ id: extra.id, sessionId: sId }))
+        );
+      }
+    } else {
+      const newItemId = `item_${now.toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+      const createdItem: CountedItem = {
+        id: newItemId,
+        sessionId: sId,
+        storeName: row.storeName || targetSessionObj?.clientName || '',
+        barcode: cleanCode || row.barcode,
+        name: row.name || '',
+        category: row.category || targetSessionObj?.defaultCategory || 'other',
+        shelf: rawShelf,
+        expiryDate: '',
+        quantity: safeQty,
+        countedById: currentUser.id,
+        countedByName: currentUser.name,
+        deviceUid: auth.currentUser?.uid || currentUser.id,
+        userBreakdown: { [currentUser.name]: safeQty },
+        ...(row.imageUrl ? { imageUrl: row.imageUrl } : {}),
+        updatedAt: now,
+      };
+      handleUpsertCountedItem(createdItem);
+    }
+  };
+
   const handleSaveSecurityPassword = async (password: string): Promise<boolean> => {
     const clean = password.trim();
     if (clean.length < 4) return false;
@@ -2037,6 +2157,29 @@ export default function App() {
       docId: notif.id,
       payload: notif,
     });
+
+    if (currentUser.role === 'counter') {
+      saveBatchCompletedAt(summary.sessionId, currentUser.id, now);
+      const targetSess = sessions.find((s) => s.id === summary.sessionId);
+      if (targetSess) {
+        const updatedSess: StocktakeSession = {
+          ...targetSess,
+          completedByUserMap: {
+            ...(targetSess.completedByUserMap || {}),
+            [currentUser.id]: now,
+          },
+          updatedAt: now,
+        };
+        setSessions((prev) =>
+          prev.map((s) => (s.id === updatedSess.id ? updatedSess : s))
+        );
+        await syncOrQueueMutation({
+          type: 'upsert-session',
+          docId: updatedSess.id,
+          payload: updatedSess,
+        });
+      }
+    }
     await runFlush();
 
     notify(
@@ -2273,6 +2416,7 @@ export default function App() {
             systemFileName={systemFileName}
             sessionReviews={sessionReviews}
             onUpsertComparisonReview={handleUpsertComparisonReview}
+            onInlineEditCountedQty={handleInlineEditComparisonQty}
             onDeleteComparisonRow={handleDeleteComparisonRow}
             onDeleteComparisonRowsBatch={handleDeleteComparisonRowsBatch}
             onUploadSystemStock={handleUploadSystemStock}

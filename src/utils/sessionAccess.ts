@@ -270,3 +270,25 @@ export function findMatchingTeamAccount(
   }
   return { matched: chosen, reason: 'ok' };
 }
+
+export function isSessionCompletedForUser(
+  user: AppUser | null,
+  session: StocktakeSession,
+  localCompletedAtMs?: number | null
+): boolean {
+  if (!user || user.role !== 'counter') return false;
+  const map = session.completedByUserMap;
+  if (map && typeof map === 'object') {
+    const directTs = Number(map[user.id] || 0);
+    if (Number.isFinite(directTs) && directTs > 0) return true;
+    const emailLower = user.email?.trim().toLowerCase() || '';
+    if (emailLower) {
+      const inviteTs = Number(map[inviteDocIdForEmail(emailLower)] || 0);
+      if (Number.isFinite(inviteTs) && inviteTs > 0) return true;
+    }
+  }
+  if (typeof localCompletedAtMs === 'number' && localCompletedAtMs > 0) {
+    return true;
+  }
+  return false;
+}
