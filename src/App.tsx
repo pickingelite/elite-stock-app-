@@ -209,10 +209,13 @@ export default function App() {
     []
   );
 
-  // Boot tasks: test Firestore connection, seed preloaded catalog, sync HTML lang/dir/theme
+  // Boot tasks: test Firestore connection, seed preloaded catalog, ensure anonymous auth, sync HTML lang/dir/theme
   useEffect(() => {
     void testConnection();
     void ensurePreloadedCatalogSeeded().then(() => setCatalogVersion((v) => v + 1));
+    void ensureAnonymousFirebaseAuth().then(() => {
+      setAuthUid(auth.currentUser?.uid ?? null);
+    }).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -470,10 +473,6 @@ export default function App() {
 
     const unsubTeam = subscribeToTeamAccounts((cloudTeam) => {
       const pending = getPendingOutbox();
-      const hasTeamOutbox = pending.some(
-        (m) => m.type === 'upsert-team-account' || m.type === 'delete-team-account'
-      );
-      if (cloudTeam.length === 0 && !hasTeamOutbox) return;
       const map = new Map<string, AppUser>();
       for (const acc of stripLegacyDemoAccounts(cloudTeam)) map.set(acc.id, acc);
       for (const mut of pending) {
