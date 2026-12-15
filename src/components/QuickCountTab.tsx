@@ -1544,6 +1544,15 @@ export function QuickCountTab({
     qc.unnamedItem,
   ]);
 
+  const checklistHierarchyItems = useMemo(
+    () =>
+      sessionExcelChecklist.allRows.map((r) => ({
+        ...r.item,
+        shelf: r.effectiveShelf,
+      })),
+    [sessionExcelChecklist.allRows]
+  );
+
   const totalChecklistPages = Math.max(
     1,
     Math.ceil(sessionExcelChecklist.rows.length / ITEMS_PER_PAGE)
@@ -3088,10 +3097,7 @@ export function QuickCountTab({
               <HierarchicalFilterBar
                 locale={locale}
                 strings={strings}
-                items={sessionExcelChecklist.allRows.map((r) => ({
-                  ...r.item,
-                  shelf: r.effectiveShelf,
-                }))}
+                items={checklistHierarchyItems}
                 value={checklistHierarchyFilter}
                 onChange={setChecklistHierarchyFilter}
                 compact
@@ -3396,16 +3402,41 @@ export function QuickCountTab({
                           sessionExcelChecklist.rows.length
                         )}
                       </span>
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={safeChecklistPage <= 1}
+                          onClick={() => setChecklistPage(1)}
+                          aria-label="First page"
+                          className="min-h-[34px] px-2.5 inline-flex items-center rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 disabled:opacity-40 cursor-pointer"
+                        >
+                          «
+                        </button>
                         <button
                           type="button"
                           disabled={safeChecklistPage <= 1}
                           onClick={() => setChecklistPage((p) => Math.max(1, p - 1))}
                           className="min-h-[34px] px-3 inline-flex items-center gap-1 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 disabled:opacity-40 cursor-pointer"
                         >
-                          <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+                          <ChevronRight className="w-3.5 h-3.5 rtl:rotate-0 ltr:rotate-180" aria-hidden="true" />
                           <span>{qc.paginationPrev}</span>
                         </button>
+                        <label className="inline-flex items-center gap-1 text-[11px] font-mono text-neutral-600 dark:text-neutral-300">
+                          <input
+                            type="number"
+                            min={1}
+                            max={totalChecklistPages}
+                            value={safeChecklistPage}
+                            onChange={(e) => {
+                              const val = Number.parseInt(e.target.value, 10);
+                              if (!Number.isNaN(val)) {
+                                setChecklistPage(Math.max(1, Math.min(totalChecklistPages, val)));
+                              }
+                            }}
+                            className="w-16 min-h-[34px] px-2 text-center rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 font-bold"
+                          />
+                          <span>/ {totalChecklistPages.toLocaleString('en-US')}</span>
+                        </label>
                         <button
                           type="button"
                           disabled={safeChecklistPage >= totalChecklistPages}
@@ -3415,7 +3446,16 @@ export function QuickCountTab({
                           className="min-h-[34px] px-3 inline-flex items-center gap-1 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 disabled:opacity-40 cursor-pointer"
                         >
                           <span>{qc.paginationNext}</span>
-                          <ChevronLeft className="w-3.5 h-3.5" aria-hidden="true" />
+                          <ChevronLeft className="w-3.5 h-3.5 rtl:rotate-0 ltr:rotate-180" aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={safeChecklistPage >= totalChecklistPages}
+                          onClick={() => setChecklistPage(totalChecklistPages)}
+                          aria-label="Last page"
+                          className="min-h-[34px] px-2.5 inline-flex items-center rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 disabled:opacity-40 cursor-pointer"
+                        >
+                          »
                         </button>
                       </div>
                     </div>

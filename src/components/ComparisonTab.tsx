@@ -1749,7 +1749,16 @@ export function ComparisonTab({
                 <p className="text-xs font-bold text-neutral-600 dark:text-neutral-400">
                   {strings.quickCount.paginationPageOf(safePage, totalPages, filteredRows.length)}
                 </p>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={safePage <= 1}
+                    onClick={() => setCurrentPage(1)}
+                    aria-label="First page"
+                    className="min-h-[36px] px-2.5 inline-flex items-center rounded-xl border border-neutral-200 dark:border-neutral-700 text-xs font-bold disabled:opacity-40 cursor-pointer"
+                  >
+                    «
+                  </button>
                   <button
                     type="button"
                     disabled={safePage <= 1}
@@ -1759,6 +1768,22 @@ export function ComparisonTab({
                     <ChevronRight className="w-3.5 h-3.5 rtl:rotate-0 ltr:rotate-180" aria-hidden="true" />
                     <span>{strings.quickCount.paginationPrev}</span>
                   </button>
+                  <label className="inline-flex items-center gap-1 text-[11px] font-mono text-neutral-600 dark:text-neutral-300">
+                    <input
+                      type="number"
+                      min={1}
+                      max={totalPages}
+                      value={safePage}
+                      onChange={(e) => {
+                        const val = Number.parseInt(e.target.value, 10);
+                        if (!Number.isNaN(val)) {
+                          setCurrentPage(Math.max(1, Math.min(totalPages, val)));
+                        }
+                      }}
+                      className="w-16 min-h-[36px] px-2 text-center rounded-xl border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 font-bold"
+                    />
+                    <span>/ {totalPages.toLocaleString('en-US')}</span>
+                  </label>
                   <button
                     type="button"
                     disabled={safePage >= totalPages}
@@ -1767,6 +1792,15 @@ export function ComparisonTab({
                   >
                     <span>{strings.quickCount.paginationNext}</span>
                     <ChevronLeft className="w-3.5 h-3.5 rtl:rotate-0 ltr:rotate-180" aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={safePage >= totalPages}
+                    onClick={() => setCurrentPage(totalPages)}
+                    aria-label="Last page"
+                    className="min-h-[36px] px-2.5 inline-flex items-center rounded-xl border border-neutral-200 dark:border-neutral-700 text-xs font-bold disabled:opacity-40 cursor-pointer"
+                  >
+                    »
                   </button>
                 </div>
               </div>

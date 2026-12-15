@@ -144,14 +144,64 @@ export function buildCascadingHierarchyOptions(
     catCounts.set(normVal(core), { label: core, count: 0 });
   }
 
+  const targetCat = filter.actualCategory === 'ALL' ? null : normVal(filter.actualCategory);
+  const targetLoc = filter.actualLocation === 'ALL' ? null : normVal(filter.actualLocation);
+  const targetTrax = filter.traxLocation === 'ALL' ? null : normVal(filter.traxLocation);
+
+  const locMap = new Map<string, { value: string; label: string; count: number }>();
+  const traxMap = new Map<string, { value: string; label: string; count: number }>();
+  const binMap = new Map<string, { value: string; label: string; count: number }>();
+
   for (const item of items) {
     const h = extractHierarchyTuple(item);
-    const key = normVal(h.actualCategory);
-    const prev = catCounts.get(key);
-    if (prev) {
-      prev.count += 1;
+    const catKey = normVal(h.actualCategory);
+    const prevCat = catCounts.get(catKey);
+    if (prevCat) {
+      prevCat.count += 1;
     } else {
-      catCounts.set(key, { label: h.actualCategory, count: 1 });
+      catCounts.set(catKey, { label: h.actualCategory, count: 1 });
+    }
+
+    if (targetCat !== null && catKey !== targetCat) continue;
+
+    const locKey = normVal(h.actualLocation);
+    const prevLoc = locMap.get(locKey);
+    if (prevLoc) {
+      prevLoc.count += 1;
+    } else {
+      locMap.set(locKey, {
+        value: h.actualLocation,
+        label: h.actualLocation || unspecifiedLabel,
+        count: 1,
+      });
+    }
+
+    if (targetLoc !== null && locKey !== targetLoc) continue;
+
+    const traxKey = normVal(h.traxLocation);
+    const prevTrax = traxMap.get(traxKey);
+    if (prevTrax) {
+      prevTrax.count += 1;
+    } else {
+      traxMap.set(traxKey, {
+        value: h.traxLocation,
+        label: h.traxLocation || unspecifiedLabel,
+        count: 1,
+      });
+    }
+
+    if (targetTrax !== null && traxKey !== targetTrax) continue;
+
+    const binKey = normVal(h.bin);
+    const prevBin = binMap.get(binKey);
+    if (prevBin) {
+      prevBin.count += 1;
+    } else {
+      binMap.set(binKey, {
+        value: h.bin,
+        label: h.bin || unspecifiedLabel,
+        count: 1,
+      });
     }
   }
 
@@ -170,89 +220,12 @@ export function buildCascadingHierarchyOptions(
     })
     .map((e) => ({ value: e.label, label: e.label, count: e.count }));
 
-  // Level 2: Actual Location (filtered by Level 1)
-  const afterCat =
-    filter.actualCategory === 'ALL'
-      ? items
-      : items.filter(
-          (it) =>
-            normVal(extractHierarchyTuple(it).actualCategory) ===
-            normVal(filter.actualCategory)
-        );
-
-  const locMap = new Map<string, { value: string; label: string; count: number }>();
-  for (const item of afterCat) {
-    const h = extractHierarchyTuple(item);
-    const key = normVal(h.actualLocation);
-    const existing = locMap.get(key);
-    if (existing) {
-      existing.count += 1;
-    } else {
-      locMap.set(key, {
-        value: h.actualLocation,
-        label: h.actualLocation || unspecifiedLabel,
-        count: 1,
-      });
-    }
-  }
   const level2Locations = Array.from(locMap.values()).sort((a, b) =>
     a.label.localeCompare(b.label, undefined, { numeric: true, sensitivity: 'base' })
   );
-
-  // Level 3: Trax location (filtered by Level 1 & Level 2)
-  const afterLoc =
-    filter.actualLocation === 'ALL'
-      ? afterCat
-      : afterCat.filter(
-          (it) =>
-            normVal(extractHierarchyTuple(it).actualLocation) ===
-            normVal(filter.actualLocation)
-        );
-
-  const traxMap = new Map<string, { value: string; label: string; count: number }>();
-  for (const item of afterLoc) {
-    const h = extractHierarchyTuple(item);
-    const key = normVal(h.traxLocation);
-    const existing = traxMap.get(key);
-    if (existing) {
-      existing.count += 1;
-    } else {
-      traxMap.set(key, {
-        value: h.traxLocation,
-        label: h.traxLocation || unspecifiedLabel,
-        count: 1,
-      });
-    }
-  }
   const level3TraxLocations = Array.from(traxMap.values()).sort((a, b) =>
     a.label.localeCompare(b.label, undefined, { numeric: true, sensitivity: 'base' })
   );
-
-  // Level 4: bin (filtered by Level 1, 2, 3)
-  const afterTrax =
-    filter.traxLocation === 'ALL'
-      ? afterLoc
-      : afterLoc.filter(
-          (it) =>
-            normVal(extractHierarchyTuple(it).traxLocation) ===
-            normVal(filter.traxLocation)
-        );
-
-  const binMap = new Map<string, { value: string; label: string; count: number }>();
-  for (const item of afterTrax) {
-    const h = extractHierarchyTuple(item);
-    const key = normVal(h.bin);
-    const existing = binMap.get(key);
-    if (existing) {
-      existing.count += 1;
-    } else {
-      binMap.set(key, {
-        value: h.bin,
-        label: h.bin || unspecifiedLabel,
-        count: 1,
-      });
-    }
-  }
   const level4Bins = Array.from(binMap.values()).sort((a, b) =>
     a.label.localeCompare(b.label, undefined, { numeric: true, sensitivity: 'base' })
   );

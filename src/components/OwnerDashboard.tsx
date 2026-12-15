@@ -211,7 +211,7 @@ export function OwnerDashboard({
   const ow = strings.owner;
   const ownerPerms = useMemo(() => resolveUserPermissions(currentUser), [currentUser]);
   const [subTab, setSubTab] = useState<OwnerSubTab>('sessions');
-  const CATALOG_PAGE_SIZE = 50;
+  const [catalogPageSize, setCatalogPageSize] = useState<number>(50);
 
   // Sessions state
   const [clientName, setClientName] = useState('');
@@ -328,6 +328,7 @@ export function OwnerDashboard({
   const [bulkShelf, setBulkShelf] = useState('');
   const [confirmDeleteSelected, setConfirmDeleteSelected] = useState(false);
   const [isCatalogBusy, setIsCatalogBusy] = useState(false);
+  const [isCatalogLoading, setIsCatalogLoading] = useState(false);
   const [newSkuBarcode, setNewSkuBarcode] = useState('');
   const [newSkuNameAr, setNewSkuNameAr] = useState('');
   const [newSkuNameEn, setNewSkuNameEn] = useState('');
@@ -381,9 +382,14 @@ export function OwnerDashboard({
   const effectiveSubTab = allowedSubTabs.includes(subTab) ? subTab : allowedSubTabs[0];
 
   const refreshLocalCatalog = async () => {
-    const all = await getAllCatalogItems();
-    setCatalogItems(all);
-    setCatalogMeta(loadCatalogMeta());
+    setIsCatalogLoading(true);
+    try {
+      const all = await getAllCatalogItems();
+      setCatalogItems(all);
+      setCatalogMeta(loadCatalogMeta());
+    } finally {
+      setIsCatalogLoading(false);
+    }
   };
 
   useEffect(() => {
@@ -443,17 +449,17 @@ export function OwnerDashboard({
 
   const totalCatalogPages = Math.max(
     1,
-    Math.ceil(filteredCatalog.length / CATALOG_PAGE_SIZE)
+    Math.ceil(filteredCatalog.length / catalogPageSize)
   );
   const safeCatalogPage = Math.min(catalogPage, totalCatalogPages);
   const pagedCatalogItems = useMemo(() => {
-    const start = (safeCatalogPage - 1) * CATALOG_PAGE_SIZE;
-    return filteredCatalog.slice(start, start + CATALOG_PAGE_SIZE);
-  }, [filteredCatalog, safeCatalogPage, CATALOG_PAGE_SIZE]);
+    const start = (safeCatalogPage - 1) * catalogPageSize;
+    return filteredCatalog.slice(start, start + catalogPageSize);
+  }, [filteredCatalog, safeCatalogPage, catalogPageSize]);
 
   useEffect(() => {
     setCatalogPage(1);
-  }, [catalogSearch, catalogHierarchyFilter]);
+  }, [catalogSearch, catalogHierarchyFilter, catalogPageSize]);
 
   const visibleBarcodes = useMemo(
     () => filteredCatalog.map((i) => i.barcode),
@@ -4186,9 +4192,13 @@ export function OwnerDashboard({
               )}
             </div>
 
-            {/* Select All Bar above items list */}
-            {filteredCatalog.length > 0 && (
-              <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800">
+            {/* Select All & IndexedDB Count / Page Size Bar above items list */}
+            {isCatalogLoading && catalogItems.length === 0 ? (
+              <div className="rounded-xl border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-950 p-6 text-center text-xs sm:text-sm font-bold text-neutral-500">
+                {locale === 'ar' ? 'جارٍ تحميل كامل الكتالوج من IndexedDB...' : 'Loading full catalog from IndexedDB...'}
+              </div>
+            ) : filteredCatalog.length > 0 ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800">
                 <label className="inline-flex items-center gap-2 text-xs sm:text-sm font-bold text-neutral-800 dark:text-neutral-200 cursor-pointer select-none">
                   <input
                     ref={selectAllRef}
@@ -4199,22 +4209,47 @@ export function OwnerDashboard({
                     className="w-4 h-4 accent-[#F75D08] cursor-pointer"
                   />
                   <span>
-                    {ow.selectAllLabel} ({filteredCatalog.length})
+                    {ow.selectAllLabel} ({filteredCatalog.length.toLocaleString('en-US')}
+                    {filteredCatalog.length !== catalogItems.length
+                      ? ` / ${catalogItems.length.toLocaleString('en-US')}`
+                      : ''}
+                    )
                   </span>
                 </label>
 
-                {selectedBarcodes.length > 0 && (
-                  <button
-                    type="button"
-                    disabled={isCatalogBusy}
-                    onClick={() => setSelectedBarcodes([])}
-                    className="text-xs font-semibold text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200 cursor-pointer"
-                  >
-                    {ow.cancelAction}
-                  </button>
-                )}
+                <div className="flex flex-wrap items-center gap-2">
+                  <label className="inline-flex items-center gap-1.5 text-[11px] font-bold text-neutral-600 dark:text-neutral-300">
+                    <span>{locale === 'ar' ? 'عرض بالصفحة:' : 'Per page:'}</span>
+                    <select
+                      value={catalogPageSize}
+                      onChange={(e) => setCatalogPageSize(Number(e.target.value) || 50)}
+                      className="min-h-[30px] px-2 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-xs font-bold"
+                    >
+                      <option value={50}>50</option>
+                      <option value={100}>100</option>
+                      <option value={250}>250</option>
+                    </select>
+                  </label>
+
+                  {selectedBarcodes.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={isCatalogBusy}
+                      onClick={() => setSelectedBarcodes([])}
+                      className="text-xs font-semibold text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200 cursor-pointer"
+                    >
+                      {ow.cancelAction}
+                    </button>
+                  )}
+                </div>
               </div>
-            )}
+            ) : catalogItems.length > 0 ? (
+              <div className="rounded-xl border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-950 p-5 text-center text-xs sm:text-sm font-bold text-neutral-500">
+                {locale === 'ar'
+                  ? `لا توجد أصناف مطابقة من إجمالي ${catalogItems.length.toLocaleString('en-US')} صنف في IndexedDB.`
+                  : `No matching items out of ${catalogItems.length.toLocaleString('en-US')} items in IndexedDB.`}
+              </div>
+            ) : null}
 
             <div className="space-y-2">
               {pagedCatalogItems.map((item) => {
@@ -4339,16 +4374,41 @@ export function OwnerDashboard({
                     filteredCatalog.length
                   )}
                 </span>
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={safeCatalogPage <= 1}
+                    onClick={() => setCatalogPage(1)}
+                    aria-label="First page"
+                    className="min-h-[34px] px-2.5 inline-flex items-center rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 disabled:opacity-40 cursor-pointer"
+                  >
+                    «
+                  </button>
                   <button
                     type="button"
                     disabled={safeCatalogPage <= 1}
                     onClick={() => setCatalogPage((p) => Math.max(1, p - 1))}
                     className="min-h-[34px] px-3 inline-flex items-center gap-1 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 disabled:opacity-40 cursor-pointer"
                   >
-                    <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+                    <ChevronRight className="w-3.5 h-3.5 rtl:rotate-0 ltr:rotate-180" aria-hidden="true" />
                     <span>{strings.quickCount.paginationPrev}</span>
                   </button>
+                  <label className="inline-flex items-center gap-1 text-[11px] font-mono text-neutral-600 dark:text-neutral-300">
+                    <input
+                      type="number"
+                      min={1}
+                      max={totalCatalogPages}
+                      value={safeCatalogPage}
+                      onChange={(e) => {
+                        const val = Number.parseInt(e.target.value, 10);
+                        if (!Number.isNaN(val)) {
+                          setCatalogPage(Math.max(1, Math.min(totalCatalogPages, val)));
+                        }
+                      }}
+                      className="w-16 min-h-[34px] px-2 text-center rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 font-bold"
+                    />
+                    <span>/ {totalCatalogPages.toLocaleString('en-US')}</span>
+                  </label>
                   <button
                     type="button"
                     disabled={safeCatalogPage >= totalCatalogPages}
@@ -4356,7 +4416,16 @@ export function OwnerDashboard({
                     className="min-h-[34px] px-3 inline-flex items-center gap-1 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 disabled:opacity-40 cursor-pointer"
                   >
                     <span>{strings.quickCount.paginationNext}</span>
-                    <ChevronLeft className="w-3.5 h-3.5" aria-hidden="true" />
+                    <ChevronLeft className="w-3.5 h-3.5 rtl:rotate-0 ltr:rotate-180" aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={safeCatalogPage >= totalCatalogPages}
+                    onClick={() => setCatalogPage(totalCatalogPages)}
+                    aria-label="Last page"
+                    className="min-h-[34px] px-2.5 inline-flex items-center rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 disabled:opacity-40 cursor-pointer"
+                  >
+                    »
                   </button>
                 </div>
               </div>

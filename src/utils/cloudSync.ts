@@ -739,40 +739,95 @@ export function subscribeToCategories(
   );
 }
 
+function mapCatalogItemDoc(docSnap: QueryDocumentSnapshot<DocumentData>): CatalogItem {
+  const d = docSnap.data();
+  const barcode = String(d.barcode || '').trim();
+  if (barcode) {
+    let set = catalogDocIdsByBarcode.get(barcode);
+    if (!set) {
+      set = new Set<string>();
+      catalogDocIdsByBarcode.set(barcode, set);
+    }
+    set.add(docSnap.id);
+  }
+  return {
+    barcode,
+    gtin14: typeof d.gtin14 === 'string' ? d.gtin14 : '',
+    nameAr: String(d.nameAr || ''),
+    nameEn: String(d.nameEn || ''),
+    category: String(d.category || 'other'),
+    shelf: typeof d.shelf === 'string' ? d.shelf : '',
+    ...(typeof d.actualCategory === 'string' && d.actualCategory ? { actualCategory: d.actualCategory } : {}),
+    ...(typeof d.actualLocation === 'string' && d.actualLocation ? { actualLocation: d.actualLocation } : {}),
+    ...(typeof d.traxLocation === 'string' && d.traxLocation ? { traxLocation: d.traxLocation } : {}),
+    ...(typeof d.traxCategory === 'string' && d.traxCategory ? { traxCategory: d.traxCategory } : {}),
+    ...(typeof d.bin === 'string' && d.bin ? { bin: d.bin } : {}),
+    ...(typeof d.batchBarcode === 'string' && d.batchBarcode ? { batchBarcode: d.batchBarcode } : {}),
+    ...(typeof d.pn === 'string' && d.pn ? { pn: d.pn } : {}),
+    ...(typeof d.description === 'string' && d.description ? { description: d.description } : {}),
+    ...(typeof d.sn === 'string' && d.sn ? { sn: d.sn } : {}),
+    ...(typeof d.allQty === 'number' ? { allQty: d.allQty } : {}),
+    ...(typeof d.actualQty === 'number' ? { actualQty: d.actualQty } : {}),
+    ...(typeof d.variance === 'number' ? { variance: d.variance } : {}),
+    ...(typeof d.note === 'string' && d.note ? { note: d.note } : {}),
+    imageUrl: sanitizeItemImageUrl(d.imageUrl),
+    source: d.source === 'learned' ? 'learned' : 'imported',
+    updatedAt: Number(d.clientUpdatedAt || Date.now()),
+  };
+}
+
 export function subscribeToCatalogItems(
   onUpdate: (items: CatalogItem[], fromCache: boolean) => void
 ): () => void {
   if (!auth.currentUser) return () => {};
   const path = 'catalogItems';
-  return onSnapshot(
-    query(collection(db, path), limit(5000)),
+  const colRef = collection(db, path);
+  const q = query(colRef, orderBy(documentId()), limit(FIRESTORE_MAX_QUERY_LIMIT));
+  let cancelled = false;
+  let overflowItems: CatalogItem[] = [];
+  let hasFetchedOverflow = false;
+
+  const emitMerged = (primaryRows: CatalogItem[], fromCache: boolean) => {
+    if (cancelled) return;
+    if (overflowItems.length === 0) {
+      onUpdate(primaryRows, fromCache);
+      return;
+    }
+    const mergedMap = new Map<string, CatalogItem>();
+    for (const item of overflowItems) {
+      if (item.barcode) mergedMap.set(item.barcode, item);
+    }
+    for (const item of primaryRows) {
+      if (item.barcode) mergedMap.set(item.barcode, item);
+    }
+    onUpdate(Array.from(mergedMap.values()), fromCache);
+  };
+
+  const unsub = onSnapshot(
+    q,
     (snap) => {
       const rows: CatalogItem[] = [];
       catalogDocIdsByBarcode.clear();
       snap.forEach((docSnap) => {
-        const d = docSnap.data();
-        const barcode = String(d.barcode || '').trim();
-        if (barcode) {
-          let set = catalogDocIdsByBarcode.get(barcode);
-          if (!set) {
-            set = new Set<string>();
-            catalogDocIdsByBarcode.set(barcode, set);
-          }
-          set.add(docSnap.id);
-        }
-        rows.push({
-          barcode,
-          gtin14: typeof d.gtin14 === 'string' ? d.gtin14 : '',
-          nameAr: String(d.nameAr || ''),
-          nameEn: String(d.nameEn || ''),
-          category: String(d.category || 'other'),
-          shelf: typeof d.shelf === 'string' ? d.shelf : '',
-          imageUrl: sanitizeItemImageUrl(d.imageUrl),
-          source: d.source === 'learned' ? 'learned' : 'imported',
-          updatedAt: Number(d.clientUpdatedAt || Date.now()),
-        });
+        rows.push(mapCatalogItemDoc(docSnap));
       });
-      onUpdate(rows, snap.metadata.fromCache);
+      emitMerged(rows, snap.metadata.fromCache);
+
+      if (snap.size >= FIRESTORE_MAX_QUERY_LIMIT && !snap.metadata.fromCache && !hasFetchedOverflow) {
+        hasFetchedOverflow = true;
+        const lastDoc = snap.docs[snap.docs.length - 1] ?? null;
+        if (lastDoc) {
+          void fetchCollectionDocsPaginated(colRef, lastDoc, FIRESTORE_MAX_QUERY_LIMIT)
+            .then((extraDocs) => {
+              if (cancelled) return;
+              overflowItems = extraDocs.map((d) => mapCatalogItemDoc(d));
+              emitMerged(rows, false);
+            })
+            .catch(() => {
+              hasFetchedOverflow = false;
+            });
+        }
+      }
     },
     (error) => {
       try {
@@ -782,6 +837,11 @@ export function subscribeToCatalogItems(
       }
     }
   );
+
+  return () => {
+    cancelled = true;
+    unsub();
+  };
 }
 
 export function subscribeToOwnerInvites(

@@ -110,22 +110,26 @@ export async function getCatalogItemByBarcode(rawBarcode: string): Promise<Catal
 }
 
 export async function upsertCatalogItems(items: CatalogItem[]): Promise<void> {
-  if (items.length === 0) return;
+  const valid = items.filter((i) => i.barcode?.trim());
+  if (valid.length === 0) return;
   const db = await openCatalogDb();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readwrite');
-    const store = tx.objectStore(STORE_NAME);
-    for (const item of items) {
-      if (!item.barcode?.trim()) continue;
-      store.put({
-        ...item,
-        barcode: item.barcode.trim(),
-        shelf: item.shelf?.trim() || '',
-      });
-    }
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
+  const CHUNK_SIZE = 5000;
+  for (let i = 0; i < valid.length; i += CHUNK_SIZE) {
+    const chunk = valid.slice(i, i + CHUNK_SIZE);
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      for (const item of chunk) {
+        store.put({
+          ...item,
+          barcode: item.barcode.trim(),
+          shelf: item.shelf?.trim() || '',
+        });
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  }
 }
 
 export async function updateCatalogItemShelf(barcode: string, shelf: string): Promise<void> {
@@ -243,21 +247,40 @@ export async function syncCatalogFromCloudSnapshot(params: {
     merged.set(code, mergePreservingAviation(item));
   }
 
+  const deleteList = Array.from(pendingDeletes).filter(Boolean);
+  const putList = Array.from(merged.values());
+  if (deleteList.length === 0 && putList.length === 0) return;
+
   const db = await openCatalogDb();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readwrite');
-    const store = tx.objectStore(STORE_NAME);
-    store.clear();
-    for (const item of merged.values()) {
-      store.put({
-        ...item,
-        barcode: item.barcode.trim(),
-        shelf: item.shelf?.trim() || '',
-      });
-    }
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
+  if (deleteList.length > 0) {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      for (const code of deleteList) {
+        store.delete(code);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+
+  const CHUNK_SIZE = 5000;
+  for (let i = 0; i < putList.length; i += CHUNK_SIZE) {
+    const chunk = putList.slice(i, i + CHUNK_SIZE);
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      for (const item of chunk) {
+        store.put({
+          ...item,
+          barcode: item.barcode.trim(),
+          shelf: item.shelf?.trim() || '',
+        });
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  }
 }
 
 export async function clearCatalogDb(): Promise<void> {

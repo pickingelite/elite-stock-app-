@@ -947,9 +947,15 @@ export default function App() {
           });
         }
         setCatalogVersion((v) => v + 1);
-        queueCatalogBatchUpserts(catalogRows);
-        setPendingCount(getPendingOutbox().length);
-        void runFlush();
+        if (catalogRows.length <= 500) {
+          queueCatalogBatchUpserts(catalogRows);
+          setPendingCount(getPendingOutbox().length);
+          void runFlush();
+        } else if (navigator.onLine && auth.currentUser) {
+          void batchWriteCatalogToCloud(catalogRows).catch(() => {
+            // Keep all rows safely persisted in IndexedDB when cloud quota is reached
+          });
+        }
       } catch {
         // Keep UI non-blocking if local IDB or cloud quota fails
       }
@@ -1754,12 +1760,24 @@ export default function App() {
     const validItems = items.filter((i) => i.barcode?.trim());
     if (validItems.length === 0) return;
 
+    const isLargeBulk = validItems.length > 500;
     for (const item of validItems) {
       const code = item.barcode.trim();
       inFlightCatalogDeletesRef.current.delete(code);
-      inFlightCatalogUpsertsRef.current.set(code, item);
+      if (!isLargeBulk) {
+        inFlightCatalogUpsertsRef.current.set(code, item);
+      }
     }
     setCatalogVersion((v) => v + 1);
+
+    if (isLargeBulk) {
+      if (navigator.onLine && auth.currentUser) {
+        void batchWriteCatalogToCloud(validItems).catch(() => {
+          // Local IndexedDB already holds all imported items safely
+        });
+      }
+      return;
+    }
 
     try {
       if (!navigator.onLine || !auth.currentUser) {

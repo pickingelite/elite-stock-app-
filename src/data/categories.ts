@@ -23,10 +23,10 @@ export function normalizeAviationCategoryLabel(raw: string | undefined | null): 
   const clean = String(raw || '').trim();
   if (!clean) return '';
   const lower = clean.toLowerCase();
-  if (/^expend/.test(lower) || lower === 'exp') return 'Expendables';
-  if (/^rotab/.test(lower) || lower === 'rot') return 'Rotables';
-  if (/^consum/.test(lower) || lower === 'con') return 'Consumables';
-  if (/^tool/.test(lower) || lower === 'tl') return 'Tools';
+  if (/^expend|\bexpendables?\b|مستهلكات طيران/.test(lower) || lower === 'exp') return 'Expendables';
+  if (/^rotab|\brotable?s?\b|قطع دوارة/.test(lower) || lower === 'rot') return 'Rotables';
+  if (/^consum|\bconsumables?\b|مواد استهلاكية/.test(lower) || lower === 'con') return 'Consumables';
+  if (/^tool|\btools?\b|عدد وأدوات/.test(lower) || lower === 'tl') return 'Tools';
   return clean;
 }
 
