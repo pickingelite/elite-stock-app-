@@ -40,18 +40,12 @@ import {
   upsertCatalogItems,
 } from './utils/catalogDb';
 import {
-  batchDeleteCatalogFromCloud,
   batchDeleteComparisonReviewsCloud,
   batchDeleteCountedItemsCloud,
-  batchWriteCatalogToCloud,
   deleteOwnerInviteCloud,
   fetchSessionDataFromCloud,
   flushPendingOutbox,
-  queueCatalogBatchDeletes,
-  queueCatalogBatchUpserts,
   saveSecuritySettingsCloud,
-  seedPreloadedCatalogToCloudOnce,
-  subscribeToCatalogItems,
   subscribeToCategories,
   subscribeToOwnerInvites,
   subscribeToSecuritySettings,
@@ -491,7 +485,6 @@ export default function App() {
     });
 
     let unsubCats: (() => void) | undefined;
-    let unsubCatalog: (() => void) | undefined;
     let unsubInvites: (() => void) | undefined;
     let unsubNotifications: (() => void) | undefined;
     let unsubSecurity: (() => void) | undefined;
@@ -502,39 +495,6 @@ export default function App() {
         for (const b of BUILTIN_CATEGORIES) map.set(b.id, b);
         for (const c of cloudCats) map.set(c.id, c);
         setCategories(Array.from(map.values()));
-      });
-
-      void seedPreloadedCatalogToCloudOnce(PRELOADED_CATALOG, LEGACY_DUMMY_BARCODES);
-
-      unsubCatalog = subscribeToCatalogItems((cloudCatalog, fromCache) => {
-        const cloudSeeded =
-          localStorage.getItem('elite_stock_catalog_cloud_seeded_v2') === '1';
-        if (!fromCache || cloudCatalog.length > 0 || cloudSeeded) {
-          const pending = getPendingOutbox();
-          const pendingUpsertsMap = new Map<string, CatalogItem>();
-          for (const m of pending) {
-            if (m.type === 'upsert-catalog') {
-              const it = m.payload as CatalogItem;
-              if (it?.barcode?.trim()) pendingUpsertsMap.set(it.barcode.trim(), it);
-            }
-          }
-          for (const [code, it] of inFlightCatalogUpsertsRef.current.entries()) {
-            pendingUpsertsMap.set(code, it);
-          }
-          const pendingDeletes = new Set(
-            pending.filter((m) => m.type === 'delete-catalog').map((m) => m.docId.trim())
-          );
-          for (const code of inFlightCatalogDeletesRef.current) {
-            pendingDeletes.add(code);
-          }
-          if (cloudCatalog.length > 0 || cloudSeeded) {
-            void syncCatalogFromCloudSnapshot({
-              cloudItems: cloudCatalog,
-              pendingUpserts: Array.from(pendingUpsertsMap.values()),
-              pendingDeletes,
-            }).then(() => setCatalogVersion((v) => v + 1));
-          }
-        }
       });
 
       const isVerifiedOwner = Boolean(
@@ -600,7 +560,6 @@ export default function App() {
       unsubSessions();
       unsubTeam();
       unsubCats?.();
-      unsubCatalog?.();
       unsubInvites?.();
       unsubNotifications?.();
       unsubSecurity?.();
@@ -983,15 +942,6 @@ export default function App() {
           });
         }
         setCatalogVersion((v) => v + 1);
-        if (catalogRows.length <= 500) {
-          queueCatalogBatchUpserts(catalogRows);
-          setPendingCount(getPendingOutbox().length);
-          void runFlush();
-        } else if (navigator.onLine && auth.currentUser) {
-          void batchWriteCatalogToCloud(catalogRows).catch(() => {
-            // Keep all rows safely persisted in IndexedDB when cloud quota is reached
-          });
-        }
       } catch {
         // Keep UI non-blocking if local IDB or cloud quota fails
       }
@@ -1795,130 +1745,21 @@ export default function App() {
   const handleSyncCatalogItems = async (items: CatalogItem[]) => {
     const validItems = items.filter((i) => i.barcode?.trim());
     if (validItems.length === 0) return;
-
-    const isLargeBulk = validItems.length > 500;
-    for (const item of validItems) {
-      const code = item.barcode.trim();
-      inFlightCatalogDeletesRef.current.delete(code);
-      if (!isLargeBulk) {
-        inFlightCatalogUpsertsRef.current.set(code, item);
-      }
-    }
+    await upsertCatalogItems(validItems);
     setCatalogVersion((v) => v + 1);
-
-    if (isLargeBulk) {
-      if (navigator.onLine && auth.currentUser) {
-        void batchWriteCatalogToCloud(validItems).catch(() => {
-          // Local IndexedDB already holds all imported items safely
-        });
-      }
-      return;
-    }
-
-    try {
-      if (!navigator.onLine || !auth.currentUser) {
-        queueCatalogBatchUpserts(validItems);
-        setPendingCount(getPendingOutbox().length);
-        setSyncStatus(!navigator.onLine ? 'offline' : 'pending');
-        return;
-      }
-      await batchWriteCatalogToCloud(validItems);
-      setPendingCount(getPendingOutbox().length);
-      setSyncStatus(getPendingOutbox().length > 0 ? 'pending' : 'synced');
-    } catch {
-      queueCatalogBatchUpserts(validItems);
-      setPendingCount(getPendingOutbox().length);
-      setSyncStatus('pending');
-    } finally {
-      for (const item of validItems) {
-        inFlightCatalogUpsertsRef.current.delete(item.barcode.trim());
-      }
-    }
   };
 
   const handleDeleteCatalogItems = async (barcodesOrIds: string[]) => {
     const cleaned = Array.from(new Set(barcodesOrIds.map((b) => b.trim()).filter(Boolean)));
     if (cleaned.length === 0) return;
-
-    const targetSet = new Set(cleaned);
-    const existingAll = await getAllCatalogItems().catch(() => [] as CatalogItem[]);
-    const affectedBarcodes = new Set<string>();
-    const remainingBarcodes = new Set<string>();
-
-    for (const item of existingAll) {
-      const id = computeCatalogItemId(item);
-      const code = item.barcode.trim();
-      if (targetSet.has(id) || targetSet.has(code)) {
-        if (code) affectedBarcodes.add(code);
-      } else if (code) {
-        remainingBarcodes.add(code);
-      }
-    }
-
-    const cloudDeleteBarcodes =
-      existingAll.length === 0
-        ? cleaned
-        : Array.from(affectedBarcodes).filter((code) => !remainingBarcodes.has(code));
-
-    for (const code of cloudDeleteBarcodes) {
-      inFlightCatalogUpsertsRef.current.delete(code);
-      inFlightCatalogDeletesRef.current.add(code);
-    }
-
     await deleteCatalogItemsByBarcodes(cleaned);
     setCatalogVersion((v) => v + 1);
-
-    if (cloudDeleteBarcodes.length === 0) return;
-
-    try {
-      if (!navigator.onLine || !auth.currentUser) {
-        queueCatalogBatchDeletes(cloudDeleteBarcodes);
-        setPendingCount(getPendingOutbox().length);
-        setSyncStatus(!navigator.onLine ? 'offline' : 'pending');
-        return;
-      }
-      await batchDeleteCatalogFromCloud(cloudDeleteBarcodes);
-      setPendingCount(getPendingOutbox().length);
-      setSyncStatus(getPendingOutbox().length > 0 ? 'pending' : 'synced');
-    } catch {
-      queueCatalogBatchDeletes(cloudDeleteBarcodes);
-      setPendingCount(getPendingOutbox().length);
-      setSyncStatus('pending');
-    } finally {
-      for (const code of cloudDeleteBarcodes) {
-        inFlightCatalogDeletesRef.current.delete(code);
-      }
-    }
   };
 
   const handleClearLocalCatalog = useCallback(async () => {
-    const existing = await getAllCatalogItems().catch(() => [] as CatalogItem[]);
-    const barcodes = existing.map((i) => i.barcode.trim()).filter(Boolean);
-    for (const code of barcodes) {
-      inFlightCatalogUpsertsRef.current.delete(code);
-      inFlightCatalogDeletesRef.current.add(code);
-    }
     await clearCatalogDb();
     saveCatalogMeta(null);
     setCatalogVersion((v) => v + 1);
-    try {
-      if (barcodes.length > 0) {
-        if (navigator.onLine && auth.currentUser) {
-          await batchDeleteCatalogFromCloud(barcodes);
-        } else {
-          queueCatalogBatchDeletes(barcodes);
-        }
-      }
-    } catch {
-      if (barcodes.length > 0) {
-        queueCatalogBatchDeletes(barcodes);
-      }
-    } finally {
-      for (const code of barcodes) {
-        inFlightCatalogDeletesRef.current.delete(code);
-      }
-      setPendingCount(getPendingOutbox().length);
-    }
   }, []);
 
   const handleSaveCategory = (cat: ProductCategory) => {
