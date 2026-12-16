@@ -63,7 +63,6 @@ export interface ProductCategory {
 }
 
 export interface CatalogItem {
-  id?: string;
   barcode: string;
   gtin14?: string;
   nameAr: string;
@@ -74,19 +73,17 @@ export interface CatalogItem {
   actualLocation?: string;
   traxLocation?: string;
   traxCategory?: string;
-  bin?: string;
-  batchBarcode?: string;
   pn?: string;
-  description?: string;
   sn?: string;
-  allQty?: number;
-  actualQty?: number;
-  variance?: number;
+  systemQty?: number;
   note?: string;
   imageUrl?: string;
   source: 'imported' | 'learned';
   updatedAt: number;
-  extraColumns?: Record<string, string | number>;
+  extraColumns?: Record<string, any>;
+  batchBarcode?: string;
+  description?: string;
+  bin?: string;
 }
 
 export interface StocktakeSession {
@@ -119,13 +116,6 @@ export interface CountedItem {
   name: string;
   category: string;
   shelf?: string;
-  actualCategory?: string;
-  actualLocation?: string;
-  traxLocation?: string;
-  traxCategory?: string;
-  bin?: string;
-  pn?: string;
-  sn?: string;
   expiryDate: string;
   batchNumber?: string;
   quantity: number;
@@ -135,7 +125,6 @@ export interface CountedItem {
   userBreakdown: Record<string, number>;
   imageUrl?: string;
   updatedAt: number;
-  extraColumns?: Record<string, string | number>;
 }
 
 export interface SystemStockItem {
@@ -147,18 +136,17 @@ export interface SystemStockItem {
   actualLocation?: string;
   traxLocation?: string;
   traxCategory?: string;
-  bin?: string;
-  batchBarcode?: string;
   pn?: string;
-  description?: string;
   sn?: string;
-  allQty?: number;
-  actualQty?: number;
-  variance?: number;
   note?: string;
   systemQty: number;
   imageUrl?: string;
-  extraColumns?: Record<string, string | number>;
+}
+
+export interface TraxHierarchyFilter {
+  actualLocation: string;
+  traxLocation: string;
+  bin: string;
 }
 
 export interface UserSystemStockDataset {
@@ -206,12 +194,8 @@ export interface ComparisonRow {
   actualLocation?: string;
   traxLocation?: string;
   traxCategory?: string;
-  bin?: string;
   pn?: string;
   sn?: string;
-  excelActualQty?: number;
-  excelVariance?: number;
-  excelNote?: string;
   systemQty: number;
   countedQty: number;
   difference: number;

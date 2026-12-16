@@ -1,6 +1,7 @@
 import { ChangeEvent, FormEvent, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
+  Camera,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
@@ -31,12 +32,15 @@ import { StocktakingStrings } from '../data/stocktakingStrings';
 import {
   AppUser,
   CatalogItem,
+  ComparisonReview,
+  ComparisonRow,
   CountedItem,
   Locale,
   OwnerInvite,
   ProductCategory,
   StocktakeSession,
   SystemStockItem,
+  TraxHierarchyFilter,
   UnknownItemMode,
   UserLocationMode,
   UserPermissions,
@@ -45,10 +49,7 @@ import {
 } from '../types/stocktaking';
 import {
   bulkUpdateCatalogShelf,
-  clearCatalogDb,
-  computeCatalogItemId,
   getAllCatalogItems,
-  replaceImportedCatalogItems,
   updateCatalogItemShelf,
   upsertCatalogItems,
 } from '../utils/catalogDb';
@@ -59,18 +60,12 @@ import {
   exportQuickCountExcel,
   parseCatalogExcel,
   parseSystemStockExcel,
+  parseSystemStockExcelWithStores,
 } from '../utils/excelData';
 import {
   provisionEmailPasswordAccount,
   sendResetPassword,
 } from '../utils/firebase';
-import {
-  EMPTY_HIERARCHY_FILTER,
-  formatAssignedShelvesSummary,
-  HierarchyFilterState,
-  HierarchySourceItem,
-  itemMatchesHierarchyFilter,
-} from '../utils/hierarchy';
 import {
   compressImageFileToDataUrl,
   sanitizeItemImageUrl,
@@ -86,17 +81,29 @@ import {
   mergeSessionSystemStocks,
 } from '../utils/sessionAccess';
 import {
-  extractOwnerPins,
+  DEFAULT_OWNER_SECURITY_PIN,
+  LockedBaselineMetadata,
   SecurityPasswordRecord,
-  verifyOwnerSecretCode,
+  verifyOwnerSecurityCode,
 } from '../utils/securityCrypto';
-import { CatalogLockMeta, loadCatalogMeta, saveCatalogMeta } from '../utils/storage';
-import { SessionComparisonDataset } from './ComparisonTab';
+import {
+  computeSessionComparisonRows,
+  SessionComparisonDataset,
+} from './ComparisonTab';
 import { DashboardModal } from './DashboardModal';
-import { HierarchicalFilterBar } from './HierarchicalFilterBar';
-import { LocationTreePicker } from './LocationTreePicker';
-import { OwnerSecretCodeModal } from './OwnerSecretCodeModal';
+import {
+  EMPTY_TRAX_HIERARCHY_FILTER,
+  HierarchicalFilterBar,
+  HierarchicalItemLike,
+  matchesTraxHierarchy,
+} from './HierarchicalFilterBar';
+import { HierarchicalLocationSelector } from './HierarchicalLocationSelector';
+import { OwnerPinModal } from './OwnerPinModal';
 import { PermissionsMatrix } from './PermissionsMatrix';
+import {
+  compactHierarchyScopes,
+  formatHierarchyScopeTag,
+} from '../utils/hierarchyScope';
 
 interface OwnerDashboardProps {
   locale: Locale;
@@ -168,7 +175,15 @@ interface OwnerDashboardProps {
   onSaveCategory: (category: ProductCategory) => void;
   onDeleteCategory: (categoryId: string) => void;
   securityConfig?: SecurityPasswordRecord | null;
+  lockedBaseline?: LockedBaselineMetadata | null;
   onSaveSecurityPassword?: (password: string) => Promise<boolean> | boolean;
+  onSplitExcelIntoHierarchicalSessions?: (
+    items: SystemStockItem[],
+    fileName: string
+  ) => number;
+  sessionReviews?: Record<string, ComparisonReview>;
+  onUpsertComparisonReview?: (review: ComparisonReview) => void;
+  onInlineEditCountedQty?: (row: ComparisonRow, newQty: number) => Promise<void> | void;
   onNotify: (message: string, variant?: 'success' | 'error' | 'info') => void;
 }
 
@@ -209,13 +224,18 @@ export function OwnerDashboard({
   onSaveCategory,
   onDeleteCategory,
   securityConfig = null,
+  lockedBaseline = null,
   onSaveSecurityPassword,
+  onSplitExcelIntoHierarchicalSessions,
+  sessionReviews = {},
+  onUpsertComparisonReview,
+  onInlineEditCountedQty,
   onNotify,
 }: OwnerDashboardProps) {
   const ow = strings.owner;
   const ownerPerms = useMemo(() => resolveUserPermissions(currentUser), [currentUser]);
   const [subTab, setSubTab] = useState<OwnerSubTab>('sessions');
-  const [catalogPageSize, setCatalogPageSize] = useState<number>(50);
+  const CATALOG_PAGE_SIZE = 50;
 
   // Sessions state
   const [clientName, setClientName] = useState('');
@@ -282,40 +302,21 @@ export function OwnerDashboard({
   const [memberName, setMemberName] = useState('');
   const [memberPin, setMemberPin] = useState('');
   const [memberRole, setMemberRole] = useState<UserRole>('counter');
-  const [memberAssignedShelves, setMemberAssignedShelves] = useState<string[]>([]);
+  const [memberAssignedScopes, setMemberAssignedScopes] = useState<string[]>([]);
   const [memberPermissions, setMemberPermissions] = useState<UserPermissions>(() =>
     getDefaultPermissionsForRole('counter')
   );
   const [editingTeamId, setEditingTeamId] = useState<string | null>(null);
   const [editingTeamRole, setEditingTeamRole] = useState<UserRole>('counter');
-  const [editingTeamShelves, setEditingTeamShelves] = useState<string[]>([]);
+  const [editingTeamAssignedScopes, setEditingTeamAssignedScopes] = useState<string[]>([]);
   const [editingTeamPerms, setEditingTeamPerms] = useState<UserPermissions>(() =>
     getDefaultPermissionsForRole('counter')
   );
 
-  // Secret code lock confirmation state (catalog clear / Excel replace / delete)
-  const [pendingSecretAction, setPendingSecretAction] = useState<{
-    description: string;
-    run: () => Promise<void> | void;
-  } | null>(null);
-
-  const ownerPins = useMemo(
-    () => extractOwnerPins(teamAccounts, currentUser),
-    [teamAccounts, currentUser]
-  );
-
-  // Security Password state (Cancel Session & Catalog Protection)
+  // Security Password state (Cancel Session Protection)
   const [newSecurityPassword, setNewSecurityPassword] = useState('');
   const [showSecurityPassword, setShowSecurityPassword] = useState(false);
   const [isSavingSecurityPassword, setIsSavingSecurityPassword] = useState(false);
-
-  // Verified Catalog Secret Code Modal state
-  const [showCatalogSecretCodeModal, setShowCatalogSecretCodeModal] = useState(false);
-  const [verifyCurrentSecretCode, setVerifyCurrentSecretCode] = useState('');
-  const [showVerifyCurrentCode, setShowVerifyCurrentCode] = useState(false);
-  const [newCatalogSecretCode, setNewCatalogSecretCode] = useState('');
-  const [showNewCatalogSecretCode, setShowNewCatalogSecretCode] = useState(false);
-  const [catalogSecretModalError, setCatalogSecretModalError] = useState('');
 
   // Owner Invites state (with Password Eye toggle + Password Reset + Granular Permissions!)
   const [inviteEmail, setInviteEmail] = useState('');
@@ -335,17 +336,12 @@ export function OwnerDashboard({
 
   // Catalog state
   const [catalogItems, setCatalogItems] = useState<CatalogItem[]>([]);
-  const [catalogMeta, setCatalogMeta] = useState<CatalogLockMeta | null>(() => loadCatalogMeta());
-  const [catalogHierarchyFilter, setCatalogHierarchyFilter] = useState<HierarchyFilterState>(
-    EMPTY_HIERARCHY_FILTER
-  );
   const [catalogSearch, setCatalogSearch] = useState('');
   const [catalogPage, setCatalogPage] = useState(1);
   const [selectedBarcodes, setSelectedBarcodes] = useState<string[]>([]);
   const [bulkShelf, setBulkShelf] = useState('');
   const [confirmDeleteSelected, setConfirmDeleteSelected] = useState(false);
   const [isCatalogBusy, setIsCatalogBusy] = useState(false);
-  const [isCatalogLoading, setIsCatalogLoading] = useState(false);
   const [newSkuBarcode, setNewSkuBarcode] = useState('');
   const [newSkuNameAr, setNewSkuNameAr] = useState('');
   const [newSkuNameEn, setNewSkuNameEn] = useState('');
@@ -358,12 +354,50 @@ export function OwnerDashboard({
   const [activeExcelPicturesPage, setActiveExcelPicturesPage] = useState(1);
   const [showCreateExcelPictures, setShowCreateExcelPictures] = useState(false);
   const [createExcelPicturesSearch, setCreateExcelPicturesSearch] = useState('');
+  const [sessionHierarchyFilter, setSessionHierarchyFilter] = useState<TraxHierarchyFilter>(
+    EMPTY_TRAX_HIERARCHY_FILTER
+  );
+  const [sessionTableSearch, setSessionTableSearch] = useState('');
+  const [sessionTablePage, setSessionTablePage] = useState(1);
+  const [sessionQtyDraftByKey, setSessionQtyDraftByKey] = useState<Record<string, string>>({});
+  const [sessionNoteDraftByKey, setSessionNoteDraftByKey] = useState<Record<string, string>>({});
+  const [savingSessionQtyKey, setSavingSessionQtyKey] = useState<string | null>(null);
+  const [pinGuard, setPinGuard] = useState<{
+    title: string;
+    description: string;
+    confirmLabel?: string;
+    danger?: boolean;
+    action: () => Promise<void> | void;
+  } | null>(null);
+  const skipFilterResetOnSessionChangeRef = useRef(false);
   const catalogUploadRef = useRef<HTMLInputElement | null>(null);
   const selectAllRef = useRef<HTMLInputElement | null>(null);
+
+  const requestOwnerPin = (cfg: {
+    title: string;
+    description: string;
+    confirmLabel?: string;
+    danger?: boolean;
+    action: () => Promise<void> | void;
+  }) => {
+    setPinGuard(cfg);
+  };
 
   // Categories state
   const [catNameAr, setCatNameAr] = useState('');
   const [catNameEn, setCatNameEn] = useState('');
+
+  useEffect(() => {
+    if (skipFilterResetOnSessionChangeRef.current) {
+      skipFilterResetOnSessionChangeRef.current = false;
+      setSessionTablePage(1);
+      return;
+    }
+    setSessionTableSearch('');
+    setSessionTablePage(1);
+    setSessionQtyDraftByKey({});
+    setSessionNoteDraftByKey({});
+  }, [activeSession?.id]);
 
   useEffect(() => {
     if (!cancelSessionTarget && !previewImageUrl) return;
@@ -399,87 +433,134 @@ export function OwnerDashboard({
   const effectiveSubTab = allowedSubTabs.includes(subTab) ? subTab : allowedSubTabs[0];
 
   const refreshLocalCatalog = async () => {
-    setIsCatalogLoading(true);
-    try {
-      const all = await getAllCatalogItems();
-      setCatalogItems(all);
-      setCatalogMeta(loadCatalogMeta());
-    } finally {
-      setIsCatalogLoading(false);
-    }
+    const all = await getAllCatalogItems();
+    setCatalogItems(all);
   };
 
   useEffect(() => {
     void refreshLocalCatalog();
   }, [effectiveSubTab, catalogVersion]);
 
-  const requestSecretAction = (description: string, run: () => Promise<void> | void) => {
-    setPendingSecretAction({ description, run });
-  };
+  const sessionNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const s of sessions) map.set(s.id, s.clientName);
+    return map;
+  }, [sessions]);
 
-  const allHierarchySourceItems = useMemo<HierarchySourceItem[]>(() => {
-    const seen = new Set<string>();
-    const out: HierarchySourceItem[] = [];
-    const pushItem = (
-      item: HierarchySourceItem & { barcode?: string; pn?: string; sn?: string }
-    ) => {
-      const k = [
-        (item.barcode || '').trim().toLowerCase(),
-        (item.actualCategory || item.category || '').trim().toLowerCase(),
-        (item.actualLocation || '').trim().toLowerCase(),
-        (item.traxLocation || '').trim().toLowerCase(),
-        (item.bin || item.shelf || '').trim().toLowerCase(),
-        (item.sn || '').trim().toLowerCase(),
-      ].join('|');
-      if (k !== '|||||' && seen.has(k)) return;
-      seen.add(k);
-      out.push(item);
-    };
-
-    for (const s of createPreStockItems) pushItem(s);
-    for (const s of systemStock) pushItem(s);
-    for (const ds of Object.values(userSystemStocks)) {
-      for (const s of ds.items) pushItem(s);
-    }
-    for (const ds of Object.values(sessionDatasets)) {
-      for (const s of ds.systemStock || []) pushItem(s);
-      for (const uDs of Object.values(ds.userSystemStocks || {})) {
-        for (const s of uDs.items || []) pushItem(s);
-      }
-    }
-    for (const c of catalogItems) pushItem(c);
-    return out;
-  }, [createPreStockItems, systemStock, userSystemStocks, sessionDatasets, catalogItems]);
-
-  const hierarchyFilteredCatalog = useMemo(
-    () =>
-      catalogItems.filter((item) =>
-        itemMatchesHierarchyFilter(item, catalogHierarchyFilter)
-      ),
-    [catalogItems, catalogHierarchyFilter]
+  const activeSessions = useMemo(
+    () => sessions.filter((s) => s.status === 'active'),
+    [sessions]
+  );
+  const archivedSessions = useMemo(
+    () => sessions.filter((s) => s.status === 'archived'),
+    [sessions]
   );
 
+  // Aggregate all hierarchy items from all active sessions (without double-counting activeSession),
+  // falling back to local IndexedDB catalog when session datasets are empty.
+  const allHierarchySourceItems = useMemo<HierarchicalItemLike[]>(() => {
+    const combined: HierarchicalItemLike[] = [];
+    const seenSessionIds = new Set<string>();
+    const appendStockList = (list?: SystemStockItem[]) => {
+      if (!Array.isArray(list)) return;
+      for (const it of list) {
+        combined.push({
+          actualCategory: it.actualCategory,
+          category: it.category,
+          actualLocation: it.actualLocation,
+          traxLocation: it.traxLocation,
+          shelf: it.shelf,
+        });
+      }
+    };
+
+    for (const [sessId, sessDs] of Object.entries(sessionDatasets)) {
+      seenSessionIds.add(sessId);
+      appendStockList(sessDs?.systemStock);
+      if (sessDs?.userSystemStocks) {
+        for (const uds of Object.values(sessDs.userSystemStocks)) {
+          appendStockList(uds?.items);
+        }
+      }
+    }
+
+    if (activeSession && !seenSessionIds.has(activeSession.id)) {
+      appendStockList(systemStock);
+      for (const ds of Object.values(userSystemStocks)) {
+        appendStockList(ds?.items);
+      }
+    }
+
+    if (combined.length === 0) {
+      for (const item of catalogItems) {
+        combined.push({
+          actualCategory: item.actualCategory,
+          category: item.category,
+          actualLocation: item.actualLocation,
+          traxLocation: item.traxLocation,
+          shelf: item.shelf,
+        });
+      }
+    }
+    return combined;
+  }, [catalogItems, activeSession, systemStock, userSystemStocks, sessionDatasets]);
+
+  const totalBaselineItemCount = useMemo(() => {
+    let total = 0;
+    const seen = new Set<string>();
+    for (const s of activeSessions) {
+      seen.add(s.id);
+      const count =
+        s.id === activeSession?.id
+          ? systemStock.length
+          : sessionDatasets[s.id]?.systemStock?.length ?? 0;
+      total += count;
+    }
+    if (activeSession && !seen.has(activeSession.id)) {
+      total += systemStock.length;
+    }
+    return total;
+  }, [activeSessions, activeSession, systemStock.length, sessionDatasets]);
+
+  const effectiveLockedBaseline = useMemo<LockedBaselineMetadata | null>(() => {
+    if (lockedBaseline && lockedBaseline.itemCount > 0) {
+      return {
+        ...lockedBaseline,
+        itemCount: Math.max(lockedBaseline.itemCount, totalBaselineItemCount),
+      };
+    }
+    if (totalBaselineItemCount > 0) {
+      return {
+        fileName: systemFileName || activeSession?.systemFileName || 'Baseline Catalog',
+        approvedAtMs: activeSession?.updatedAt || activeSession?.createdAt || Date.now(),
+        itemCount: totalBaselineItemCount,
+        categoriesCount: activeSessions.length,
+      };
+    }
+    return null;
+  }, [lockedBaseline, totalBaselineItemCount, systemFileName, activeSession, activeSessions.length]);
+
   const filteredCatalog = useMemo(
-    () => searchCatalogInMemory(hierarchyFilteredCatalog, catalogSearch),
-    [hierarchyFilteredCatalog, catalogSearch]
+    () => searchCatalogInMemory(catalogItems, catalogSearch),
+    [catalogItems, catalogSearch]
   );
 
   const totalCatalogPages = Math.max(
     1,
-    Math.ceil(filteredCatalog.length / catalogPageSize)
+    Math.ceil(filteredCatalog.length / CATALOG_PAGE_SIZE)
   );
   const safeCatalogPage = Math.min(catalogPage, totalCatalogPages);
   const pagedCatalogItems = useMemo(() => {
-    const start = (safeCatalogPage - 1) * catalogPageSize;
-    return filteredCatalog.slice(start, start + catalogPageSize);
-  }, [filteredCatalog, safeCatalogPage, catalogPageSize]);
+    const start = (safeCatalogPage - 1) * CATALOG_PAGE_SIZE;
+    return filteredCatalog.slice(start, start + CATALOG_PAGE_SIZE);
+  }, [filteredCatalog, safeCatalogPage, CATALOG_PAGE_SIZE]);
 
   useEffect(() => {
     setCatalogPage(1);
-  }, [catalogSearch, catalogHierarchyFilter, catalogPageSize]);
+  }, [catalogSearch]);
 
   const visibleBarcodes = useMemo(
-    () => filteredCatalog.map((i) => computeCatalogItemId(i)),
+    () => filteredCatalog.map((i) => i.barcode),
     [filteredCatalog]
   );
 
@@ -526,20 +607,7 @@ export function OwnerDashboard({
     return list.sort((a, b) => (a.role === b.role ? 0 : a.role === 'counter' ? -1 : 1));
   }, [teamAccounts, ownerInvites]);
 
-  const sessionNameById = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const s of sessions) map.set(s.id, s.clientName);
-    return map;
-  }, [sessions]);
 
-  const activeSessions = useMemo(
-    () => sessions.filter((s) => s.status === 'active'),
-    [sessions]
-  );
-  const archivedSessions = useMemo(
-    () => sessions.filter((s) => s.status === 'archived'),
-    [sessions]
-  );
 
   const toggleCreateUserId = (uid: string) => {
     setAssignedUserIds((prev) =>
@@ -588,6 +656,21 @@ export function OwnerDashboard({
   ) => {
     setDraftUsers((prev) =>
       prev.map((row) => (row.tempId === tempId ? { ...row, ...patch } : row))
+    );
+  };
+
+  const toggleDraftUserShelf = (tempId: string, shelf: string) => {
+    setDraftUsers((prev) =>
+      prev.map((row) => {
+        if (row.tempId !== tempId) return row;
+        const exists = row.assignedShelves.includes(shelf);
+        return {
+          ...row,
+          assignedShelves: exists
+            ? row.assignedShelves.filter((s) => s !== shelf)
+            : [...row.assignedShelves, shelf],
+        };
+      })
     );
   };
 
@@ -682,29 +765,16 @@ export function OwnerDashboard({
         );
         return;
       }
-      const existingCount =
-        sessId === activeSession?.id
-          ? systemStock.length
-          : sessionDatasets[sessId]?.systemStock?.length ?? 0;
-
-      const commitUpload = () => {
-        if (onUploadSystemStockForSession) {
-          onUploadSystemStockForSession(sessId, items, file.name);
-        } else if (activeSession?.id === sessId) {
-          onUploadSystemStock(items, file.name);
-        }
-        const shelves = extractUniqueShelves(items);
-        onNotify(
-          ow.excelAttachedForSession(items.length, file.name, shelves.length),
-          'success'
-        );
-      };
-
-      if (existingCount > 0) {
-        requestSecretAction(`${ow.uploadPreStockExcelBtn} (${file.name})`, commitUpload);
-      } else {
-        commitUpload();
+      if (onUploadSystemStockForSession) {
+        onUploadSystemStockForSession(sessId, items, file.name);
+      } else if (activeSession?.id === sessId) {
+        onUploadSystemStock(items, file.name);
       }
+      const shelves = extractUniqueShelves(items);
+      onNotify(
+        ow.excelAttachedForSession(items.length, file.name, shelves.length),
+        'success'
+      );
     } catch {
       onNotify(
         locale === 'ar' ? 'تعذر قراءة ملف Excel.' : 'Could not read Excel file.',
@@ -976,6 +1046,33 @@ export function OwnerDashboard({
     });
   };
 
+  const handleToggleExistingUserShelf = (
+    sess: StocktakeSession,
+    acc: AppUser,
+    shelf: string
+  ) => {
+    const current = acc.assignedShelves || [];
+    const nextShelves = current.includes(shelf)
+      ? current.filter((s) => s !== shelf)
+      : [...current, shelf];
+    onSaveTeamAccount({
+      ...acc,
+      locationMode: 'restricted',
+      assignedShelves: nextShelves,
+    });
+    const nextMap = { ...(sess.userShelfMap || {}) };
+    if (nextShelves.length > 0) {
+      nextMap[acc.id] = nextShelves;
+    } else {
+      delete nextMap[acc.id];
+    }
+    onUpdateSession({
+      ...sess,
+      userShelfMap: nextMap,
+      updatedAt: Date.now(),
+    });
+  };
+
   const handleSaveSessionEdit = (sess: StocktakeSession) => {
     const cleanName = editClientName.trim() || sess.clientName;
     const sessionOwnedAccounts = teamAccounts.filter((acc) => acc.sessionId === sess.id);
@@ -1009,29 +1106,207 @@ export function OwnerDashboard({
     e.target.value = '';
     if (!file) return;
     try {
-      const items = await parseSystemStockExcel(file);
-      if (items.length === 0) {
+      const parsed = await parseSystemStockExcelWithStores(file);
+      if (parsed.items.length === 0) {
         onNotify(
           locale === 'ar' ? 'الملف فارغ أو لا يحتوي على بيانات صالحة.' : 'No valid rows found.',
           'error'
         );
         return;
       }
-      const commitUpload = () => {
-        onUploadSystemStock(items, file.name);
-        onNotify(ow.preStockLoadedStatus(items.length, file.name), 'success');
-      };
-      if (systemStock.length > 0) {
-        requestSecretAction(`${ow.uploadPreStockExcelBtn} (${file.name})`, commitUpload);
-      } else {
-        commitUpload();
+      if (parsed.hasTraxHierarchy && onSplitExcelIntoHierarchicalSessions) {
+        const createdCount = onSplitExcelIntoHierarchicalSessions(parsed.items, file.name);
+        if (createdCount > 0) {
+          setSessionHierarchyFilter(EMPTY_TRAX_HIERARCHY_FILTER);
+          setSessionTablePage(1);
+          return;
+        }
       }
+      onUploadSystemStock(parsed.items, file.name);
+      onNotify(ow.preStockLoadedStatus(parsed.items.length, file.name), 'success');
     } catch {
       onNotify(
         locale === 'ar' ? 'تعذر قراءة ملف Excel.' : 'Could not read Excel file.',
         'error'
       );
     }
+  };
+
+  // Build rows across ALL active hierarchical sessions (all 4 categories) when Trax sessions exist,
+  // so selecting any Actual Category / Actual Location / Trax location / bin filters live across all 41,628 items.
+  const hasHierarchicalSessions = useMemo(
+    () => activeSessions.some((s) => s.id.startsWith('sess_trax_')),
+    [activeSessions]
+  );
+
+  const activeSessionTableRows = useMemo<ComparisonRow[]>(() => {
+    const targetSessions = hasHierarchicalSessions
+      ? activeSessions.filter((s) => s.id.startsWith('sess_trax_'))
+      : activeSession
+        ? [activeSession]
+        : [];
+    if (targetSessions.length === 0) return [];
+
+    const allRows: ComparisonRow[] = [];
+    for (const sess of targetSessions) {
+      const isCurrent = sess.id === activeSession?.id;
+      const ds = sessionDatasets[sess.id];
+      const baseStock = isCurrent ? systemStock : ds?.systemStock || [];
+      const uStocks = isCurrent ? userSystemStocks : ds?.userSystemStocks || {};
+      const cItems = isCurrent ? countedItems : ds?.countedItems || [];
+      const revs = isCurrent ? sessionReviews : ds?.reviews || {};
+      const mergedSys = mergeSessionSystemStocks(baseStock, uStocks);
+      if (mergedSys.length === 0 && cItems.length === 0) continue;
+      const rows = computeSessionComparisonRows(
+        sess,
+        cItems,
+        mergedSys,
+        locale,
+        strings.quickCount.unnamedItem,
+        revs
+      );
+      for (const r of rows) {
+        allRows.push(r);
+      }
+    }
+    return allRows;
+  }, [
+    hasHierarchicalSessions,
+    activeSessions,
+    activeSession,
+    sessionDatasets,
+    countedItems,
+    systemStock,
+    userSystemStocks,
+    locale,
+    strings.quickCount.unnamedItem,
+    sessionReviews,
+  ]);
+
+  const filteredSessionTableRows = useMemo(() => {
+    const q = sessionTableSearch.trim().toLowerCase();
+    return activeSessionTableRows.filter((row) => {
+      if (!matchesTraxHierarchy(row, sessionHierarchyFilter)) return false;
+      if (!q) return true;
+      return (
+        row.barcode.toLowerCase().includes(q) ||
+        row.name.toLowerCase().includes(q) ||
+        (row.pn || '').toLowerCase().includes(q) ||
+        (row.sn || '').toLowerCase().includes(q) ||
+        (row.shelf || '').toLowerCase().includes(q) ||
+        (row.traxLocation || '').toLowerCase().includes(q) ||
+        (row.actualLocation || '').toLowerCase().includes(q) ||
+        (row.actualCategory || '').toLowerCase().includes(q) ||
+        (row.traxCategory || '').toLowerCase().includes(q) ||
+        (row.notes || '').toLowerCase().includes(q)
+      );
+    });
+  }, [activeSessionTableRows, sessionHierarchyFilter, sessionTableSearch]);
+
+  const SESSION_TABLE_PAGE_SIZE = 50;
+  const totalSessionTablePages = Math.max(
+    1,
+    Math.ceil(filteredSessionTableRows.length / SESSION_TABLE_PAGE_SIZE)
+  );
+  const safeSessionTablePage = Math.min(sessionTablePage, totalSessionTablePages);
+  const pagedSessionTableRows = useMemo(() => {
+    const start = (safeSessionTablePage - 1) * SESSION_TABLE_PAGE_SIZE;
+    return filteredSessionTableRows.slice(start, start + SESSION_TABLE_PAGE_SIZE);
+  }, [filteredSessionTableRows, safeSessionTablePage]);
+
+  const handleUpdateRowExcelImage = (row: ComparisonRow, rawUrl: string) => {
+    const targetSessionId = row.sessionId || activeSession?.id;
+    if (!targetSessionId) return;
+    const isCurrent = targetSessionId === activeSession?.id;
+    const stockList = isCurrent
+      ? systemStock
+      : sessionDatasets[targetSessionId]?.systemStock || [];
+    const fileName = isCurrent
+      ? systemFileName
+      : sessionDatasets[targetSessionId]?.systemFileName || '';
+    const cleanCode = row.barcode.trim().toLowerCase();
+    const cleanShelf = (row.shelf || '').trim().toLowerCase();
+    let idx = stockList.findIndex(
+      (s) =>
+        s.barcode.trim().toLowerCase() === cleanCode &&
+        (s.shelf || '').trim().toLowerCase() === cleanShelf &&
+        (s.actualLocation || '').trim().toLowerCase() ===
+          (row.actualLocation || '').trim().toLowerCase()
+    );
+    if (idx < 0) {
+      idx = stockList.findIndex(
+        (s) =>
+          s.barcode.trim().toLowerCase() === cleanCode &&
+          (s.shelf || '').trim().toLowerCase() === cleanShelf
+      );
+    }
+    if (idx < 0) {
+      idx = stockList.findIndex((s) => s.barcode.trim().toLowerCase() === cleanCode);
+    }
+    if (idx < 0) return;
+
+    const cleanUrl = sanitizeItemImageUrl(rawUrl);
+    const updated = stockList.map((item, i) => {
+      if (i !== idx) return item;
+      const next = { ...item };
+      if (cleanUrl) next.imageUrl = cleanUrl;
+      else delete next.imageUrl;
+      return next;
+    });
+    if (isCurrent) {
+      onUploadSystemStock(updated, fileName);
+    } else if (onUploadSystemStockForSession) {
+      onUploadSystemStockForSession(targetSessionId, updated, fileName);
+    }
+  };
+
+  const commitSessionRowQty = async (row: ComparisonRow) => {
+    if (!onInlineEditCountedQty) return;
+    if (!Object.prototype.hasOwnProperty.call(sessionQtyDraftByKey, row.key)) return;
+    const raw = (sessionQtyDraftByKey[row.key] ?? '').trim();
+    setSessionQtyDraftByKey((prev) => {
+      const copy = { ...prev };
+      delete copy[row.key];
+      return copy;
+    });
+    if (!raw) return;
+    const parsed = Number.parseInt(raw, 10);
+    if (Number.isNaN(parsed) || parsed < 0 || parsed === row.countedQty) return;
+    setSavingSessionQtyKey(row.key);
+    try {
+      await onInlineEditCountedQty(row, parsed);
+      onNotify(
+        locale === 'ar'
+          ? `تم حفظ الكمية المجرودة (${parsed}) محلياً ومزامنتها.`
+          : `Saved Actual Quantity (${parsed}) locally & queued chunk sync.`,
+        'success'
+      );
+    } finally {
+      setSavingSessionQtyKey((cur) => (cur === row.key ? null : cur));
+    }
+  };
+
+  const commitSessionRowNote = (row: ComparisonRow) => {
+    if (!onUpsertComparisonReview || !row.sessionId) return;
+    if (!Object.prototype.hasOwnProperty.call(sessionNoteDraftByKey, row.key)) return;
+    const nextNotes = (sessionNoteDraftByKey[row.key] ?? '').trim();
+    const existingNotes = (row.notes ?? '').trim();
+    setSessionNoteDraftByKey((prev) => {
+      const copy = { ...prev };
+      delete copy[row.key];
+      return copy;
+    });
+    if (nextNotes === existingNotes) return;
+    const rowKey = row.rowKey || row.key.slice(row.sessionId.length + 2);
+    onUpsertComparisonReview({
+      rowKey,
+      sessionId: row.sessionId,
+      matched: Boolean(row.matched),
+      matchedByName: row.matchedByName || '',
+      matchedAt: row.matchedAt,
+      notes: nextNotes,
+      updatedAt: Date.now(),
+    });
   };
 
   const handleMemberRoleSelectChange = (nextRole: UserRole) => {
@@ -1047,24 +1322,22 @@ export function OwnerDashboard({
   const handleAddTeamMember = (e: FormEvent) => {
     e.preventDefault();
     if (!memberName.trim() || !memberPin.trim()) return;
-    const cleanedShelves = Array.from(
-      new Set(memberAssignedShelves.map((s) => s.trim()).filter(Boolean))
-    );
+    const cleanedScopes = compactHierarchyScopes(memberAssignedScopes);
     onSaveTeamAccount({
       id: `team_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
       name: memberName.trim(),
       pin: memberPin.trim(),
       role: memberRole,
       isActive: true,
-      locationMode: cleanedShelves.length > 0 ? 'restricted' : 'unrestricted',
-      assignedShelves: cleanedShelves,
+      locationMode: cleanedScopes.length > 0 ? 'restricted' : 'unrestricted',
+      assignedShelves: cleanedScopes,
       canUploadExcel: Boolean(memberPermissions.canUploadExcel),
       permissions: { ...memberPermissions },
       createdAt: Date.now(),
     });
     setMemberName('');
     setMemberPin('');
-    setMemberAssignedShelves([]);
+    setMemberAssignedScopes([]);
     setMemberPermissions(getDefaultPermissionsForRole(memberRole));
     setShowAddMemberModal(false);
   };
@@ -1089,45 +1362,6 @@ export function OwnerDashboard({
     }
   };
 
-  const handleSubmitCatalogSecretCodeModal = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!onSaveSecurityPassword || isSavingSecurityPassword) return;
-    const currentClean = verifyCurrentSecretCode.trim();
-    const newClean = newCatalogSecretCode.trim();
-    setCatalogSecretModalError('');
-
-    if (!currentClean) {
-      setCatalogSecretModalError(ow.currentOwnerCodeWrongError);
-      return;
-    }
-    setIsSavingSecurityPassword(true);
-    try {
-      const authorized = await verifyOwnerSecretCode(
-        currentClean,
-        securityConfig,
-        ownerPins
-      );
-      if (!authorized) {
-        setCatalogSecretModalError(ow.currentOwnerCodeWrongError);
-        return;
-      }
-      if (newClean.length < 4) {
-        setCatalogSecretModalError(ow.securityPasswordMinLengthError);
-        return;
-      }
-      const ok = await onSaveSecurityPassword(newClean);
-      if (ok) {
-        setVerifyCurrentSecretCode('');
-        setNewCatalogSecretCode('');
-        setCatalogSecretModalError('');
-        setShowCatalogSecretCodeModal(false);
-        onNotify(ow.securityPasswordSavedToast, 'success');
-      }
-    } finally {
-      setIsSavingSecurityPassword(false);
-    }
-  };
-
   const handleConfirmCancelSession = async (e: FormEvent) => {
     e.preventDefault();
     if (!cancelSessionTarget || isVerifyingCancel) return;
@@ -1139,7 +1373,7 @@ export function OwnerDashboard({
     setIsVerifyingCancel(true);
     setCancelPasswordError('');
     try {
-      const authorized = await verifyOwnerSecretCode(clean, securityConfig, ownerPins);
+      const authorized = await verifyOwnerSecurityCode(clean, securityConfig);
       if (!authorized) {
         setCancelPasswordError(ow.cancelSessionWrongPassword);
         return;
@@ -1275,6 +1509,15 @@ export function OwnerDashboard({
     e.target.value = '';
     if (!file) return;
     try {
+      const parsedSys = await parseSystemStockExcelWithStores(file);
+      if (parsedSys.hasTraxHierarchy && parsedSys.items.length > 0 && onSplitExcelIntoHierarchicalSessions) {
+        const createdCount = onSplitExcelIntoHierarchicalSessions(parsedSys.items, file.name);
+        if (createdCount > 0) {
+          await refreshLocalCatalog();
+          return;
+        }
+      }
+
       const parsed = await parseCatalogExcel(file);
       if (parsed.length === 0) {
         onNotify(
@@ -1283,30 +1526,15 @@ export function OwnerDashboard({
         );
         return;
       }
-      const commitCatalogImport = async () => {
-        await replaceImportedCatalogItems(parsed);
-        await onSyncCatalogItems(parsed);
-        const meta: CatalogLockMeta = {
-          fileName: file.name,
-          itemCount: parsed.length,
-          lockedAtMs: Date.now(),
-        };
-        saveCatalogMeta(meta);
-        setCatalogMeta(meta);
-        await refreshLocalCatalog();
-        onNotify(
-          locale === 'ar'
-            ? `تم استيراد ${parsed.length.toLocaleString('en-US')} صنف وتنظيم التصنيفات تلقائياً.`
-            : `Imported ${parsed.length.toLocaleString('en-US')} SKUs and organized categories automatically.`,
-          'success'
-        );
-      };
-
-      if (catalogItems.length > 0) {
-        requestSecretAction(`${ow.importCatalogBtn} (${file.name})`, commitCatalogImport);
-      } else {
-        await commitCatalogImport();
-      }
+      await upsertCatalogItems(parsed);
+      await onSyncCatalogItems(parsed);
+      await refreshLocalCatalog();
+      onNotify(
+        locale === 'ar'
+          ? `تم استيراد ${parsed.length.toLocaleString('en-US')} صنف إلى الكتالوج.`
+          : `Imported ${parsed.length.toLocaleString('en-US')} SKUs to catalog.`,
+        'success'
+      );
     } catch {
       onNotify(locale === 'ar' ? 'تعذر قراءة ملف الكتالوج.' : 'Failed to import catalog.', 'error');
     }
@@ -1320,9 +1548,7 @@ export function OwnerDashboard({
       await bulkUpdateCatalogShelf(selectedBarcodes, cleanShelf);
       const targetSet = new Set(selectedBarcodes.map((b) => b.trim()));
       const updated = catalogItems
-        .filter(
-          (i) => targetSet.has(computeCatalogItemId(i)) || targetSet.has(i.barcode.trim())
-        )
+        .filter((i) => targetSet.has(i.barcode.trim()))
         .map((i) => ({ ...i, shelf: cleanShelf, updatedAt: Date.now() }));
       await onSyncCatalogItems(updated);
       await refreshLocalCatalog();
@@ -1358,59 +1584,24 @@ export function OwnerDashboard({
     }
   };
 
-  const handleDeleteSelectedCatalog = () => {
+  const handleDeleteSelectedCatalog = async () => {
     if (selectedBarcodes.length === 0 || isCatalogBusy) return;
-    const targets = [...selectedBarcodes];
-    requestSecretAction(ow.confirmDeleteSelectedBtn(targets.length), async () => {
-      setIsCatalogBusy(true);
-      try {
-        await onDeleteCatalogItems(targets);
-        await refreshLocalCatalog();
-        setSelectedBarcodes([]);
-        setConfirmDeleteSelected(false);
-        onNotify(ow.deletedSelectedToast(targets.length), 'success');
-      } catch {
-        onNotify(
-          locale === 'ar' ? 'تعذر حذف الأصناف المحددة.' : 'Failed to delete selected items.',
-          'error'
-        );
-      } finally {
-        setIsCatalogBusy(false);
-      }
-    });
-  };
-
-  const handleClearLocalCatalog = () => {
-    if (catalogItems.length === 0 || isCatalogBusy) return;
-    requestSecretAction(ow.clearLocalCatalogBtn, async () => {
-      setIsCatalogBusy(true);
-      try {
-        if (onClearLocalCatalog) {
-          await onClearLocalCatalog();
-        } else {
-          await clearCatalogDb();
-          saveCatalogMeta(null);
-        }
-        setCatalogMeta(null);
-        setSelectedBarcodes([]);
-        setConfirmDeleteSelected(false);
-        setCatalogHierarchyFilter(EMPTY_HIERARCHY_FILTER);
-        await refreshLocalCatalog();
-        onNotify(
-          locale === 'ar'
-            ? 'تم حذف الكتالوج المحلي بالكامل بعد التحقق من كود المالك.'
-            : 'Local catalog cleared after verifying Owner Secret Code.',
-          'success'
-        );
-      } catch {
-        onNotify(
-          locale === 'ar' ? 'تعذر حذف الكتالوج المحلي.' : 'Failed to clear local catalog.',
-          'error'
-        );
-      } finally {
-        setIsCatalogBusy(false);
-      }
-    });
+    setIsCatalogBusy(true);
+    try {
+      const count = selectedBarcodes.length;
+      await onDeleteCatalogItems(selectedBarcodes);
+      await refreshLocalCatalog();
+      setSelectedBarcodes([]);
+      setConfirmDeleteSelected(false);
+      onNotify(ow.deletedSelectedToast(count), 'success');
+    } catch {
+      onNotify(
+        locale === 'ar' ? 'تعذر حذف الأصناف المحددة.' : 'Failed to delete selected items.',
+        'error'
+      );
+    } finally {
+      setIsCatalogBusy(false);
+    }
   };
 
   const handlePickCompressedImage = async (
@@ -1472,9 +1663,8 @@ export function OwnerDashboard({
   };
 
   const handleSingleShelfSave = async (item: CatalogItem, shelf: string) => {
-    const itemKey = computeCatalogItemId(item);
-    await updateCatalogItemShelf(itemKey, shelf);
-    await onSyncCatalogItems([{ ...item, id: itemKey, shelf: shelf.trim(), updatedAt: Date.now() }]);
+    await updateCatalogItemShelf(item.barcode, shelf);
+    await onSyncCatalogItems([{ ...item, shelf: shelf.trim(), updatedAt: Date.now() }]);
     await refreshLocalCatalog();
   };
 
@@ -1575,25 +1765,37 @@ export function OwnerDashboard({
                   <p className="text-xs sm:text-sm text-neutral-600 dark:text-neutral-300">
                     {ow.preStockSectionDesc}
                   </p>
-                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                    <p
-                      className={`text-xs font-bold ${
-                        systemStock.length > 0
-                          ? 'text-emerald-700 dark:text-emerald-400'
-                          : 'text-neutral-500'
-                      }`}
-                    >
-                      {systemStock.length > 0
-                        ? ow.preStockLoadedStatus(systemStock.length, systemFileName)
-                        : ow.preStockNoneStatus}
-                    </p>
-                    {systemStock.length > 0 && (
-                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-[11px] font-extrabold text-amber-900 dark:text-amber-200">
-                        <Lock className="w-3 h-3 text-[#F75D08]" aria-hidden="true" />
-                        <span>{ow.lockedCatalogBadge}</span>
+                  <p
+                    className={`text-xs font-bold pt-0.5 ${
+                      systemStock.length > 0
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : 'text-neutral-500'
+                    }`}
+                  >
+                    {systemStock.length > 0
+                      ? ow.preStockLoadedStatus(systemStock.length, systemFileName)
+                      : ow.preStockNoneStatus}
+                  </p>
+                  {effectiveLockedBaseline && (
+                    <div className="pt-1.5 flex flex-wrap items-center gap-2">
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-100 dark:bg-emerald-950/60 border border-emerald-300 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300 text-[11px] font-extrabold">
+                        <Lock className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                        <span>
+                          {locale === 'ar'
+                            ? 'كتالوج معتمد ومقفل بكود المالك 🔒'
+                            : 'Approved & Locked Baseline (Owner PIN 🔒)'}
+                        </span>
                       </span>
-                    )}
-                  </div>
+                      <span className="text-[11px] font-bold text-neutral-600 dark:text-neutral-300">
+                        {effectiveLockedBaseline.fileName} ·{' '}
+                        {effectiveLockedBaseline.itemCount.toLocaleString('en-US')}{' '}
+                        {locale === 'ar' ? 'صنف' : 'items'} ·{' '}
+                        {new Date(effectiveLockedBaseline.approvedAtMs).toLocaleString(
+                          locale === 'ar' ? 'ar-JO' : 'en-US'
+                        )}
+                      </span>
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -1606,7 +1808,28 @@ export function OwnerDashboard({
                   />
                   <button
                     type="button"
-                    onClick={() => preStockInputRef.current?.click()}
+                    onClick={() => {
+                      if (effectiveLockedBaseline) {
+                        requestOwnerPin({
+                          title:
+                            locale === 'ar'
+                              ? 'استبدال / تحديث ملف الجرد المعتمد'
+                              : 'Replace / Update Approved Baseline Excel',
+                          description:
+                            locale === 'ar'
+                              ? `الملف الحالي (${effectiveLockedBaseline.fileName}) معتمد ومقفل بكود المالك (${effectiveLockedBaseline.itemCount.toLocaleString('en-US')} صنف). أدخل الكود السري للمالك للموافقة على رفع ملف جديد.`
+                              : `Current baseline (${effectiveLockedBaseline.fileName}, ${effectiveLockedBaseline.itemCount.toLocaleString('en-US')} items) is locked. Enter the Owner secret code to upload a new Excel file.`,
+                          confirmLabel:
+                            locale === 'ar' ? 'فتح اختيار ملف الإكسل' : 'Unlock & Choose Excel',
+                          danger: false,
+                          action: () => {
+                            preStockInputRef.current?.click();
+                          },
+                        });
+                      } else {
+                        preStockInputRef.current?.click();
+                      }
+                    }}
                     className="min-h-[44px] px-4 inline-flex items-center gap-2 text-xs sm:text-sm font-extrabold rounded-xl bg-[#F75D08] hover:bg-[#e15306] text-white cursor-pointer"
                   >
                     <Upload className="w-4 h-4" />
@@ -1649,11 +1872,23 @@ export function OwnerDashboard({
                       <button
                         type="button"
                         onClick={() =>
-                          requestSecretAction(ow.clearPreStockBtn, onClearSystemStock)
+                          requestOwnerPin({
+                            title:
+                              locale === 'ar'
+                                ? 'مسح بيانات ملف قبل الجرد'
+                                : 'Clear Pre-Stocktake Baseline Data',
+                            description:
+                              locale === 'ar'
+                                ? `سيتم مسح بيانات ملف الجرد (${systemStock.length.toLocaleString('en-US')} صنف) من الجلسة الحالية (${activeSession?.clientName || ''}). يتطلب كود المالك السري.`
+                                : `This will clear ${systemStock.length.toLocaleString('en-US')} baseline items from (${activeSession?.clientName || ''}). Owner secret code required.`,
+                            confirmLabel: locale === 'ar' ? 'تأكيد المسح' : 'Confirm Clear',
+                            danger: true,
+                            action: () => onClearSystemStock(),
+                          })
                         }
                         className="min-h-[44px] px-3 inline-flex items-center gap-1 text-xs font-bold rounded-xl border border-rose-300 text-rose-600 bg-white dark:bg-neutral-900 cursor-pointer"
                       >
-                        <Lock className="w-3.5 h-3.5" />
+                        <Trash2 className="w-4 h-4" />
                         <span>{ow.clearPreStockBtn}</span>
                       </button>
                     </>
@@ -1812,6 +2047,372 @@ export function OwnerDashboard({
                   </div>
                 );
               })()}
+            </section>
+          )}
+
+          {/* Auto Hierarchical Sessions (Actual Category -> Actual Location -> Trax location -> bin) */}
+          {(ownerPerms.canManageSessions || ownerPerms.canUploadExcel) && (
+            <section className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-4 sm:p-5 space-y-3.5 shadow-xs">
+              <div className="space-y-1">
+                <h3 className="text-sm sm:text-base font-extrabold text-neutral-900 dark:text-white flex items-center gap-2">
+                  <Layers className="w-5 h-5 text-[#F75D08]" aria-hidden="true" />
+                  <span>
+                    {locale === 'ar'
+                      ? 'التقسيم الهرمي التلقائي للجلسات (Actual Category ➔ Actual Location ➔ Trax location ➔ bin)'
+                      : 'Auto Hierarchical Sessions (Actual Category ➔ Actual Location ➔ Trax location ➔ bin)'}
+                  </span>
+                </h3>
+                <p className="text-xs text-neutral-600 dark:text-neutral-400">
+                  {locale === 'ar'
+                    ? `يتم قراءة وتنظيم جميع التصنيفات الأربعة والمواقع والرفوف تلقائياً فور رفع ملف الإكسل (${totalBaselineItemCount.toLocaleString('en-US')} صنف محفوظ محلياً في IndexedDB بدون استهلاك حصة Firestore).`
+                    : `All 4 categories, locations, and bins are parsed and organized automatically on Excel upload (${totalBaselineItemCount.toLocaleString('en-US')} items stored locally in IndexedDB with zero Firestore write cost).`}
+                </p>
+              </div>
+
+              {/* Quick Hierarchical Category Session Switcher */}
+              {activeSessions.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  {activeSessions.map((sess) => {
+                    const isSelectedSess = activeSession?.id === sess.id;
+                    const dsCount =
+                      sess.id === activeSession?.id
+                        ? systemStock.length
+                        : sessionDatasets[sess.id]?.systemStock?.length ?? 0;
+                    return (
+                      <button
+                        key={sess.id}
+                        type="button"
+                        onClick={() => {
+                          skipFilterResetOnSessionChangeRef.current = true;
+                          onSelectSession(sess.id);
+                          setSessionHierarchyFilter(EMPTY_TRAX_HIERARCHY_FILTER);
+                          setSessionTablePage(1);
+                        }}
+                        className={`min-h-[36px] px-3 inline-flex items-center gap-1.5 rounded-xl border text-xs font-extrabold transition-colors cursor-pointer ${
+                          isSelectedSess
+                            ? 'bg-[#F75D08] text-white border-[#F75D08]'
+                            : 'bg-neutral-50 dark:bg-neutral-950 text-neutral-800 dark:text-neutral-200 border-neutral-200 dark:border-neutral-700 hover:border-[#F75D08]'
+                        }`}
+                      >
+                        <span dir="ltr">{sess.clientName}</span>
+                        {dsCount > 0 && (
+                          <span
+                            className={`px-1.5 py-0.5 rounded-md font-mono text-[10px] ${
+                              isSelectedSess
+                                ? 'bg-white/20 text-white'
+                                : 'bg-neutral-200/80 dark:bg-neutral-800 text-neutral-700 dark:text-neutral-300'
+                            }`}
+                          >
+                            {dsCount.toLocaleString('en-US')}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Hierarchical Cascading Filter + English Data Table */}
+              {activeSessionTableRows.length > 0 && (
+                <div className="pt-3 border-t border-neutral-200 dark:border-neutral-800 space-y-3">
+                  <HierarchicalFilterBar
+                    items={activeSessionTableRows}
+                    value={sessionHierarchyFilter}
+                    onChange={(next) => {
+                      setSessionHierarchyFilter(next);
+                      setSessionTablePage(1);
+                    }}
+                    locale={locale}
+                  />
+
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div className="relative flex-1 max-w-md">
+                      <Search
+                        className="w-4 h-4 text-neutral-400 absolute top-1/2 -translate-y-1/2 start-3 pointer-events-none"
+                        aria-hidden="true"
+                      />
+                      <input
+                        type="text"
+                        value={sessionTableSearch}
+                        onChange={(e) => {
+                          setSessionTableSearch(e.target.value);
+                          setSessionTablePage(1);
+                        }}
+                        placeholder={
+                          locale === 'ar'
+                            ? 'بحث شامل (batch/barcod، pn، description، sn، bin، location...)'
+                            : 'Search batch/barcode, pn, description, sn, bin, location...'
+                        }
+                        className="w-full min-h-[40px] ps-9 pe-3 rounded-xl border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-xs sm:text-sm focus:outline-none focus:border-[#F75D08]"
+                      />
+                    </div>
+                    <p className="text-xs font-bold text-neutral-600 dark:text-neutral-400">
+                      {locale === 'ar'
+                        ? `المعروض: ${filteredSessionTableRows.length.toLocaleString('en-US')} من ${activeSessionTableRows.length.toLocaleString('en-US')} صنف`
+                        : `Showing ${filteredSessionTableRows.length.toLocaleString('en-US')} of ${activeSessionTableRows.length.toLocaleString('en-US')} items`}
+                    </p>
+                  </div>
+
+                  <div className="overflow-x-auto rounded-xl border border-neutral-200 dark:border-neutral-800">
+                    <table dir="ltr" className="w-full text-xs text-left border-collapse">
+                      <thead className="bg-neutral-50 dark:bg-neutral-950 text-[11px] font-extrabold text-neutral-700 dark:text-neutral-300 border-b border-neutral-200 dark:border-neutral-800">
+                        <tr>
+                          <th className="py-2.5 px-2.5 whitespace-nowrap">Actual Category</th>
+                          <th className="py-2.5 px-2.5 whitespace-nowrap">Actual Location</th>
+                          <th className="py-2.5 px-2.5 whitespace-nowrap">Trax location</th>
+                          <th className="py-2.5 px-2.5 whitespace-nowrap">Trax category</th>
+                          <th className="py-2.5 px-2.5 whitespace-nowrap">bin</th>
+                          <th className="py-2.5 px-2.5 whitespace-nowrap">batch/ barcod</th>
+                          <th className="py-2.5 px-2.5 whitespace-nowrap">pn</th>
+                          <th className="py-2.5 px-2.5 min-w-[200px]">description</th>
+                          <th className="py-2.5 px-2.5 whitespace-nowrap">sn</th>
+                          {ownerPerms.viewSystemQty && (
+                            <th className="py-2.5 px-2.5 text-center whitespace-nowrap">All QTY</th>
+                          )}
+                          <th className="py-2.5 px-2.5 text-center whitespace-nowrap">Actual Quantity</th>
+                          {ownerPerms.viewSystemQty && (
+                            <th className="py-2.5 px-2.5 text-center whitespace-nowrap">Variance</th>
+                          )}
+                          <th className="py-2.5 px-2.5 min-w-[150px]">Note</th>
+                          <th className="py-2.5 px-2.5 whitespace-nowrap">
+                            Picture {locale === 'ar' ? '(رفع / تصوير صورة)' : '(Upload / Camera)'}
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
+                        {pagedSessionTableRows.map((row) => {
+                          const imgUrl = sanitizeItemImageUrl(row.imageUrl);
+                          const draftNote = Object.prototype.hasOwnProperty.call(
+                            sessionNoteDraftByKey,
+                            row.key
+                          )
+                            ? sessionNoteDraftByKey[row.key]
+                            : row.notes || '';
+                          return (
+                            <tr
+                              key={row.key}
+                              className="hover:bg-neutral-50/80 dark:hover:bg-neutral-800/30"
+                            >
+                              <td className="py-2 px-2.5 whitespace-nowrap font-semibold text-neutral-800 dark:text-neutral-200">
+                                {row.actualLocation || activeSession?.clientName || '—'}
+                              </td>
+                              <td className="py-2 px-2.5 whitespace-nowrap text-neutral-700 dark:text-neutral-300">
+                                {row.actualLocation || '—'}
+                              </td>
+                              <td className="py-2 px-2.5 whitespace-nowrap text-neutral-700 dark:text-neutral-300">
+                                {row.traxLocation || '—'}
+                              </td>
+                              <td className="py-2 px-2.5 whitespace-nowrap text-neutral-700 dark:text-neutral-300">
+                                {row.traxCategory || '—'}
+                              </td>
+                              <td className="py-2 px-2.5 whitespace-nowrap font-bold text-amber-800 dark:text-amber-300">
+                                {row.shelf || '—'}
+                              </td>
+                              <td className="py-2 px-2.5 whitespace-nowrap font-mono font-bold text-neutral-900 dark:text-white">
+                                {row.barcode}
+                              </td>
+                              <td className="py-2 px-2.5 whitespace-nowrap font-mono text-neutral-700 dark:text-neutral-300">
+                                {row.pn || '—'}
+                              </td>
+                              <td className="py-2 px-2.5 font-semibold text-neutral-900 dark:text-white">
+                                {row.name}
+                              </td>
+                              <td className="py-2 px-2.5 whitespace-nowrap font-mono text-neutral-700 dark:text-neutral-300">
+                                {row.sn || '—'}
+                              </td>
+                              {ownerPerms.viewSystemQty && (
+                                <td className="py-2 px-2.5 text-center font-mono font-bold tabular-nums">
+                                  {row.systemQty}
+                                </td>
+                              )}
+                              <td className="py-2 px-2.5 text-center">
+                                {onInlineEditCountedQty && ownerPerms.canEditDeleteCounts ? (
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    step={1}
+                                    disabled={savingSessionQtyKey === row.key}
+                                    value={
+                                      Object.prototype.hasOwnProperty.call(
+                                        sessionQtyDraftByKey,
+                                        row.key
+                                      )
+                                        ? sessionQtyDraftByKey[row.key]
+                                        : String(row.countedQty)
+                                    }
+                                    onChange={(e) =>
+                                      setSessionQtyDraftByKey((prev) => ({
+                                        ...prev,
+                                        [row.key]: e.target.value,
+                                      }))
+                                    }
+                                    onBlur={() => void commitSessionRowQty(row)}
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter') e.currentTarget.blur();
+                                      else if (e.key === 'Escape') {
+                                        setSessionQtyDraftByKey((prev) => {
+                                          const copy = { ...prev };
+                                          delete copy[row.key];
+                                          return copy;
+                                        });
+                                        e.currentTarget.blur();
+                                      }
+                                    }}
+                                    className="w-20 min-h-[32px] px-2 text-center font-mono font-extrabold tabular-nums rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 focus:outline-none focus:border-[#F75D08]"
+                                  />
+                                ) : (
+                                  <span className="font-mono font-extrabold tabular-nums">
+                                    {row.countedQty}
+                                  </span>
+                                )}
+                              </td>
+                              {ownerPerms.viewSystemQty && (
+                                <td
+                                  className={`py-2 px-2.5 text-center font-mono font-extrabold tabular-nums ${
+                                    row.difference < 0
+                                      ? 'text-rose-600 dark:text-rose-400'
+                                      : row.difference > 0
+                                        ? 'text-blue-600 dark:text-blue-400'
+                                        : 'text-emerald-600 dark:text-emerald-400'
+                                  }`}
+                                >
+                                  {row.difference > 0 ? `+${row.difference}` : row.difference}
+                                </td>
+                              )}
+                              <td className="py-2 px-2.5">
+                                <input
+                                  type="text"
+                                  maxLength={500}
+                                  disabled={!onUpsertComparisonReview}
+                                  value={draftNote}
+                                  onChange={(e) =>
+                                    setSessionNoteDraftByKey((prev) => ({
+                                      ...prev,
+                                      [row.key]: e.target.value,
+                                    }))
+                                  }
+                                  onBlur={() => commitSessionRowNote(row)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') e.currentTarget.blur();
+                                  }}
+                                  placeholder="Note..."
+                                  className="w-full min-h-[32px] px-2 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-xs focus:outline-none focus:border-[#F75D08]"
+                                />
+                              </td>
+                              <td className="py-2 px-2.5 whitespace-nowrap">
+                                <div className="flex items-center gap-1.5">
+                                  {imgUrl ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => setPreviewImageUrl(imgUrl)}
+                                      title={strings.picture.previewTitle}
+                                      className="w-9 h-9 rounded-lg overflow-hidden border border-neutral-200 dark:border-neutral-700 shrink-0 cursor-pointer hover:ring-2 hover:ring-[#F75D08]"
+                                    >
+                                      <img
+                                        src={imgUrl}
+                                        alt={row.name}
+                                        className="w-full h-full object-cover"
+                                      />
+                                    </button>
+                                  ) : (
+                                    <span className="w-9 h-9 rounded-lg border border-dashed border-neutral-300 dark:border-neutral-700 text-neutral-400 inline-flex items-center justify-center shrink-0">
+                                      <ImagePlus className="w-4 h-4" aria-hidden="true" />
+                                    </span>
+                                  )}
+
+                                  <>
+                                    <label
+                                      title={locale === 'ar' ? 'تصوير بالكاميرا' : 'Take Photo'}
+                                      className="min-h-[30px] px-2 inline-flex items-center gap-1 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 hover:border-[#F75D08] text-[11px] font-bold cursor-pointer"
+                                    >
+                                      <Camera className="w-3.5 h-3.5 text-[#F75D08]" aria-hidden="true" />
+                                      <input
+                                        type="file"
+                                        accept="image/*"
+                                        capture="environment"
+                                        onChange={(e) => {
+                                          const file = e.target.files?.[0];
+                                          e.target.value = '';
+                                          void handlePickCompressedImage(file, (url) =>
+                                            handleUpdateRowExcelImage(row, url)
+                                          );
+                                        }}
+                                        className="sr-only"
+                                      />
+                                    </label>
+                                    <label
+                                      title={strings.picture.uploadBtn}
+                                      className="min-h-[30px] px-2 inline-flex items-center gap-1 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 hover:border-[#F75D08] text-[11px] font-bold cursor-pointer"
+                                    >
+                                      <ImagePlus className="w-3.5 h-3.5 text-[#F75D08]" aria-hidden="true" />
+                                      <span>{imgUrl ? strings.picture.changeBtn : 'Upload'}</span>
+                                      <input
+                                        type="file"
+                                        accept="image/*"
+                                        onChange={(e) => {
+                                          const file = e.target.files?.[0];
+                                          e.target.value = '';
+                                          void handlePickCompressedImage(file, (url) =>
+                                            handleUpdateRowExcelImage(row, url)
+                                          );
+                                        }}
+                                        className="sr-only"
+                                      />
+                                    </label>
+                                    {imgUrl && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleUpdateRowExcelImage(row, '')}
+                                        title={strings.picture.removeBtn}
+                                        aria-label={strings.picture.removeBtn}
+                                        className="w-7 h-7 rounded-lg border border-rose-200 dark:border-rose-900 text-rose-600 inline-flex items-center justify-center cursor-pointer"
+                                      >
+                                        <X className="w-3.5 h-3.5" aria-hidden="true" />
+                                      </button>
+                                    )}
+                                  </>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  {totalSessionTablePages > 1 && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs font-bold">
+                      <span className="text-neutral-600 dark:text-neutral-400">
+                        {strings.quickCount.paginationPageOf(
+                          safeSessionTablePage,
+                          totalSessionTablePages,
+                          filteredSessionTableRows.length
+                        )}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={safeSessionTablePage <= 1}
+                          onClick={() => setSessionTablePage((p) => Math.max(1, p - 1))}
+                          className="min-h-[34px] px-3 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 disabled:opacity-40 cursor-pointer"
+                        >
+                          {strings.quickCount.paginationPrev}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={safeSessionTablePage >= totalSessionTablePages}
+                          onClick={() =>
+                            setSessionTablePage((p) => Math.min(totalSessionTablePages, p + 1))
+                          }
+                          className="min-h-[34px] px-3 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 disabled:opacity-40 cursor-pointer"
+                        >
+                          {strings.quickCount.paginationNext}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
             </section>
           )}
 
@@ -2086,6 +2687,9 @@ export function OwnerDashboard({
                         ));
 
                     const rowHasExcel = Boolean(row.excelItems && row.excelItems.length > 0);
+                    const rowExcelShelves = rowHasExcel
+                      ? extractUniqueShelves(row.excelItems || [])
+                      : createAvailableShelves;
                     const rowExcelSourceCount = rowHasExcel
                       ? (row.excelItems || []).length
                       : createExcelSourceItems.length;
@@ -2258,7 +2862,7 @@ export function OwnerDashboard({
 
                         {row.locationMode === 'restricted' && (
                           <div className="rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/60 dark:bg-amber-950/20 p-2.5 space-y-2">
-                            {rowExcelSourceCount === 0 && allHierarchySourceItems.length === 0 ? (
+                            {rowExcelSourceCount === 0 ? (
                               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900 dark:text-amber-200 font-semibold">
                                 <span>{ow.noExcelShelvesNotice}</span>
                                 <div className="flex flex-wrap items-center gap-1.5">
@@ -2283,23 +2887,36 @@ export function OwnerDashboard({
                                   )}
                                 </div>
                               </div>
+                            ) : rowExcelShelves.length === 0 ? (
+                              <p className="text-xs text-amber-800 dark:text-amber-300 font-semibold">
+                                {ow.noShelvesInExcelNotice}
+                              </p>
                             ) : (
-                              <LocationTreePicker
-                                strings={strings}
-                                items={
-                                  rowHasExcel
-                                    ? (row.excelItems || [])
-                                    : createExcelSourceItems.length > 0
-                                      ? createExcelSourceItems
-                                      : allHierarchySourceItems
-                                }
-                                selectedTokens={row.assignedShelves}
-                                onChange={(nextTokens) =>
-                                  updateDraftUserRow(row.tempId, {
-                                    assignedShelves: nextTokens,
-                                  })
-                                }
-                              />
+                              <>
+                                <p className="text-[11px] font-bold text-neutral-700 dark:text-neutral-300">
+                                  {ow.selectUserShelvesHint}
+                                </p>
+                                <div className="flex flex-wrap gap-1.5">
+                                  {rowExcelShelves.map((shelf) => {
+                                    const picked = row.assignedShelves.includes(shelf);
+                                    return (
+                                      <button
+                                        key={shelf}
+                                        type="button"
+                                        onClick={() => toggleDraftUserShelf(row.tempId, shelf)}
+                                        className={`min-h-[32px] px-2.5 inline-flex items-center gap-1 rounded-lg border text-xs font-bold transition-colors cursor-pointer ${
+                                          picked
+                                            ? 'bg-[#F75D08] text-white border-[#F75D08]'
+                                            : 'bg-white dark:bg-neutral-900 text-neutral-700 dark:text-neutral-300 border-neutral-300 dark:border-neutral-700 hover:border-[#F75D08]'
+                                        }`}
+                                      >
+                                        <MapPin className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                        <span>{shelf}</span>
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              </>
                             )}
                           </div>
                         )}
@@ -2559,21 +3176,12 @@ export function OwnerDashboard({
                                   >
                                     <span>{u.name}</span>
                                     <span className="font-mono text-[#F75D08]">PIN:{u.pin}</span>
-                                    {boundShelves.length > 0 && (() => {
-                                      const boundSummary = formatAssignedShelvesSummary(
-                                        boundShelves,
-                                        locale
-                                      );
-                                      return (
-                                        <span
-                                          title={boundSummary.tooltip}
-                                          className="inline-flex items-center gap-0.5 text-[10px] text-emerald-700 dark:text-emerald-400"
-                                        >
-                                          <MapPin className="w-3 h-3" aria-hidden="true" />
-                                          {boundSummary.summary}
-                                        </span>
-                                      );
-                                    })()}
+                                    {boundShelves.length > 0 && (
+                                      <span className="inline-flex items-center gap-0.5 text-[10px] text-emerald-700 dark:text-emerald-400">
+                                        <MapPin className="w-3 h-3" aria-hidden="true" />
+                                        {boundShelves.join('، ')}
+                                      </span>
+                                    )}
                                     {userFileLabel && (
                                       <span className="inline-flex items-center gap-0.5 text-[10px] text-emerald-700 dark:text-emerald-400">
                                         <FileSpreadsheet className="w-3 h-3" aria-hidden="true" />
@@ -2775,6 +3383,14 @@ export function OwnerDashboard({
                         editSessSystemItems,
                         editSessUserStocks
                       );
+                      const editSessShelves = extractUniqueShelves(editSessMergedSystemItems);
+                      const editNewUserShelves =
+                        editNewUserStock && editNewUserStock.items.length > 0
+                          ? extractUniqueShelves(editNewUserStock.items)
+                          : editSessShelves;
+                      const editNewUserHasSource =
+                        (editNewUserStock && editNewUserStock.items.length > 0) ||
+                        editSessMergedSystemItems.length > 0;
 
                       return (
                       <DashboardModal
@@ -2834,6 +3450,11 @@ export function OwnerDashboard({
                                 const accShelves = acc.assignedShelves || [];
                                 const accExcel = editSessUserStocks[acc.id];
                                 const accHasExcel = Boolean(accExcel && accExcel.items.length > 0);
+                                const accAvailableShelves = accHasExcel
+                                  ? extractUniqueShelves(accExcel.items)
+                                  : editSessShelves;
+                                const accHasSource =
+                                  accHasExcel || editSessMergedSystemItems.length > 0;
                                 return (
                                   <div
                                     key={acc.id}
@@ -3032,36 +3653,43 @@ export function OwnerDashboard({
                                     </div>
 
                                     {accMode === 'restricted' && (
-                                      <div className="rounded-lg border border-amber-200 dark:border-amber-800/60 bg-amber-50/50 dark:bg-amber-950/20 p-2">
-                                        <LocationTreePicker
-                                          strings={strings}
-                                          items={
-                                            accHasExcel
-                                              ? accExcel.items
-                                              : editSessMergedSystemItems.length > 0
-                                                ? editSessMergedSystemItems
-                                                : allHierarchySourceItems
-                                          }
-                                          selectedTokens={accShelves}
-                                          onChange={(nextTokens) => {
-                                            onSaveTeamAccount({
-                                              ...acc,
-                                              locationMode: 'restricted',
-                                              assignedShelves: nextTokens,
-                                            });
-                                            const nextMap = { ...(sess.userShelfMap || {}) };
-                                            if (nextTokens.length > 0) {
-                                              nextMap[acc.id] = nextTokens;
-                                            } else {
-                                              delete nextMap[acc.id];
-                                            }
-                                            onUpdateSession({
-                                              ...sess,
-                                              userShelfMap: nextMap,
-                                              updatedAt: Date.now(),
-                                            });
-                                          }}
-                                        />
+                                      <div className="rounded-lg border border-amber-200 dark:border-amber-800/60 bg-amber-50/50 dark:bg-amber-950/20 p-2 space-y-1.5">
+                                        {!accHasSource ? (
+                                          <p className="text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                                            {ow.noExcelShelvesNotice}
+                                          </p>
+                                        ) : accAvailableShelves.length === 0 ? (
+                                          <p className="text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                                            {ow.noShelvesInExcelNotice}
+                                          </p>
+                                        ) : (
+                                          <div className="flex flex-wrap gap-1.5">
+                                            {accAvailableShelves.map((shelf) => {
+                                              const picked = accShelves.includes(shelf);
+                                              return (
+                                                <button
+                                                  key={shelf}
+                                                  type="button"
+                                                  onClick={() =>
+                                                    handleToggleExistingUserShelf(
+                                                      sess,
+                                                      acc,
+                                                      shelf
+                                                    )
+                                                  }
+                                                  className={`min-h-[28px] px-2 inline-flex items-center gap-1 rounded-md border text-[11px] font-bold cursor-pointer ${
+                                                    picked
+                                                      ? 'bg-[#F75D08] text-white border-[#F75D08]'
+                                                      : 'bg-white dark:bg-neutral-900 border-neutral-300 dark:border-neutral-700'
+                                                  }`}
+                                                >
+                                                  <MapPin className="w-3 h-3" aria-hidden="true" />
+                                                  <span>{shelf}</span>
+                                                </button>
+                                              );
+                                            })}
+                                          </div>
+                                        )}
                                       </div>
                                     )}
                                   </div>
@@ -3195,19 +3823,43 @@ export function OwnerDashboard({
                             </div>
 
                             {editNewLocationMode === 'restricted' && (
-                              <div className="rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/50 dark:bg-amber-950/20 p-2.5">
-                                <LocationTreePicker
-                                  strings={strings}
-                                  items={
-                                    editNewUserStock && editNewUserStock.items.length > 0
-                                      ? editNewUserStock.items
-                                      : editSessMergedSystemItems.length > 0
-                                        ? editSessMergedSystemItems
-                                        : allHierarchySourceItems
-                                  }
-                                  selectedTokens={editNewAssignedShelves}
-                                  onChange={setEditNewAssignedShelves}
-                                />
+                              <div className="rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/50 dark:bg-amber-950/20 p-2.5 space-y-1.5">
+                                {!editNewUserHasSource ? (
+                                  <p className="text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                                    {ow.noExcelShelvesNotice}
+                                  </p>
+                                ) : editNewUserShelves.length === 0 ? (
+                                  <p className="text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                                    {ow.noShelvesInExcelNotice}
+                                  </p>
+                                ) : (
+                                  <div className="flex flex-wrap gap-1.5">
+                                    {editNewUserShelves.map((shelf) => {
+                                      const picked = editNewAssignedShelves.includes(shelf);
+                                      return (
+                                        <button
+                                          key={shelf}
+                                          type="button"
+                                          onClick={() =>
+                                            setEditNewAssignedShelves((prev) =>
+                                              prev.includes(shelf)
+                                                ? prev.filter((s) => s !== shelf)
+                                                : [...prev, shelf]
+                                            )
+                                          }
+                                          className={`min-h-[30px] px-2.5 inline-flex items-center gap-1 rounded-lg border text-xs font-bold cursor-pointer ${
+                                            picked
+                                              ? 'bg-[#F75D08] text-white border-[#F75D08]'
+                                              : 'bg-white dark:bg-neutral-900 border-neutral-300 dark:border-neutral-700'
+                                          }`}
+                                        >
+                                          <MapPin className="w-3 h-3" aria-hidden="true" />
+                                          <span>{shelf}</span>
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                )}
                               </div>
                             )}
                           </div>
@@ -3446,7 +4098,7 @@ export function OwnerDashboard({
               isOpen={showAddMemberModal}
               title={ow.addMemberBtn}
               subtitle={ow.teamPinSubtitle}
-              maxWidthClass="max-w-3xl"
+              maxWidthClass="max-w-4xl"
               onClose={() => setShowAddMemberModal(false)}
             >
               <form onSubmit={handleAddTeamMember} className="space-y-3.5">
@@ -3480,11 +4132,11 @@ export function OwnerDashboard({
                   </select>
                 </div>
 
-                <LocationTreePicker
-                  strings={strings}
+                <HierarchicalLocationSelector
                   items={allHierarchySourceItems}
-                  selectedTokens={memberAssignedShelves}
-                  onChange={setMemberAssignedShelves}
+                  value={memberAssignedScopes}
+                  onChange={setMemberAssignedScopes}
+                  locale={locale}
                 />
 
                 <PermissionsMatrix
@@ -3516,11 +4168,15 @@ export function OwnerDashboard({
                 const resolvedAccPerms = resolveUserPermissions(acc);
                 const enabledCount = countEnabledPermissions(resolvedAccPerms);
                 const isEditingPerms = editingTeamId === acc.id;
+                const assignedList =
+                  acc.locationMode === 'restricted' && Array.isArray(acc.assignedShelves)
+                    ? acc.assignedShelves
+                    : [];
 
                 return (
                   <div
                     key={acc.id}
-                    className="rounded-xl border border-neutral-200 dark:border-neutral-800 p-3 space-y-3"
+                    className="rounded-xl border border-neutral-200 dark:border-neutral-800 p-3 space-y-2.5"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-2">
@@ -3534,32 +4190,6 @@ export function OwnerDashboard({
                         <span className="text-[11px] font-bold px-2 py-0.5 rounded-lg border border-neutral-200 dark:border-neutral-700 text-neutral-600 dark:text-neutral-300">
                           {ow.permissionsSummaryBadge(enabledCount, PERMISSION_KEYS.length)}
                         </span>
-                        {acc.assignedShelves && acc.assignedShelves.length > 0 && (() => {
-                          const scopeSummary = formatAssignedShelvesSummary(
-                            acc.assignedShelves,
-                            locale
-                          );
-                          return (
-                            <button
-                              type="button"
-                              title={
-                                scopeSummary.tooltip
-                                  ? `${scopeSummary.tooltip} — ${ow.editTreeLocationsHint}`
-                                  : ow.editTreeLocationsHint
-                              }
-                              onClick={() => {
-                                setEditingTeamId(acc.id);
-                                setEditingTeamRole(acc.role);
-                                setEditingTeamShelves(acc.assignedShelves || []);
-                                setEditingTeamPerms(resolveUserPermissions(acc));
-                              }}
-                              className="inline-flex items-center gap-1.5 text-[11px] font-bold px-2.5 py-0.5 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 hover:border-[#F75D08] text-amber-800 dark:text-amber-300 cursor-pointer transition-colors"
-                            >
-                              <MapPin className="w-3 h-3 text-[#F75D08] shrink-0" aria-hidden="true" />
-                              <span>{scopeSummary.summary}</span>
-                            </button>
-                          );
-                        })()}
                         {acc.sessionId ? (
                           <span className="text-[11px] font-bold px-2 py-0.5 rounded-lg bg-[#F75D08]/10 text-[#F75D08]">
                             {ow.sessionScopedUserBadge}: {sessionNameById.get(acc.sessionId) || acc.sessionId}
@@ -3579,7 +4209,9 @@ export function OwnerDashboard({
                             } else {
                               setEditingTeamId(acc.id);
                               setEditingTeamRole(acc.role);
-                              setEditingTeamShelves(acc.assignedShelves || []);
+                              setEditingTeamAssignedScopes(
+                                Array.isArray(acc.assignedShelves) ? [...acc.assignedShelves] : []
+                              );
                               setEditingTeamPerms(resolveUserPermissions(acc));
                             }
                           }}
@@ -3613,16 +4245,48 @@ export function OwnerDashboard({
                       </div>
                     </div>
 
+                    {assignedList.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-neutral-100 dark:border-neutral-800/70">
+                        <span className="inline-flex items-center gap-1 text-[11px] font-bold text-amber-700 dark:text-amber-400">
+                          <MapPin className="w-3 h-3 text-[#F75D08]" aria-hidden="true" />
+                          <span>
+                            {locale === 'ar' ? 'المواقع المخصصة:' : 'Assigned scope:'}
+                          </span>
+                        </span>
+                        {assignedList.slice(0, 8).map((tok) => {
+                          const fmt = formatHierarchyScopeTag(tok, locale);
+                          return (
+                            <span
+                              key={tok}
+                              title={fmt.fullPath}
+                              dir="ltr"
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 text-[11px] font-bold text-amber-950 dark:text-amber-200"
+                            >
+                              <span className="text-[9px] uppercase text-[#F75D08] font-extrabold">
+                                {fmt.badge}
+                              </span>
+                              <span>{fmt.label}</span>
+                            </span>
+                          );
+                        })}
+                        {assignedList.length > 8 && (
+                          <span className="text-[11px] font-bold text-neutral-500">
+                            +{assignedList.length - 8}
+                          </span>
+                        )}
+                      </div>
+                    )}
+
                     {isEditingPerms && (
                       <DashboardModal
                         isOpen={isEditingPerms}
                         title={`${ow.editPermissionsBtn} — ${acc.name}`}
                         subtitle={`PIN: ${acc.pin}`}
-                        maxWidthClass="max-w-3xl"
+                        maxWidthClass="max-w-4xl"
                         onClose={() => setEditingTeamId(null)}
                       >
                         <div className="space-y-3.5">
-                          <div>
+                          <div className="max-w-xs">
                             <label className="block text-xs font-bold text-neutral-600 dark:text-neutral-300 mb-1">
                               {ow.memberRoleLabel}
                             </label>
@@ -3642,11 +4306,11 @@ export function OwnerDashboard({
                             </select>
                           </div>
 
-                          <LocationTreePicker
-                            strings={strings}
+                          <HierarchicalLocationSelector
                             items={allHierarchySourceItems}
-                            selectedTokens={editingTeamShelves}
-                            onChange={setEditingTeamShelves}
+                            value={editingTeamAssignedScopes}
+                            onChange={setEditingTeamAssignedScopes}
+                            locale={locale}
                           />
 
                           <PermissionsMatrix
@@ -3667,14 +4331,15 @@ export function OwnerDashboard({
                             <button
                               type="button"
                               onClick={() => {
-                                const cleanedShelves = Array.from(
-                                  new Set(editingTeamShelves.map((s) => s.trim()).filter(Boolean))
+                                const cleanedScopes = compactHierarchyScopes(
+                                  editingTeamAssignedScopes
                                 );
                                 onSaveTeamAccount({
                                   ...acc,
                                   role: editingTeamRole,
-                                  locationMode: cleanedShelves.length > 0 ? 'restricted' : 'unrestricted',
-                                  assignedShelves: cleanedShelves,
+                                  locationMode:
+                                    cleanedScopes.length > 0 ? 'restricted' : 'unrestricted',
+                                  assignedShelves: cleanedScopes,
                                   canUploadExcel: Boolean(editingTeamPerms.canUploadExcel),
                                   permissions: { ...editingTeamPerms },
                                 });
@@ -3682,7 +4347,7 @@ export function OwnerDashboard({
                                 onNotify(
                                   locale === 'ar'
                                     ? `تم حفظ صلاحيات ومواقع ${acc.name}`
-                                    : `Saved permissions & locations for ${acc.name}`,
+                                    : `Saved permissions & scope for ${acc.name}`,
                                   'success'
                                 );
                               }}
@@ -3973,16 +4638,22 @@ export function OwnerDashboard({
             </div>
           </section>
 
-          {/* Session Cancellation Password Security Card */}
+          {/* Owner Secret Code (PIN) Security Card */}
           <section className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-4 sm:p-5 space-y-4">
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div>
                 <h3 className="text-base font-extrabold flex items-center gap-2">
                   <Lock className="w-4 h-4 text-[#F75D08]" aria-hidden="true" />
-                  <span>{ow.securityPasswordTitle}</span>
+                  <span>
+                    {locale === 'ar'
+                      ? 'الكود السري للمالك (قفل الكتالوج المعتمد والحذف)'
+                      : 'Owner Secret Code (Locked Baseline & Destructive Protection)'}
+                  </span>
                 </h3>
                 <p className="text-xs text-neutral-500 mt-0.5">
-                  {ow.securityPasswordHint} {ow.ownerPinHintNote}
+                  {locale === 'ar'
+                    ? `يحمي هذا الكود الكتالوج المعتمد ويُطلب قبل مسح أو استبدال ملف الإكسل، حذف الأصناف أو سجلات الجرد، أو إلغاء أي جلسة. الكود الافتراضي حالياً هو (${DEFAULT_OWNER_SECURITY_PIN}) حتى تقوم بتغييره.`
+                    : `Protects the approved baseline catalog and is required before clearing/replacing Excel files, deleting catalog/counted rows, or cancelling sessions. Default code is (${DEFAULT_OWNER_SECURITY_PIN}) until changed.`}
                 </p>
               </div>
               <span
@@ -3994,7 +4665,9 @@ export function OwnerDashboard({
               >
                 {securityConfig?.cancelPasswordHash
                   ? ow.securityPasswordConfiguredBadge
-                  : ow.securityPasswordUnsetBadge}
+                  : locale === 'ar'
+                    ? `الكود الافتراضي (${DEFAULT_OWNER_SECURITY_PIN})`
+                    : `Default PIN (${DEFAULT_OWNER_SECURITY_PIN})`}
               </span>
             </div>
 
@@ -4054,17 +4727,28 @@ export function OwnerDashboard({
               <div className="space-y-1">
                 <div className="flex flex-wrap items-center gap-2">
                   <h3 className="text-base font-extrabold">{ow.catalogTitle}</h3>
-                  {(catalogMeta || catalogItems.length > 0) && (
-                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-[11px] font-extrabold text-amber-900 dark:text-amber-200">
-                      <Lock className="w-3 h-3 text-[#F75D08]" aria-hidden="true" />
+                  {effectiveLockedBaseline && (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-emerald-100 dark:bg-emerald-950/60 border border-emerald-300 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300 text-[11px] font-extrabold">
+                      <Lock className="w-3 h-3 shrink-0" aria-hidden="true" />
                       <span>
-                        {catalogMeta?.fileName ? `${catalogMeta.fileName} — ` : ''}
-                        {ow.lockedCatalogBadge}
+                        {locale === 'ar'
+                          ? 'كتالوج معتمد ومقفل بكود المالك 🔒'
+                          : 'Approved & Locked Baseline 🔒'}
                       </span>
                     </span>
                   )}
                 </div>
                 <p className="text-xs text-neutral-500">{ow.catalogSubtitle}</p>
+                {effectiveLockedBaseline && (
+                  <p className="text-[11px] font-bold text-neutral-600 dark:text-neutral-300">
+                    {effectiveLockedBaseline.fileName} ·{' '}
+                    {effectiveLockedBaseline.itemCount.toLocaleString('en-US')}{' '}
+                    {locale === 'ar' ? 'صنف' : 'items'} ·{' '}
+                    {new Date(effectiveLockedBaseline.approvedAtMs).toLocaleString(
+                      locale === 'ar' ? 'ar-JO' : 'en-US'
+                    )}
+                  </p>
+                )}
               </div>
               <div className="flex flex-wrap gap-2">
                 <input
@@ -4076,7 +4760,28 @@ export function OwnerDashboard({
                 />
                 <button
                   type="button"
-                  onClick={() => catalogUploadRef.current?.click()}
+                  onClick={() => {
+                    if (effectiveLockedBaseline || catalogItems.length > 0) {
+                      requestOwnerPin({
+                        title:
+                          locale === 'ar'
+                            ? 'تحديث / استبدال الكتالوج المعتمد'
+                            : 'Update / Replace Locked Catalog',
+                        description:
+                          locale === 'ar'
+                            ? 'الكتالوج الحالي مقفل بكود المالك. أدخل الكود السري للمالك للموافقة على استيراد ملف Excel جديد.'
+                            : 'The current catalog is locked. Enter the Owner secret code to import a new Excel file.',
+                        confirmLabel:
+                          locale === 'ar' ? 'فتح اختيار ملف الإكسل' : 'Unlock & Choose Excel',
+                        danger: false,
+                        action: () => {
+                          catalogUploadRef.current?.click();
+                        },
+                      });
+                    } else {
+                      catalogUploadRef.current?.click();
+                    }
+                  }}
                   className="min-h-[42px] px-3.5 inline-flex items-center gap-1.5 text-xs font-bold rounded-xl bg-neutral-900 text-white cursor-pointer"
                 >
                   <Upload className="w-4 h-4" />
@@ -4091,46 +4796,43 @@ export function OwnerDashboard({
                   <Download className="w-4 h-4" />
                   <span>{ow.exportCatalogBtn}</span>
                 </button>
-                {onSaveSecurityPassword && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setVerifyCurrentSecretCode('');
-                      setNewCatalogSecretCode('');
-                      setCatalogSecretModalError('');
-                      setShowVerifyCurrentCode(false);
-                      setShowNewCatalogSecretCode(false);
-                      setShowCatalogSecretCodeModal(true);
-                    }}
-                    className="min-h-[42px] px-3.5 inline-flex items-center gap-1.5 text-xs font-bold rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 hover:border-[#F75D08] cursor-pointer"
-                  >
-                    <KeyRound className="w-4 h-4 text-[#F75D08]" aria-hidden="true" />
-                    <span>{ow.catalogSecretCodeBtn}</span>
-                  </button>
-                )}
-                {catalogItems.length > 0 && (
+                {onClearLocalCatalog && catalogItems.length > 0 && (
                   <button
                     type="button"
                     disabled={isCatalogBusy}
-                    onClick={handleClearLocalCatalog}
-                    className="min-h-[42px] px-3.5 inline-flex items-center gap-1.5 text-xs font-bold rounded-xl border border-rose-300 dark:border-rose-800 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 disabled:opacity-40 cursor-pointer"
+                    onClick={() =>
+                      requestOwnerPin({
+                        title:
+                          locale === 'ar'
+                            ? 'مسح الكتالوج المحلي بالكامل'
+                            : 'Clear Entire Local Catalog',
+                        description:
+                          locale === 'ar'
+                            ? `سيتم مسح جميع الأصناف (${catalogItems.length.toLocaleString('en-US')}) من الكتالوج المحلي IndexedDB. هذا الإجراء مقفل بكود المالك السري.`
+                            : `This will permanently clear all ${catalogItems.length.toLocaleString('en-US')} items from local IndexedDB catalog. Owner secret code required.`,
+                        confirmLabel: locale === 'ar' ? 'تأكيد المسح الكامل' : 'Confirm Clear All',
+                        danger: true,
+                        action: async () => {
+                          await onClearLocalCatalog();
+                          await refreshLocalCatalog();
+                          setSelectedBarcodes([]);
+                          onNotify(
+                            locale === 'ar'
+                              ? 'تم مسح الكتالوج المحلي بنجاح.'
+                              : 'Local catalog cleared successfully.',
+                            'success'
+                          );
+                        },
+                      })
+                    }
+                    className="min-h-[42px] px-3 inline-flex items-center gap-1.5 text-xs font-bold rounded-xl border border-rose-300 dark:border-rose-800 text-rose-600 dark:text-rose-400 bg-white dark:bg-neutral-900 hover:bg-rose-50 dark:hover:bg-rose-950/30 disabled:opacity-40 cursor-pointer"
                   >
-                    <Lock className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>{ow.clearLocalCatalogBtn}</span>
+                    <Trash2 className="w-4 h-4" />
+                    <span>{locale === 'ar' ? 'مسح الكتالوج' : 'Clear Catalog'}</span>
                   </button>
                 )}
               </div>
             </div>
-
-            {catalogItems.length > 0 && (
-              <HierarchicalFilterBar
-                locale={locale}
-                strings={strings}
-                items={catalogItems}
-                value={catalogHierarchyFilter}
-                onChange={setCatalogHierarchyFilter}
-              />
-            )}
 
             {/* Add single SKU */}
             <form onSubmit={handleAddSingleSku} className="grid grid-cols-1 sm:grid-cols-7 gap-2 pt-2 border-t border-neutral-100 dark:border-neutral-800">
@@ -4269,7 +4971,22 @@ export function OwnerDashboard({
                       <button
                         type="button"
                         disabled={isCatalogBusy}
-                        onClick={() => void handleDeleteSelectedCatalog()}
+                        onClick={() =>
+                          requestOwnerPin({
+                            title:
+                              locale === 'ar'
+                                ? 'حذف الأصناف المحددة من الكتالوج'
+                                : 'Delete Selected Catalog Items',
+                            description:
+                              locale === 'ar'
+                                ? `سيتم حذف ${selectedBarcodes.length.toLocaleString('en-US')} صنف محدد من الكتالوج المحلي. أدخل الكود السري للمالك للتأكيد.`
+                                : `This will delete ${selectedBarcodes.length.toLocaleString('en-US')} selected items from the local catalog. Enter the Owner secret code to confirm.`,
+                            confirmLabel:
+                              locale === 'ar' ? 'تأكيد الحذف' : 'Confirm Delete',
+                            danger: true,
+                            action: () => handleDeleteSelectedCatalog(),
+                          })
+                        }
                         className="min-h-[42px] px-3 inline-flex items-center gap-1 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold disabled:opacity-50 cursor-pointer"
                       >
                         <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
@@ -4299,13 +5016,9 @@ export function OwnerDashboard({
               )}
             </div>
 
-            {/* Select All & IndexedDB Count / Page Size Bar above items list */}
-            {isCatalogLoading && catalogItems.length === 0 ? (
-              <div className="rounded-xl border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-950 p-6 text-center text-xs sm:text-sm font-bold text-neutral-500">
-                {locale === 'ar' ? 'جارٍ تحميل كامل الكتالوج من IndexedDB...' : 'Loading full catalog from IndexedDB...'}
-              </div>
-            ) : filteredCatalog.length > 0 ? (
-              <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800">
+            {/* Select All Bar above items list */}
+            {filteredCatalog.length > 0 && (
+              <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800">
                 <label className="inline-flex items-center gap-2 text-xs sm:text-sm font-bold text-neutral-800 dark:text-neutral-200 cursor-pointer select-none">
                   <input
                     ref={selectAllRef}
@@ -4316,56 +5029,30 @@ export function OwnerDashboard({
                     className="w-4 h-4 accent-[#F75D08] cursor-pointer"
                   />
                   <span>
-                    {ow.selectAllLabel} ({filteredCatalog.length.toLocaleString('en-US')}
-                    {filteredCatalog.length !== catalogItems.length
-                      ? ` / ${catalogItems.length.toLocaleString('en-US')}`
-                      : ''}
-                    )
+                    {ow.selectAllLabel} ({filteredCatalog.length})
                   </span>
                 </label>
 
-                <div className="flex flex-wrap items-center gap-2">
-                  <label className="inline-flex items-center gap-1.5 text-[11px] font-bold text-neutral-600 dark:text-neutral-300">
-                    <span>{locale === 'ar' ? 'عرض بالصفحة:' : 'Per page:'}</span>
-                    <select
-                      value={catalogPageSize}
-                      onChange={(e) => setCatalogPageSize(Number(e.target.value) || 50)}
-                      className="min-h-[30px] px-2 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-xs font-bold"
-                    >
-                      <option value={50}>50</option>
-                      <option value={100}>100</option>
-                      <option value={250}>250</option>
-                    </select>
-                  </label>
-
-                  {selectedBarcodes.length > 0 && (
-                    <button
-                      type="button"
-                      disabled={isCatalogBusy}
-                      onClick={() => setSelectedBarcodes([])}
-                      className="text-xs font-semibold text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200 cursor-pointer"
-                    >
-                      {ow.cancelAction}
-                    </button>
-                  )}
-                </div>
+                {selectedBarcodes.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={isCatalogBusy}
+                    onClick={() => setSelectedBarcodes([])}
+                    className="text-xs font-semibold text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200 cursor-pointer"
+                  >
+                    {ow.cancelAction}
+                  </button>
+                )}
               </div>
-            ) : catalogItems.length > 0 ? (
-              <div className="rounded-xl border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-950 p-5 text-center text-xs sm:text-sm font-bold text-neutral-500">
-                {locale === 'ar'
-                  ? `لا توجد أصناف مطابقة من إجمالي ${catalogItems.length.toLocaleString('en-US')} صنف في IndexedDB.`
-                  : `No matching items out of ${catalogItems.length.toLocaleString('en-US')} items in IndexedDB.`}
-              </div>
-            ) : null}
+            )}
 
             <div className="space-y-2">
               {pagedCatalogItems.map((item) => {
-                const rowKey = computeCatalogItemId(item);
-                const checked = selectedSet.has(rowKey);
+                const checked = selectedSet.has(item.barcode);
                 const itemImgUrl = sanitizeItemImageUrl(item.imageUrl);
                 return (
                   <div
-                    key={rowKey}
+                    key={item.barcode}
                     className="rounded-xl border border-neutral-200 dark:border-neutral-800 p-3 flex flex-wrap items-center justify-between gap-2"
                   >
                     <label className="flex items-center gap-2.5 min-w-0 flex-1 cursor-pointer">
@@ -4375,8 +5062,8 @@ export function OwnerDashboard({
                         onChange={(e) => {
                           setSelectedBarcodes((prev) =>
                             e.target.checked
-                              ? [...prev, rowKey]
-                              : prev.filter((b) => b !== rowKey)
+                              ? [...prev, item.barcode]
+                              : prev.filter((b) => b !== item.barcode)
                           );
                         }}
                         className="w-4 h-4 accent-[#F75D08]"
@@ -4406,15 +5093,9 @@ export function OwnerDashboard({
                         <p className="text-xs sm:text-sm font-bold truncate">
                           {locale === 'ar' ? item.nameAr || item.nameEn : item.nameEn || item.nameAr}
                         </p>
-                        <p className="text-[11px] font-mono text-neutral-500 truncate">
-                          {item.barcode} · {item.actualCategory || getCategoryLabel(item.category, categories, locale)}
-                          {item.pn && item.pn !== item.barcode ? ` · PN: ${item.pn}` : ''}
+                        <p className="text-[11px] font-mono text-neutral-500">
+                          {item.barcode} · {getCategoryLabel(item.category, categories, locale)}
                         </p>
-                        {(item.actualLocation || item.traxLocation || item.bin) && (
-                          <p className="text-[10px] font-semibold text-neutral-400 truncate">
-                            {[item.actualLocation, item.traxLocation, item.bin].filter(Boolean).join(' ➔ ')}
-                          </p>
-                        )}
                       </div>
                     </label>
 
@@ -4450,7 +5131,7 @@ export function OwnerDashboard({
                       )}
                       <MapPin className="w-3.5 h-3.5 text-[#F75D08] ms-1" />
                       <input
-                        key={`${rowKey}::${item.shelf || ''}`}
+                        key={`${item.barcode}::${item.shelf || ''}`}
                         type="text"
                         defaultValue={item.shelf || ''}
                         placeholder={strings.quickCount.shelfLabel}
@@ -4482,41 +5163,16 @@ export function OwnerDashboard({
                     filteredCatalog.length
                   )}
                 </span>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <button
-                    type="button"
-                    disabled={safeCatalogPage <= 1}
-                    onClick={() => setCatalogPage(1)}
-                    aria-label="First page"
-                    className="min-h-[34px] px-2.5 inline-flex items-center rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 disabled:opacity-40 cursor-pointer"
-                  >
-                    «
-                  </button>
+                <div className="flex items-center gap-1.5">
                   <button
                     type="button"
                     disabled={safeCatalogPage <= 1}
                     onClick={() => setCatalogPage((p) => Math.max(1, p - 1))}
                     className="min-h-[34px] px-3 inline-flex items-center gap-1 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 disabled:opacity-40 cursor-pointer"
                   >
-                    <ChevronRight className="w-3.5 h-3.5 rtl:rotate-0 ltr:rotate-180" aria-hidden="true" />
+                    <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
                     <span>{strings.quickCount.paginationPrev}</span>
                   </button>
-                  <label className="inline-flex items-center gap-1 text-[11px] font-mono text-neutral-600 dark:text-neutral-300">
-                    <input
-                      type="number"
-                      min={1}
-                      max={totalCatalogPages}
-                      value={safeCatalogPage}
-                      onChange={(e) => {
-                        const val = Number.parseInt(e.target.value, 10);
-                        if (!Number.isNaN(val)) {
-                          setCatalogPage(Math.max(1, Math.min(totalCatalogPages, val)));
-                        }
-                      }}
-                      className="w-16 min-h-[34px] px-2 text-center rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 font-bold"
-                    />
-                    <span>/ {totalCatalogPages.toLocaleString('en-US')}</span>
-                  </label>
                   <button
                     type="button"
                     disabled={safeCatalogPage >= totalCatalogPages}
@@ -4524,16 +5180,7 @@ export function OwnerDashboard({
                     className="min-h-[34px] px-3 inline-flex items-center gap-1 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 disabled:opacity-40 cursor-pointer"
                   >
                     <span>{strings.quickCount.paginationNext}</span>
-                    <ChevronLeft className="w-3.5 h-3.5 rtl:rotate-0 ltr:rotate-180" aria-hidden="true" />
-                  </button>
-                  <button
-                    type="button"
-                    disabled={safeCatalogPage >= totalCatalogPages}
-                    onClick={() => setCatalogPage(totalCatalogPages)}
-                    aria-label="Last page"
-                    className="min-h-[34px] px-2.5 inline-flex items-center rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 disabled:opacity-40 cursor-pointer"
-                  >
-                    »
+                    <ChevronLeft className="w-3.5 h-3.5" aria-hidden="true" />
                   </button>
                 </div>
               </div>
@@ -4636,7 +5283,9 @@ export function OwnerDashboard({
 
             {!securityConfig?.cancelPasswordHash && (
               <p className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-3 py-2 text-[11px] font-bold text-amber-900 dark:text-amber-200">
-                {ow.cancelSessionNoPasswordNotice}
+                {locale === 'ar'
+                  ? `الكود الافتراضي للمالك حالياً هو (${DEFAULT_OWNER_SECURITY_PIN}) حتى تقوم بتعيين كود جديد من إعدادات الأمان.`
+                  : `Default Owner secret code is (${DEFAULT_OWNER_SECURITY_PIN}) until you set a custom code in Security Settings.`}
               </p>
             )}
 
@@ -4741,130 +5390,21 @@ export function OwnerDashboard({
           </div>
         </div>
       )}
-      <OwnerSecretCodeModal
-        isOpen={Boolean(pendingSecretAction)}
-        strings={strings}
+      <OwnerPinModal
+        isOpen={Boolean(pinGuard)}
+        locale={locale}
+        title={pinGuard?.title || ''}
+        description={pinGuard?.description || ''}
+        confirmLabel={pinGuard?.confirmLabel}
+        danger={pinGuard?.danger}
         securityConfig={securityConfig}
-        ownerPins={ownerPins}
-        actionDescription={pendingSecretAction?.description}
-        onVerified={async () => {
-          const act = pendingSecretAction;
-          setPendingSecretAction(null);
-          if (act) await act.run();
-        }}
-        onClose={() => setPendingSecretAction(null)}
-      />
-
-      {/* Verified Modal to Set / Change Owner Secret Code from Catalog Tab */}
-      <DashboardModal
-        isOpen={showCatalogSecretCodeModal}
-        title={ow.catalogSecretCodeModalTitle}
-        subtitle={ow.catalogSecretCodeModalSubtitle}
-        maxWidthClass="max-w-md"
-        onClose={() => {
-          if (!isSavingSecurityPassword) {
-            setShowCatalogSecretCodeModal(false);
+        onConfirm={async () => {
+          if (pinGuard?.action) {
+            await pinGuard.action();
           }
         }}
-      >
-        <form onSubmit={(e) => void handleSubmitCatalogSecretCodeModal(e)} className="space-y-3.5">
-          <p className="rounded-xl border border-amber-200 dark:border-amber-800/80 bg-amber-50 dark:bg-amber-950/40 px-3 py-2 text-[11px] font-bold text-amber-900 dark:text-amber-200">
-            {!securityConfig?.cancelPasswordHash ? ow.secretCodeDefaultHint : ow.ownerPinHintNote}
-          </p>
-
-          <div className="space-y-1.5">
-            <label className="block text-xs font-bold text-neutral-700 dark:text-neutral-300">
-              {ow.currentOwnerCodeLabel}
-            </label>
-            <div className="relative">
-              <input
-                type={showVerifyCurrentCode ? 'text' : 'password'}
-                dir="ltr"
-                autoFocus
-                value={verifyCurrentSecretCode}
-                onChange={(e) => {
-                  setVerifyCurrentSecretCode(e.target.value);
-                  if (catalogSecretModalError) setCatalogSecretModalError('');
-                }}
-                placeholder={ow.currentOwnerCodePlaceholder}
-                className="w-full min-h-[44px] ps-3 pe-10 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-sm focus:outline-none focus:border-[#F75D08]"
-              />
-              <button
-                type="button"
-                onClick={() => setShowVerifyCurrentCode((v) => !v)}
-                aria-label={
-                  showVerifyCurrentCode
-                    ? strings.login.hidePasswordAria
-                    : strings.login.showPasswordAria
-                }
-                className="absolute inset-y-0 end-1 my-auto w-9 h-9 flex items-center justify-center text-neutral-400 hover:text-neutral-700 cursor-pointer"
-              >
-                {showVerifyCurrentCode ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-              </button>
-            </div>
-          </div>
-
-          <div className="space-y-1.5">
-            <label className="block text-xs font-bold text-neutral-700 dark:text-neutral-300">
-              {ow.securityPasswordInputLabel}
-            </label>
-            <div className="relative">
-              <input
-                type={showNewCatalogSecretCode ? 'text' : 'password'}
-                dir="ltr"
-                value={newCatalogSecretCode}
-                onChange={(e) => {
-                  setNewCatalogSecretCode(e.target.value);
-                  if (catalogSecretModalError) setCatalogSecretModalError('');
-                }}
-                placeholder={ow.securityPasswordPlaceholder}
-                className="w-full min-h-[44px] ps-3 pe-10 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-sm focus:outline-none focus:border-[#F75D08]"
-              />
-              <button
-                type="button"
-                onClick={() => setShowNewCatalogSecretCode((v) => !v)}
-                aria-label={
-                  showNewCatalogSecretCode
-                    ? strings.login.hidePasswordAria
-                    : strings.login.showPasswordAria
-                }
-                className="absolute inset-y-0 end-1 my-auto w-9 h-9 flex items-center justify-center text-neutral-400 hover:text-neutral-700 cursor-pointer"
-              >
-                {showNewCatalogSecretCode ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-              </button>
-            </div>
-          </div>
-
-          {catalogSecretModalError && (
-            <p className="text-xs font-bold text-rose-600 dark:text-rose-400">
-              {catalogSecretModalError}
-            </p>
-          )}
-
-          <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
-            <button
-              type="button"
-              disabled={isSavingSecurityPassword}
-              onClick={() => setShowCatalogSecretCodeModal(false)}
-              className="min-h-[40px] px-4 rounded-xl border border-neutral-300 dark:border-neutral-700 text-xs sm:text-sm font-bold text-neutral-700 dark:text-neutral-300 cursor-pointer"
-            >
-              {ow.cancelAction}
-            </button>
-            <button
-              type="submit"
-              disabled={
-                isSavingSecurityPassword ||
-                !verifyCurrentSecretCode.trim() ||
-                !newCatalogSecretCode.trim()
-              }
-              className="min-h-[40px] px-4 inline-flex items-center gap-1.5 rounded-xl bg-[#F75D08] hover:bg-[#e15306] text-white text-xs sm:text-sm font-extrabold disabled:opacity-50 cursor-pointer"
-            >
-              <KeyRound className="w-4 h-4" aria-hidden="true" />
-              <span>{ow.securityPasswordSaveBtn}</span>
-            </button>
-          </div>
-        </form>
-      </DashboardModal>
+        onClose={() => setPinGuard(null)}
+      />
     </div>
   );
 }

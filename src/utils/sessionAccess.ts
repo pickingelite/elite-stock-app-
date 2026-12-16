@@ -87,25 +87,56 @@ export function mergeSessionSystemStocks(
   baseline: SystemStockItem[],
   userSystemStocks?: Record<string, UserSystemStockDataset>
 ): SystemStockItem[] {
-  const normPart = (s: string) => s.trim().replace(/\s+/g, ' ').toLowerCase();
-  const makeKey = (item: Pick<SystemStockItem, 'barcode' | 'actualLocation' | 'traxLocation' | 'shelf' | 'bin' | 'pn' | 'sn'>) =>
-    [
-      item.barcode.trim(),
-      normPart(item.actualLocation || ''),
-      normPart(item.traxLocation || ''),
-      normPart(item.bin || item.shelf || ''),
-      normPart(item.pn || ''),
-      normPart(item.sn || ''),
-    ].join('::');
+  const norm = (s?: string) => (s || '').trim().replace(/\s+/g, ' ').toLowerCase();
+  const makeKey = (item: Pick<SystemStockItem, 'barcode' | 'shelf' | 'actualCategory' | 'actualLocation' | 'traxLocation' | 'sn'>) => {
+    const code = item.barcode.trim();
+    const shelfKey = norm(item.shelf);
+    const locKey = norm(item.actualLocation);
+    const traxLocKey = norm(item.traxLocation);
+    const catKey = norm(item.actualCategory);
+    const snKey = norm(item.sn);
+    if (locKey || traxLocKey || catKey || snKey) {
+      return `${code}::${catKey}::${locKey}::${traxLocKey}::${shelfKey}::${snKey}`;
+    }
+    return `${code}::${shelfKey}`;
+  };
 
-  const cloneWithTrimmed = (item: SystemStockItem, qty: number): SystemStockItem => ({
-    ...item,
+  const cloneSystemItem = (item: SystemStockItem, qtyOverride?: number): SystemStockItem => ({
     barcode: item.barcode.trim(),
     name: item.name || '',
-    shelf: (item.shelf || item.bin || item.traxLocation || item.actualLocation || '').trim(),
-    category: item.category || '',
-    systemQty: qty,
+    shelf: (item.shelf || '').trim(),
+    category: item.category || item.actualCategory || '',
+    systemQty: qtyOverride !== undefined ? qtyOverride : Number(item.systemQty) || 0,
+    ...(item.actualCategory ? { actualCategory: item.actualCategory.trim() } : {}),
+    ...(item.actualLocation ? { actualLocation: item.actualLocation.trim() } : {}),
+    ...(item.traxLocation ? { traxLocation: item.traxLocation.trim() } : {}),
+    ...(item.traxCategory ? { traxCategory: item.traxCategory.trim() } : {}),
+    ...(item.pn ? { pn: item.pn.trim() } : {}),
+    ...(item.sn ? { sn: item.sn.trim() } : {}),
+    ...(item.note ? { note: item.note.trim() } : {}),
+    ...(item.imageUrl ? { imageUrl: item.imageUrl } : {}),
   });
+
+  const fillMissingMeta = (target: SystemStockItem, source: SystemStockItem) => {
+    if (!target.name && source.name) target.name = source.name;
+    if (!target.category && source.category) target.category = source.category;
+    if (!target.actualCategory && source.actualCategory) {
+      target.actualCategory = source.actualCategory.trim();
+    }
+    if (!target.actualLocation && source.actualLocation) {
+      target.actualLocation = source.actualLocation.trim();
+    }
+    if (!target.traxLocation && source.traxLocation) {
+      target.traxLocation = source.traxLocation.trim();
+    }
+    if (!target.traxCategory && source.traxCategory) {
+      target.traxCategory = source.traxCategory.trim();
+    }
+    if (!target.pn && source.pn) target.pn = source.pn.trim();
+    if (!target.sn && source.sn) target.sn = source.sn.trim();
+    if (!target.note && source.note) target.note = source.note.trim();
+    if (!target.imageUrl && source.imageUrl) target.imageUrl = source.imageUrl;
+  };
 
   const baselineMap = new Map<string, SystemStockItem>();
   const baselineByBarcode = new Map<string, SystemStockItem[]>();
@@ -116,7 +147,7 @@ export function mergeSessionSystemStocks(
     const key = makeKey(item);
     const existing = baselineMap.get(key);
     if (!existing) {
-      const created = cloneWithTrimmed(item, Number(item.systemQty) || 0);
+      const created = cloneSystemItem(item);
       baselineMap.set(key, created);
       for (const cand of expandBarcodeCandidates(code)) {
         const list = baselineByBarcode.get(cand);
@@ -125,11 +156,7 @@ export function mergeSessionSystemStocks(
       }
     } else {
       existing.systemQty += Number(item.systemQty) || 0;
-      if (existing.allQty !== undefined) existing.allQty = existing.systemQty;
-      if (!existing.name && item.name) existing.name = item.name;
-      if (!existing.category && item.category) existing.category = item.category;
-      if (!existing.actualCategory && item.actualCategory) existing.actualCategory = item.actualCategory;
-      if (!existing.imageUrl && item.imageUrl) existing.imageUrl = item.imageUrl;
+      fillMissingMeta(existing, item);
     }
   }
 
@@ -148,13 +175,10 @@ export function mergeSessionSystemStocks(
       const existing = perUserMerged.get(key);
       const qty = Number(item.systemQty) || 0;
       if (!existing) {
-        perUserMerged.set(key, cloneWithTrimmed(item, qty));
+        perUserMerged.set(key, cloneSystemItem(item, qty));
       } else {
         existing.systemQty = Math.max(existing.systemQty, qty);
-        if (!existing.name && item.name) existing.name = item.name;
-        if (!existing.category && item.category) existing.category = item.category;
-        if (!existing.actualCategory && item.actualCategory) existing.actualCategory = item.actualCategory;
-        if (!existing.imageUrl && item.imageUrl) existing.imageUrl = item.imageUrl;
+        fillMissingMeta(existing, item);
       }
     }
   }
@@ -168,12 +192,7 @@ export function mergeSessionSystemStocks(
   for (const [key, uItem] of perUserMerged.entries()) {
     const baseHit = baselineMap.get(key);
     if (baseHit) {
-      if (!baseHit.name && uItem.name) baseHit.name = uItem.name;
-      if (!baseHit.category && uItem.category) baseHit.category = uItem.category;
-      if (!baseHit.actualCategory && uItem.actualCategory) baseHit.actualCategory = uItem.actualCategory;
-      if (!baseHit.actualLocation && uItem.actualLocation) baseHit.actualLocation = uItem.actualLocation;
-      if (!baseHit.traxLocation && uItem.traxLocation) baseHit.traxLocation = uItem.traxLocation;
-      if (!baseHit.bin && uItem.bin) baseHit.bin = uItem.bin;
+      fillMissingMeta(baseHit, uItem);
       continue;
     }
 
@@ -195,16 +214,12 @@ export function mergeSessionSystemStocks(
         const oldKey = makeKey(matchingBaseList[0]);
         baselineMap.delete(oldKey);
         matchingBaseList[0].shelf = uItem.shelf;
-        if (!matchingBaseList[0].name && uItem.name) matchingBaseList[0].name = uItem.name;
-        if (!matchingBaseList[0].category && uItem.category) matchingBaseList[0].category = uItem.category;
-        if (!matchingBaseList[0].actualCategory && uItem.actualCategory) matchingBaseList[0].actualCategory = uItem.actualCategory;
-        if (!matchingBaseList[0].actualLocation && uItem.actualLocation) matchingBaseList[0].actualLocation = uItem.actualLocation;
-        if (!matchingBaseList[0].traxLocation && uItem.traxLocation) matchingBaseList[0].traxLocation = uItem.traxLocation;
-        if (!matchingBaseList[0].bin && uItem.bin) matchingBaseList[0].bin = uItem.bin;
+        fillMissingMeta(matchingBaseList[0], uItem);
         baselineMap.set(makeKey(matchingBaseList[0]), matchingBaseList[0]);
         continue;
       }
       if ((Number(uItem.systemQty) || 0) === 0) {
+        // Do not let a 0-qty user placeholder override/duplicate authoritative baseline data
         continue;
       }
     }
@@ -236,7 +251,7 @@ export function isUserAssignedToSession(
     : [];
 
   if (assignedIds.length === 0 && assignedNames.length === 0) {
-    return true;
+    return false;
   }
 
   if (assignedIds.includes(user.id)) return true;

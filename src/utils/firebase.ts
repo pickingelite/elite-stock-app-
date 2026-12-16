@@ -11,7 +11,14 @@ import {
   signOut,
   updateProfile,
 } from 'firebase/auth';
-import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import {
+  disableNetwork,
+  doc,
+  enableNetwork,
+  getDocFromServer,
+  getFirestore,
+  setLogLevel as setFirestoreLogLevel,
+} from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 export const BOOTSTRAPPED_OWNER_EMAIL = 'pickingelite@gmail.com';
@@ -28,7 +35,53 @@ export function isBootstrappedOwnerEmail(email: string | null | undefined): bool
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+// Suppress unhandled SDK console.error spam during PersistentStream RESOURCE_EXHAUSTED backoff loops;
+// quota exhaustion is detected cleanly by our write watchdog and surfaced via the UI banner.
+setFirestoreLogLevel('silent');
 export const auth = getAuth(app);
+
+let firestoreNetworkPaused = false;
+
+export async function pauseFirestoreNetwork(): Promise<void> {
+  if (firestoreNetworkPaused) return;
+  firestoreNetworkPaused = true;
+  try {
+    await disableNetwork(db);
+  } catch {
+    // Ignore if already disabled or offline
+  }
+}
+
+export async function resumeFirestoreNetwork(): Promise<void> {
+  if (!firestoreNetworkPaused) return;
+  firestoreNetworkPaused = false;
+  try {
+    await enableNetwork(db);
+  } catch {
+    // Ignore if network cannot be re-enabled immediately
+  }
+}
+
+export const FIRESTORE_UPGRADE_URL = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/firestore/databases/${firebaseConfig.firestoreDatabaseId}/data?openUpgradeDialog=true`;
+
+export function isFirestoreQuotaError(error: unknown): boolean {
+  if (!error) return false;
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code || '').toLowerCase()
+      : '';
+  const msg =
+    error instanceof Error
+      ? error.message.toLowerCase()
+      : String(error).toLowerCase();
+  return (
+    code === 'resource-exhausted' ||
+    msg.includes('resource-exhausted') ||
+    msg.includes('quota limit exceeded') ||
+    msg.includes('quota exceeded') ||
+    msg.includes('firestore-write-timeout-quota')
+  );
+}
 
 const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
@@ -81,17 +134,14 @@ export function handleFirestoreError(
     operationType,
     path,
   };
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
   throw new Error(JSON.stringify(errInfo));
 }
 
 export async function testConnection(): Promise<void> {
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
-    }
+  } catch {
+    // Non-fatal offline or permission check
   }
 }
 

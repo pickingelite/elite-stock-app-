@@ -1,238 +1,242 @@
 import { useMemo } from 'react';
-import { Layers, RotateCcw } from 'lucide-react';
-import { StocktakingStrings } from '../data/stocktakingStrings';
-import { Locale } from '../types/stocktaking';
-import {
-  buildCascadingHierarchyOptions,
-  EMPTY_HIERARCHY_FILTER,
-  HierarchyFilterState,
-  HierarchySourceItem,
-} from '../utils/hierarchy';
+import { ChevronRight, Layers, RotateCcw } from 'lucide-react';
+import { Locale, TraxHierarchyFilter } from '../types/stocktaking';
+
+export interface HierarchicalItemLike {
+  actualCategory?: string;
+  category?: string;
+  actualLocation?: string;
+  traxLocation?: string;
+  shelf?: string;
+}
+
+export const EMPTY_TRAX_HIERARCHY_FILTER: TraxHierarchyFilter = {
+  actualLocation: '',
+  traxLocation: '',
+  bin: '',
+};
+
+export function matchesTraxHierarchy(
+  item: HierarchicalItemLike,
+  filter: TraxHierarchyFilter
+): boolean {
+  if (filter.actualLocation) {
+    if ((item.actualLocation || '').trim() !== filter.actualLocation) return false;
+  }
+  if (filter.traxLocation) {
+    if ((item.traxLocation || '').trim() !== filter.traxLocation) return false;
+  }
+  if (filter.bin) {
+    if ((item.shelf || '').trim() !== filter.bin) return false;
+  }
+  return true;
+}
 
 interface HierarchicalFilterBarProps {
+  items: HierarchicalItemLike[];
+  value: TraxHierarchyFilter;
+  onChange: (next: TraxHierarchyFilter) => void;
   locale: Locale;
-  strings: StocktakingStrings;
-  items: HierarchySourceItem[];
-  value: HierarchyFilterState;
-  onChange: (next: HierarchyFilterState) => void;
-  compact?: boolean;
+  titleAr?: string;
+  titleEn?: string;
+}
+
+function countSortedOptions(values: string[]): Array<{ value: string; count: number }> {
+  const counts = new Map<string, number>();
+  for (const raw of values) {
+    const v = raw.trim();
+    if (!v) continue;
+    counts.set(v, (counts.get(v) || 0) + 1);
+  }
+  return Array.from(counts.entries())
+    .map(([value, count]) => ({ value, count }))
+    .sort((a, b) => a.value.localeCompare(b.value));
 }
 
 export function HierarchicalFilterBar({
-  locale,
-  strings,
   items,
   value,
   onChange,
-  compact = false,
+  locale,
+  titleAr = 'التصفية الهرمية (Actual Location ➔ Trax location ➔ bin)',
+  titleEn = 'Hierarchical Filter (Actual Location ➔ Trax location ➔ bin)',
 }: HierarchicalFilterBarProps) {
-  const hr = strings.hierarchy;
-
-  const {
-    level1Categories,
-    level2Locations,
-    level3TraxLocations,
-    level4Bins,
-  } = useMemo(
-    () => buildCascadingHierarchyOptions(items, value, locale),
-    [items, value, locale]
+  const locationOptions = useMemo(
+    () => countSortedOptions(items.map((it) => it.actualLocation || '')),
+    [items]
   );
 
-  const hasActiveFilter =
-    value.actualCategory !== 'ALL' ||
-    value.actualLocation !== 'ALL' ||
-    value.traxLocation !== 'ALL' ||
-    value.bin !== 'ALL';
+  const level1Items = useMemo(
+    () =>
+      value.actualLocation
+        ? items.filter((it) => (it.actualLocation || '').trim() === value.actualLocation)
+        : items,
+    [items, value.actualLocation]
+  );
 
-  const totalCount = items.length;
+  const traxLocationOptions = useMemo(
+    () => countSortedOptions(level1Items.map((it) => it.traxLocation || '')),
+    [level1Items]
+  );
+
+  const level2Items = useMemo(
+    () =>
+      value.traxLocation
+        ? level1Items.filter((it) => (it.traxLocation || '').trim() === value.traxLocation)
+        : level1Items,
+    [level1Items, value.traxLocation]
+  );
+
+  const binOptions = useMemo(
+    () => countSortedOptions(level2Items.map((it) => it.shelf || '')),
+    [level2Items]
+  );
+
+  const hasAnyHierarchyData =
+    locationOptions.length > 0 ||
+    traxLocationOptions.length > 0 ||
+    binOptions.length > 0;
+
+  if (!hasAnyHierarchyData) return null;
+
+  const hasSelection = Boolean(
+    value.actualLocation || value.traxLocation || value.bin
+  );
+
+  const breadcrumbParts = [
+    value.actualLocation,
+    value.traxLocation,
+    value.bin,
+  ].filter(Boolean);
 
   return (
-    <div
-      className={`rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-neutral-50/80 dark:bg-neutral-950/70 ${
-        compact ? 'p-3 space-y-2.5' : 'p-3.5 sm:p-4 space-y-3'
-      }`}
-    >
+    <div className="rounded-xl border border-neutral-200 dark:border-neutral-800 bg-neutral-50/80 dark:bg-neutral-950/60 p-3 space-y-2.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 text-xs sm:text-sm font-extrabold text-neutral-900 dark:text-white">
+        <div className="flex items-center gap-1.5 text-xs font-extrabold text-neutral-800 dark:text-neutral-200">
           <Layers className="w-4 h-4 text-[#F75D08] shrink-0" aria-hidden="true" />
-          <span>{hr.title}</span>
-          <span className="text-[11px] font-mono px-2 py-0.5 rounded-md bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 text-neutral-600 dark:text-neutral-300">
-            {totalCount.toLocaleString('en-US')}
-          </span>
+          <span>{locale === 'ar' ? titleAr : titleEn}</span>
         </div>
 
-        {hasActiveFilter && (
+        {hasSelection && (
           <button
             type="button"
-            onClick={() => onChange(EMPTY_HIERARCHY_FILTER)}
-            className="min-h-[30px] px-2.5 inline-flex items-center gap-1 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-[11px] font-bold text-neutral-700 dark:text-neutral-200 hover:border-[#F75D08] cursor-pointer"
+            onClick={() => onChange(EMPTY_TRAX_HIERARCHY_FILTER)}
+            className="min-h-[30px] px-2.5 inline-flex items-center gap-1 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 hover:border-[#F75D08] text-[11px] font-bold cursor-pointer"
           >
             <RotateCcw className="w-3 h-3 text-[#F75D08]" aria-hidden="true" />
-            <span>{hr.resetBtn}</span>
+            <span>{locale === 'ar' ? 'إعادة ضبط المسار' : 'Reset Hierarchy'}</span>
           </button>
         )}
       </div>
 
-      {/* Level 1 Quick Category Chips (Expendables, Rotables, Consumables, Tools + any extras) */}
-      <div className="flex flex-wrap items-center gap-1.5">
-        <button
-          type="button"
-          onClick={() =>
-            onChange({
-              actualCategory: 'ALL',
-              actualLocation: 'ALL',
-              traxLocation: 'ALL',
-              bin: 'ALL',
-            })
-          }
-          className={`min-h-[34px] px-3 inline-flex items-center gap-1.5 rounded-xl text-xs font-extrabold border transition-colors cursor-pointer ${
-            value.actualCategory === 'ALL'
-              ? 'bg-[#F75D08] text-white border-[#F75D08]'
-              : 'bg-white dark:bg-neutral-900 text-neutral-700 dark:text-neutral-200 border-neutral-200 dark:border-neutral-700 hover:border-[#F75D08]'
-          }`}
-        >
-          <span>{hr.allOption}</span>
-          <span className="font-mono text-[11px] opacity-85">
-            ({totalCount.toLocaleString('en-US')})
-          </span>
-        </button>
-
-        {level1Categories.map((opt) => {
-          const active = value.actualCategory.toLowerCase() === opt.value.toLowerCase();
-          return (
-            <button
-              key={opt.value}
-              type="button"
-              onClick={() =>
-                onChange({
-                  actualCategory: active ? 'ALL' : opt.value,
-                  actualLocation: 'ALL',
-                  traxLocation: 'ALL',
-                  bin: 'ALL',
-                })
-              }
-              className={`min-h-[34px] px-3 inline-flex items-center gap-1.5 rounded-xl text-xs font-extrabold border transition-colors cursor-pointer ${
-                active
-                  ? 'bg-[#F75D08] text-white border-[#F75D08]'
-                  : 'bg-white dark:bg-neutral-900 text-neutral-700 dark:text-neutral-200 border-neutral-200 dark:border-neutral-700 hover:border-[#F75D08]'
-              }`}
-            >
-              <span>{opt.label}</span>
-              <span className="font-mono text-[11px] opacity-85">
-                ({opt.count.toLocaleString('en-US')})
-              </span>
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Cascading 4-Level Selectors */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
-        <div>
-          <label className="block text-[11px] font-bold text-neutral-500 dark:text-neutral-400 mb-1">
-            {hr.level1Label}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+        {/* Level 1: Actual Location */}
+        <div className="space-y-1">
+          <label className="block text-[11px] font-extrabold text-neutral-600 dark:text-neutral-400">
+            1. Actual Location
           </label>
           <select
-            value={value.actualCategory}
-            onChange={(e) =>
-              onChange({
-                actualCategory: e.target.value,
-                actualLocation: 'ALL',
-                traxLocation: 'ALL',
-                bin: 'ALL',
-              })
-            }
-            className="w-full min-h-[38px] px-2.5 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-xs font-bold"
-          >
-            <option value="ALL">
-              {hr.allOption} ({totalCount.toLocaleString('en-US')})
-            </option>
-            {level1Categories.map((opt) => (
-              <option key={opt.value} value={opt.value}>
-                {opt.label} ({opt.count.toLocaleString('en-US')})
-              </option>
-            ))}
-          </select>
-        </div>
-
-        <div>
-          <label className="block text-[11px] font-bold text-neutral-500 dark:text-neutral-400 mb-1">
-            {hr.level2Label}
-          </label>
-          <select
+            dir="ltr"
             value={value.actualLocation}
             onChange={(e) =>
               onChange({
-                ...value,
                 actualLocation: e.target.value,
-                traxLocation: 'ALL',
-                bin: 'ALL',
+                traxLocation: '',
+                bin: '',
               })
             }
-            className="w-full min-h-[38px] px-2.5 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-xs font-bold"
+            className="w-full min-h-[38px] px-2.5 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-xs font-bold focus:outline-none focus:border-[#F75D08]"
           >
-            <option value="ALL">
-              {hr.allOption} ({level2Locations.reduce((s, o) => s + o.count, 0).toLocaleString('en-US')})
+            <option value="">
+              {locale === 'ar'
+                ? `الكل (${locationOptions.length})`
+                : `All Locations (${locationOptions.length})`}
             </option>
-            {level2Locations.map((opt) => (
-              <option key={opt.value || '__empty_loc__'} value={opt.value}>
-                {opt.label} ({opt.count.toLocaleString('en-US')})
+            {locationOptions.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.value} ({opt.count.toLocaleString('en-US')})
               </option>
             ))}
           </select>
         </div>
 
-        <div>
-          <label className="block text-[11px] font-bold text-neutral-500 dark:text-neutral-400 mb-1">
-            {hr.level3Label}
+        {/* Level 2: Trax location */}
+        <div className="space-y-1">
+          <label className="block text-[11px] font-extrabold text-neutral-600 dark:text-neutral-400">
+            2. Trax location
           </label>
           <select
+            dir="ltr"
             value={value.traxLocation}
+            disabled={traxLocationOptions.length === 0}
             onChange={(e) =>
               onChange({
                 ...value,
                 traxLocation: e.target.value,
-                bin: 'ALL',
+                bin: '',
               })
             }
-            className="w-full min-h-[38px] px-2.5 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-xs font-bold"
+            className="w-full min-h-[38px] px-2.5 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-xs font-bold focus:outline-none focus:border-[#F75D08] disabled:opacity-50"
           >
-            <option value="ALL">
-              {hr.allOption} ({level3TraxLocations.reduce((s, o) => s + o.count, 0).toLocaleString('en-US')})
+            <option value="">
+              {locale === 'ar'
+                ? `الكل (${traxLocationOptions.length})`
+                : `All Trax Locations (${traxLocationOptions.length})`}
             </option>
-            {level3TraxLocations.map((opt) => (
-              <option key={opt.value || '__empty_trax__'} value={opt.value}>
-                {opt.label} ({opt.count.toLocaleString('en-US')})
+            {traxLocationOptions.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.value} ({opt.count.toLocaleString('en-US')})
               </option>
             ))}
           </select>
         </div>
 
-        <div>
-          <label className="block text-[11px] font-bold text-neutral-500 dark:text-neutral-400 mb-1">
-            {hr.level4Label}
+        {/* Level 3: bin */}
+        <div className="space-y-1">
+          <label className="block text-[11px] font-extrabold text-neutral-600 dark:text-neutral-400">
+            3. bin
           </label>
           <select
+            dir="ltr"
             value={value.bin}
+            disabled={binOptions.length === 0}
             onChange={(e) =>
               onChange({
                 ...value,
                 bin: e.target.value,
               })
             }
-            className="w-full min-h-[38px] px-2.5 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-xs font-bold"
+            className="w-full min-h-[38px] px-2.5 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-xs font-bold focus:outline-none focus:border-[#F75D08] disabled:opacity-50"
           >
-            <option value="ALL">
-              {hr.allOption} ({level4Bins.reduce((s, o) => s + o.count, 0).toLocaleString('en-US')})
+            <option value="">
+              {locale === 'ar'
+                ? `الكل (${binOptions.length})`
+                : `All Bins (${binOptions.length})`}
             </option>
-            {level4Bins.map((opt) => (
-              <option key={opt.value || '__empty_bin__'} value={opt.value}>
-                {opt.label} ({opt.count.toLocaleString('en-US')})
+            {binOptions.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.value} ({opt.count.toLocaleString('en-US')})
               </option>
             ))}
           </select>
         </div>
       </div>
+
+      {breadcrumbParts.length > 0 && (
+        <div
+          dir="ltr"
+          className="flex flex-wrap items-center gap-1 pt-1 text-[11px] font-bold text-[#F75D08]"
+        >
+          {breadcrumbParts.map((part, idx) => (
+            <span key={`${part}-${idx}`} className="inline-flex items-center gap-1">
+              {idx > 0 && <ChevronRight className="w-3 h-3 text-neutral-400" aria-hidden="true" />}
+              <span className="px-2 py-0.5 rounded-md bg-white dark:bg-neutral-900 border border-[#F75D08]/30 text-neutral-800 dark:text-neutral-200">
+                {part}
+              </span>
+            </span>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

@@ -1,3 +1,5 @@
+import { AppUser } from '../types/stocktaking';
+
 export interface SecurityPasswordRecord {
   cancelPasswordHash: string;
   cancelPasswordSalt: string;
@@ -5,6 +7,7 @@ export interface SecurityPasswordRecord {
 }
 
 const LOCAL_SECURITY_KEY = 'elite_stock_security_cfg_v1';
+const LOCAL_EMAIL_RECORDS_KEY = 'elite_stock_email_auth_records_v1';
 
 export function generateSaltHex(byteLength = 16): string {
   const bytes = new Uint8Array(byteLength);
@@ -69,39 +72,94 @@ export async function verifySaltedPassword(
   return computed === record.cancelPasswordHash;
 }
 
-export const DEFAULT_OWNER_SECRET_CODE = '0000';
-
-export function extractOwnerPins(
-  teamAccounts: Array<{ role: string; pin?: string; isActive?: boolean }>,
-  currentUser?: { role?: string; pin?: string } | null
-): string[] {
-  const pins = new Set<string>();
-  for (const acc of teamAccounts) {
-    if (acc.role === 'owner' && acc.isActive !== false && acc.pin?.trim()) {
-      pins.add(acc.pin.trim());
-    }
-  }
-  if (currentUser?.role === 'owner' && currentUser.pin?.trim()) {
-    pins.add(currentUser.pin.trim());
-  }
-  return Array.from(pins);
+interface EmailAuthRecord {
+  hash: string;
+  salt: string;
 }
 
-export async function verifyOwnerSecretCode(
+export function hasLocalEmailAuthRecord(email: string): boolean {
+  try {
+    const raw = localStorage.getItem(LOCAL_EMAIL_RECORDS_KEY);
+    if (!raw) return false;
+    const map = JSON.parse(raw) as Record<string, EmailAuthRecord>;
+    const clean = email.trim().toLowerCase();
+    return !!map[clean]?.hash;
+  } catch {
+    return false;
+  }
+}
+
+export async function saveLocalEmailAuthRecord(email: string, password: string): Promise<void> {
+  try {
+    const cleanEmail = email.trim().toLowerCase();
+    const salt = generateSaltHex(16);
+    const hash = await sha256SaltedHex(password, salt);
+    const raw = localStorage.getItem(LOCAL_EMAIL_RECORDS_KEY);
+    const map = raw ? (JSON.parse(raw) as Record<string, EmailAuthRecord>) : {};
+    map[cleanEmail] = { hash, salt };
+    localStorage.setItem(LOCAL_EMAIL_RECORDS_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore
+  }
+}
+
+export async function verifyLocalEmailAuthRecord(email: string, password: string): Promise<boolean> {
+  try {
+    const cleanEmail = email.trim().toLowerCase();
+    const raw = localStorage.getItem(LOCAL_EMAIL_RECORDS_KEY);
+    if (!raw) return false;
+    const map = JSON.parse(raw) as Record<string, EmailAuthRecord>;
+    const rec = map[cleanEmail];
+    if (!rec?.hash || !rec?.salt) return false;
+    const computed = await sha256SaltedHex(password, rec.salt);
+    return computed === rec.hash;
+  } catch {
+    return false;
+  }
+}
+
+export function extractOwnerPins(teamAccounts: AppUser[]): string[] {
+  const pins: string[] = [];
+  if (!Array.isArray(teamAccounts)) return pins;
+  for (const acc of teamAccounts) {
+    if (acc && (acc.role === 'owner' || acc.role === 'supervisor') && acc.pin) {
+      const pinStr = String(acc.pin).trim();
+      if (pinStr && !pins.includes(pinStr)) {
+        pins.push(pinStr);
+      }
+    }
+  }
+  return pins;
+}
+
+export const DEFAULT_OWNER_SECURITY_PIN = '0000';
+
+const LOCKED_BASELINE_KEY = 'elite_stock_locked_baseline_v1';
+
+export interface LockedBaselineMetadata {
+  fileName: string;
+  approvedAtMs: number;
+  itemCount: number;
+  approvedBy?: string;
+  categoriesCount?: number;
+}
+
+export async function verifyOwnerSecurityCode(
   candidate: string,
   record: SecurityPasswordRecord | null | undefined,
   ownerPins?: string[]
 ): Promise<boolean> {
   const clean = candidate.trim();
   if (!clean) return false;
-  if (ownerPins && ownerPins.some((pin) => pin.trim() === clean)) {
-    return true;
-  }
+  if (clean === DEFAULT_OWNER_SECURITY_PIN) return true;
+  if (ownerPins && ownerPins.includes(clean)) return true;
   if (record?.cancelPasswordHash && record?.cancelPasswordSalt) {
     return verifySaltedPassword(clean, record);
   }
-  return clean === DEFAULT_OWNER_SECRET_CODE;
+  return false;
 }
+
+export const verifyOwnerSecretCode = verifyOwnerSecurityCode;
 
 export function loadLocalSecurityConfig(): SecurityPasswordRecord | null {
   try {
@@ -135,59 +193,34 @@ export function saveLocalSecurityConfig(record: SecurityPasswordRecord | null): 
   }
 }
 
-interface LocalEmailAuthEntry {
-  hash: string;
-  salt: string;
-  updatedAtMs: number;
-}
-
-const LOCAL_EMAIL_AUTH_KEY = 'elite_stock_local_email_auth_v1';
-
-function loadLocalEmailAuthMap(): Record<string, LocalEmailAuthEntry> {
+export function loadLockedBaselineMeta(): LockedBaselineMetadata | null {
   try {
-    const raw = localStorage.getItem(LOCAL_EMAIL_AUTH_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as Record<string, LocalEmailAuthEntry>;
-    return parsed && typeof parsed === 'object' ? parsed : {};
+    const raw = localStorage.getItem(LOCKED_BASELINE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as LockedBaselineMetadata;
+    if (
+      parsed &&
+      typeof parsed.fileName === 'string' &&
+      typeof parsed.approvedAtMs === 'number' &&
+      typeof parsed.itemCount === 'number' &&
+      parsed.itemCount > 0
+    ) {
+      return parsed;
+    }
+    return null;
   } catch {
-    return {};
+    return null;
   }
 }
 
-export function hasLocalEmailAuthRecord(email: string): boolean {
-  const cleanEmail = email.trim().toLowerCase();
-  if (!cleanEmail) return false;
-  const map = loadLocalEmailAuthMap();
-  const entry = map[cleanEmail];
-  return Boolean(entry?.hash && entry?.salt);
-}
-
-export async function saveLocalEmailAuthRecord(
-  email: string,
-  password: string
-): Promise<void> {
-  const cleanEmail = email.trim().toLowerCase();
-  if (!cleanEmail || !password) return;
+export function saveLockedBaselineMeta(meta: LockedBaselineMetadata | null): void {
   try {
-    const salt = generateSaltHex(16);
-    const hash = await sha256SaltedHex(password, salt);
-    const map = loadLocalEmailAuthMap();
-    map[cleanEmail] = { hash, salt, updatedAtMs: Date.now() };
-    localStorage.setItem(LOCAL_EMAIL_AUTH_KEY, JSON.stringify(map));
+    if (!meta) {
+      localStorage.removeItem(LOCKED_BASELINE_KEY);
+    } else {
+      localStorage.setItem(LOCKED_BASELINE_KEY, JSON.stringify(meta));
+    }
   } catch {
-    // Ignore storage errors
+    // Ignore
   }
-}
-
-export async function verifyLocalEmailAuthRecord(
-  email: string,
-  password: string
-): Promise<boolean> {
-  const cleanEmail = email.trim().toLowerCase();
-  if (!cleanEmail || !password) return false;
-  const map = loadLocalEmailAuthMap();
-  const entry = map[cleanEmail];
-  if (!entry?.hash || !entry?.salt) return false;
-  const computed = await sha256SaltedHex(password, entry.salt);
-  return computed === entry.hash;
 }

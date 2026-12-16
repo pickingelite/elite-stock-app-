@@ -1,13 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged } from 'firebase/auth';
-import { AlertCircle, Bell, CheckCircle2, Info, X } from 'lucide-react';
+import { AlertCircle, Bell, CheckCircle2, ExternalLink, Info, RefreshCw, X } from 'lucide-react';
 import { AppHeader } from './components/AppHeader';
 import { ComparisonTab, SessionComparisonDataset } from './components/ComparisonTab';
 import { LoginScreen } from './components/LoginScreen';
 import { OwnerDashboard } from './components/OwnerDashboard';
 import { QuickCountTab } from './components/QuickCountTab';
 import { BUILTIN_CATEGORIES } from './data/categories';
-import { LEGACY_DUMMY_BARCODES, PRELOADED_CATALOG } from './data/preloadedCatalog';
 import { STOCKTAKING_STRINGS } from './data/stocktakingStrings';
 import {
   AppTab,
@@ -31,21 +30,25 @@ import {
 } from './types/stocktaking';
 import {
   clearCatalogDb,
-  computeCatalogItemId,
   deleteCatalogItemsByBarcodes,
   ensurePreloadedCatalogSeeded,
   getAllCatalogItems,
-  replaceImportedCatalogItems,
   syncCatalogFromCloudSnapshot,
   upsertCatalogItems,
 } from './utils/catalogDb';
 import {
   batchDeleteComparisonReviewsCloud,
   batchDeleteCountedItemsCloud,
+  clearFirestoreQuotaPause,
   deleteOwnerInviteCloud,
   fetchSessionDataFromCloud,
   flushPendingOutbox,
+  isFirestoreQuotaPaused,
+  purgeLegacyCatalogOutboxMutations,
+  queueChunkedMutation,
   saveSecuritySettingsCloud,
+  subscribeQuotaExceeded,
+  subscribeToCatalogItems,
   subscribeToCategories,
   subscribeToOwnerInvites,
   subscribeToSecuritySettings,
@@ -58,11 +61,16 @@ import {
   syncOrQueueMutation,
   upsertOwnerInviteCloud,
 } from './utils/cloudSync';
-import { convertSystemStockToCatalogItems } from './utils/excelData';
+import {
+  catalogItemsToSystemStock,
+  groupItemsByTraxHierarchy,
+  systemStockToCatalogItems,
+} from './utils/excelData';
 import { unwrapBarcodeText } from './utils/excelHelper';
 import {
   auth,
   ensureAnonymousFirebaseAuth,
+  FIRESTORE_UPGRADE_URL,
   signOutFirebase,
   testConnection,
 } from './utils/firebase';
@@ -70,12 +78,19 @@ import { expandBarcodeCandidates } from './utils/gs1';
 import { resolveUserPermissions } from './utils/permissions';
 import {
   createSaltedPasswordRecord,
-  extractOwnerPins,
   loadLocalSecurityConfig,
+  loadLockedBaselineMeta,
+  LockedBaselineMetadata,
   saveLocalSecurityConfig,
+  saveLockedBaselineMeta,
   SecurityPasswordRecord,
 } from './utils/securityCrypto';
-import { isSessionCompletedForUser, isUserAssignedToSession } from './utils/sessionAccess';
+import { sessionMatchesAssignedScope } from './utils/hierarchyScope';
+import {
+  isSessionCompletedForUser,
+  isUserAssignedToSession,
+  resolveUserAssignedShelves,
+} from './utils/sessionAccess';
 import {
   loadActiveSessionId,
   loadActiveTab,
@@ -99,8 +114,6 @@ import {
   saveActiveSessionId,
   saveActiveTab,
   saveBatchCompletedAt,
-  saveCachedOwnerInvites,
-  saveCatalogMeta,
   saveCategories,
   saveCurrentUser,
   saveLocale,
@@ -112,9 +125,8 @@ import {
   saveStocktakeNotifications,
   saveTeamAccounts,
   saveTheme,
-  stripLegacyDemoAccounts,
 } from './utils/storage';
-import { getPendingOutbox } from './utils/syncOutbox';
+import { enqueueOutboxMutations, getPendingOutbox } from './utils/syncOutbox';
 
 interface ToastState {
   id: number;
@@ -172,6 +184,15 @@ export default function App() {
   const [securityConfig, setSecurityConfig] = useState<SecurityPasswordRecord | null>(() =>
     loadLocalSecurityConfig()
   );
+  const [lockedBaseline, setLockedBaseline] = useState<LockedBaselineMetadata | null>(() =>
+    loadLockedBaselineMeta()
+  );
+  const updateLockedBaseline = useCallback((meta: LockedBaselineMetadata | null) => {
+    setLockedBaseline(meta);
+    saveLockedBaselineMeta(meta);
+  }, []);
+  const [quotaExceeded, setQuotaExceeded] = useState<boolean>(() => isFirestoreQuotaPaused());
+  const [quotaBannerDismissed, setQuotaBannerDismissed] = useState<boolean>(false);
 
   const [toast, setToast] = useState<ToastState | null>(null);
   const toastTimer = useRef<number | null>(null);
@@ -203,13 +224,14 @@ export default function App() {
     []
   );
 
-  // Boot tasks: test Firestore connection, seed preloaded catalog, ensure anonymous auth, sync HTML lang/dir/theme
+  const hasAutoSplitCatalogRef = useRef<boolean>(false);
+
+  // Boot tasks: purge legacy per-item catalog outbox entries, test Firestore read, seed local IndexedDB catalog
   useEffect(() => {
+    const cleanedPending = purgeLegacyCatalogOutboxMutations();
+    setPendingCount(cleanedPending);
     void testConnection();
     void ensurePreloadedCatalogSeeded().then(() => setCatalogVersion((v) => v + 1));
-    void ensureAnonymousFirebaseAuth().then(() => {
-      setAuthUid(auth.currentUser?.uid ?? null);
-    }).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -232,23 +254,42 @@ export default function App() {
   useEffect(() => saveActiveSessionId(activeSessionId), [activeSessionId]);
   useEffect(() => saveStocktakeNotifications(notifications), [notifications]);
 
+  const isCloudAccount = Boolean(currentUser?.isCloudAccount);
+  const notifyRef = useRef(notify);
+  notifyRef.current = notify;
+  const completedBannerTextRef = useRef(strings.header.completedBannerText);
+  completedBannerTextRef.current = strings.header.completedBannerText;
+
+  // Listen for Firestore daily quota circuit breaker events
+  useEffect(() => {
+    return subscribeQuotaExceeded((paused) => {
+      setQuotaExceeded(paused);
+      if (paused) {
+        setQuotaBannerDismissed(false);
+        const pendingLen = getPendingOutbox().length;
+        setPendingCount(pendingLen);
+        setSyncStatus(pendingLen > 0 ? 'pending' : 'synced');
+      }
+    });
+  }, []);
+
   // Network & Firebase Auth readiness (ensure anonymous session on login screen too for live store preview)
   useEffect(() => {
     const goOnline = () => {
       setIsOnline(true);
-      if (!auth.currentUser && !currentUser?.isCloudAccount) {
+      if (!auth.currentUser && !isCloudAccount) {
         void ensureAnonymousFirebaseAuth().catch(() => {});
       }
     };
     const goOffline = () => setIsOnline(false);
     window.addEventListener('online', goOnline);
     window.addEventListener('offline', goOffline);
-    if (!auth.currentUser && !currentUser?.isCloudAccount && navigator.onLine) {
+    if (!auth.currentUser && !isCloudAccount && navigator.onLine) {
       void ensureAnonymousFirebaseAuth().catch(() => {});
     }
     const unsubAuth = onAuthStateChanged(auth, (fbUser) => {
       setAuthUid(fbUser?.uid ?? null);
-      if (!fbUser && !currentUser?.isCloudAccount && navigator.onLine) {
+      if (!fbUser && !isCloudAccount && navigator.onLine) {
         void ensureAnonymousFirebaseAuth().catch(() => {});
       }
     });
@@ -257,27 +298,47 @@ export default function App() {
       window.removeEventListener('offline', goOffline);
       unsubAuth();
     };
-  }, [currentUser]);
+  }, [isCloudAccount]);
 
-  // Flush pending outbox immediately whenever online & Firebase auth is active
+  // Flush pending outbox whenever online, Firebase auth is active, and quota is not paused
   const runFlush = useCallback(async () => {
-    if (!isOnline || !auth.currentUser) {
-      setPendingCount(getPendingOutbox().length);
-      setSyncStatus(!isOnline ? 'offline' : getPendingOutbox().length > 0 ? 'pending' : 'synced');
+    const currentPending = getPendingOutbox().length;
+    if (!isOnline || !auth.currentUser || isFirestoreQuotaPaused()) {
+      setPendingCount(currentPending);
+      setSyncStatus(!isOnline ? 'offline' : currentPending > 0 ? 'pending' : 'synced');
       return;
     }
-    const before = getPendingOutbox().length;
-    if (before > 0) setSyncStatus('syncing');
-    try {
-      const remaining = await flushPendingOutbox();
-      setPendingCount(remaining);
-      setSyncStatus(remaining > 0 ? 'pending' : 'synced');
-    } catch {
-      const remaining = getPendingOutbox().length;
-      setPendingCount(remaining);
-      setSyncStatus(remaining > 0 ? 'pending' : 'synced');
+    if (currentPending === 0) {
+      setPendingCount(0);
+      setSyncStatus('synced');
+      return;
     }
+    setSyncStatus('syncing');
+    const remaining = await flushPendingOutbox();
+    setPendingCount(remaining);
+    setSyncStatus(remaining > 0 ? 'pending' : 'synced');
   }, [isOnline]);
+
+  const finishMutationSync = useCallback(
+    (synced: boolean) => {
+      const pendingLen = getPendingOutbox().length;
+      setPendingCount(pendingLen);
+      if (!isOnline) {
+        setSyncStatus('offline');
+        return;
+      }
+      if (isFirestoreQuotaPaused()) {
+        setSyncStatus(pendingLen > 0 ? 'pending' : 'synced');
+        return;
+      }
+      if (synced && pendingLen > 0) {
+        void runFlush();
+      } else {
+        setSyncStatus(pendingLen > 0 ? 'pending' : 'synced');
+      }
+    },
+    [isOnline, runFlush]
+  );
 
   useEffect(() => {
     void runFlush();
@@ -294,9 +355,13 @@ export default function App() {
     }
     const nextPermsJson = JSON.stringify(matched.permissions || {});
     const curPermsJson = JSON.stringify(currentUser.permissions || {});
+    const nextShelvesJson = JSON.stringify(matched.assignedShelves || []);
+    const curShelvesJson = JSON.stringify(currentUser.assignedShelves || []);
     if (
       matched.role !== currentUser.role ||
       Boolean(matched.canUploadExcel) !== Boolean(currentUser.canUploadExcel) ||
+      (matched.locationMode || 'unrestricted') !== (currentUser.locationMode || 'unrestricted') ||
+      nextShelvesJson !== curShelvesJson ||
       nextPermsJson !== curPermsJson
     ) {
       setCurrentUser((prev) =>
@@ -304,6 +369,8 @@ export default function App() {
           ? {
               ...prev,
               role: matched.role,
+              locationMode: matched.locationMode || 'unrestricted',
+              assignedShelves: matched.assignedShelves ? [...matched.assignedShelves] : [],
               canUploadExcel: matched.canUploadExcel,
               permissions: matched.permissions,
             }
@@ -312,34 +379,28 @@ export default function App() {
     }
   }, [currentUser, teamAccounts]);
 
-  const effectiveSessionsPool = useMemo(
-    () =>
-      sessions.length > 0
-        ? sessions
-        : [
-            {
-              id: 'default_main_session',
-              clientName: 'الجرد العام للمستودع',
-              requireExpiryDate: false,
-              unknownItemMode: 'prompt-name' as const,
-              defaultCategory: 'other',
-              status: 'active' as const,
-              createdAt: 1700000000000,
-              finishedAt: null,
-              expiresAt: null,
-              ownerId: 'owner',
-              createdByName: 'المالك',
-            },
-          ],
-    [sessions]
-  );
-
   const visibleSessions = useMemo(() => {
     if (!currentUser) return [];
-    if (currentUser.role === 'owner' || currentUserPerms?.viewOwnerDashboard) return effectiveSessionsPool;
-    const assigned = effectiveSessionsPool.filter((s) => isUserAssignedToSession(currentUser, s));
+    if (currentUser.role === 'owner' || currentUserPerms?.viewOwnerDashboard) return sessions;
+    const assigned = sessions.filter((s) => isUserAssignedToSession(currentUser, s));
     if (currentUser.role === 'counter') {
-      const activeAssigned = assigned.filter(
+      const { locationMode, shelves: scopeTokens } = resolveUserAssignedShelves(
+        currentUser,
+        null,
+        teamAccounts
+      );
+      const isGlobalCounter = !currentUser.sessionId?.trim();
+      // Include active hierarchical Trax sessions for global counters so newly added/restricted members immediately see their matching category sessions
+      const candidateMap = new Map<string, StocktakeSession>();
+      for (const s of assigned) candidateMap.set(s.id, s);
+      if (isGlobalCounter) {
+        for (const s of sessions) {
+          if (s.status === 'active' && s.id.startsWith('sess_trax_')) {
+            candidateMap.set(s.id, s);
+          }
+        }
+      }
+      const activeNotCompleted = Array.from(candidateMap.values()).filter(
         (s) =>
           s.status === 'active' &&
           !isSessionCompletedForUser(
@@ -348,18 +409,23 @@ export default function App() {
             loadBatchCompletedAt(s.id, currentUser.id)
           )
       );
-      if (activeAssigned.length > 0) return activeAssigned;
-      const anyActive = effectiveSessionsPool.filter(
-        (s) =>
-          s.status === 'active' &&
-          !isSessionCompletedForUser(
-            currentUser,
-            s,
-            loadBatchCompletedAt(s.id, currentUser.id)
-          )
-      );
-      if (anyActive.length > 0) return anyActive;
-      return assigned.length > 0 ? assigned : effectiveSessionsPool.filter((s) => s.status === 'active');
+      if (locationMode === 'restricted' && scopeTokens.length > 0) {
+        return activeNotCompleted.filter((s) => {
+          const sessItems =
+            s.id === activeSessionId && systemStock.length > 0
+              ? systemStock
+              : otherSessionsData[s.id]?.systemStock ?? loadSessionSystemStock(s.id).items;
+          if (
+            sessItems.length === 0 &&
+            !s.id.startsWith('sess_trax_') &&
+            isUserAssignedToSession(currentUser, s)
+          ) {
+            return true;
+          }
+          return sessionMatchesAssignedScope(s, sessItems, scopeTokens);
+        });
+      }
+      return activeNotCompleted;
     }
     if (
       (currentUser.role === 'supervisor' ||
@@ -368,10 +434,18 @@ export default function App() {
       !currentUser.sessionId?.trim() &&
       assigned.length === 0
     ) {
-      return effectiveSessionsPool.filter((s) => s.status === 'active');
+      return sessions.filter((s) => s.status === 'active');
     }
-    return assigned.length > 0 ? assigned : effectiveSessionsPool.filter((s) => s.status === 'active');
-  }, [currentUser, currentUserPerms, effectiveSessionsPool]);
+    return assigned;
+  }, [
+    currentUser,
+    currentUserPerms,
+    sessions,
+    teamAccounts,
+    activeSessionId,
+    systemStock,
+    otherSessionsData,
+  ]);
 
   const effectiveActiveSessionId = useMemo(() => {
     if (!currentUser) return '';
@@ -383,12 +457,12 @@ export default function App() {
       }
       return visibleSessions[0].id;
     }
-    if (activeSessionId && effectiveSessionsPool.some((s) => s.id === activeSessionId)) {
+    if (activeSessionId && sessions.some((s) => s.id === activeSessionId)) {
       return activeSessionId;
     }
-    const firstActive = effectiveSessionsPool.find((s) => s.status === 'active');
-    return firstActive?.id || effectiveSessionsPool[0]?.id || '';
-  }, [currentUser, currentUserPerms, visibleSessions, effectiveSessionsPool, activeSessionId]);
+    const firstActive = sessions.find((s) => s.status === 'active');
+    return firstActive?.id || sessions[0]?.id || '';
+  }, [currentUser, currentUserPerms, visibleSessions, sessions, activeSessionId]);
 
   const effectiveActiveSession = useMemo(
     () => visibleSessions.find((s) => s.id === effectiveActiveSessionId) ?? null,
@@ -452,6 +526,12 @@ export default function App() {
     const unsubSessions = subscribeToSessions((cloudSessions) => {
       const pending = getPendingOutbox();
       const map = new Map<string, StocktakeSession>();
+      // Preserve locally generated hierarchical Trax sessions (stored in IndexedDB without Firestore write spam)
+      for (const localSess of loadSessions()) {
+        if (localSess.id.startsWith('sess_trax_')) {
+          map.set(localSess.id, localSess);
+        }
+      }
       for (const s of cloudSessions) map.set(s.id, s);
       for (const mut of pending) {
         if (mut.type === 'upsert-session') {
@@ -467,8 +547,12 @@ export default function App() {
 
     const unsubTeam = subscribeToTeamAccounts((cloudTeam) => {
       const pending = getPendingOutbox();
+      const hasTeamOutbox = pending.some(
+        (m) => m.type === 'upsert-team-account' || m.type === 'delete-team-account'
+      );
+      if (cloudTeam.length === 0 && !hasTeamOutbox) return;
       const map = new Map<string, AppUser>();
-      for (const acc of stripLegacyDemoAccounts(cloudTeam)) map.set(acc.id, acc);
+      for (const acc of cloudTeam) map.set(acc.id, acc);
       for (const mut of pending) {
         if (mut.type === 'upsert-team-account') {
           const acc = mut.payload as AppUser;
@@ -477,14 +561,11 @@ export default function App() {
           map.delete(mut.docId);
         }
       }
-      setTeamAccounts(
-        stripLegacyDemoAccounts(Array.from(map.values())).sort(
-          (a, b) => a.createdAt - b.createdAt
-        )
-      );
+      setTeamAccounts(Array.from(map.values()).sort((a, b) => a.createdAt - b.createdAt));
     });
 
     let unsubCats: (() => void) | undefined;
+    let unsubCatalog: (() => void) | undefined;
     let unsubInvites: (() => void) | undefined;
     let unsubNotifications: (() => void) | undefined;
     let unsubSecurity: (() => void) | undefined;
@@ -497,15 +578,25 @@ export default function App() {
         setCategories(Array.from(map.values()));
       });
 
+      // Read-only cloud catalog sync merged non-destructively into local IndexedDB (zero per-item uploads)
+      unsubCatalog = subscribeToCatalogItems((cloudCatalog, fromCache) => {
+        if (!fromCache && cloudCatalog.length > 0) {
+          const pendingDeletes = new Set<string>(inFlightCatalogDeletesRef.current);
+          const pendingUpserts = Array.from(inFlightCatalogUpsertsRef.current.values());
+          void syncCatalogFromCloudSnapshot({
+            cloudItems: cloudCatalog,
+            pendingUpserts,
+            pendingDeletes,
+          }).then(() => setCatalogVersion((v) => v + 1));
+        }
+      });
+
       const isVerifiedOwner = Boolean(
         currentUser.role === 'owner' &&
           currentUser.isCloudAccount &&
           auth.currentUser
       );
-      unsubInvites = subscribeToOwnerInvites(isVerifiedOwner, (invites) => {
-        setOwnerInvites(invites);
-        saveCachedOwnerInvites(invites);
-      });
+      unsubInvites = subscribeToOwnerInvites(isVerifiedOwner, setOwnerInvites);
 
       if (currentUser.role === 'owner' || currentUserPerms?.canCancelSessions) {
         unsubSecurity = subscribeToSecuritySettings((cfg) => {
@@ -545,8 +636,8 @@ export default function App() {
           for (const n of merged) seenNotifIdsRef.current.add(n.id);
           if (newlyArrived.length > 0 && (hasNotifSnapshotRef.current || Date.now() - newlyArrived[0].completedAtMs < 120000)) {
             const latest = newlyArrived[0];
-            notify(
-              strings.header.completedBannerText(latest.userName, latest.storeName),
+            notifyRef.current(
+              completedBannerTextRef.current(latest.userName, latest.storeName),
               'success'
             );
           }
@@ -560,11 +651,19 @@ export default function App() {
       unsubSessions();
       unsubTeam();
       unsubCats?.();
+      unsubCatalog?.();
       unsubInvites?.();
       unsubNotifications?.();
       unsubSecurity?.();
     };
-  }, [authUid, currentUser, notify, strings.header]);
+  }, [
+    authUid,
+    currentUser?.id,
+    currentUser?.role,
+    currentUser?.isCloudAccount,
+    currentUserPerms?.viewOwnerDashboard,
+    currentUserPerms?.canCancelSessions,
+  ]);
 
   // Subscribe to effective active session's counted items & pre-stocktake system stock
   useEffect(() => {
@@ -631,7 +730,10 @@ export default function App() {
           nextSysItems,
           nextSysUploadedAtMs
         );
-      } else if (!data.fromCache || hasAuthoritativeBaseOverride) {
+      } else if (
+        (!data.fromCache || hasAuthoritativeBaseOverride) &&
+        !effectiveActiveSessionId.startsWith('sess_trax_')
+      ) {
         setSystemStock([]);
         setSystemFileName('');
         setSystemUploadedAtMs(undefined);
@@ -793,10 +895,10 @@ export default function App() {
               if (sysStock.length > 0 || sysFile) {
                 saveSessionSystemStock(s.id, sysFile, sysStock);
               } else {
-                const fallbackLocal = loadSessionSystemStock(s.id);
+                const fallbackLocal = await loadSessionSystemStockOfflineAsync(s.id);
                 if (fallbackLocal.items.length > 0) {
                   sysStock = fallbackLocal.items;
-                  sysFile = fallbackLocal.fileName;
+                  sysFile = fallbackLocal.fileName || s.systemFileName || '';
                 }
               }
 
@@ -848,15 +950,21 @@ export default function App() {
                 },
               ] as const;
             } catch {
-              const fallbackLocal = loadSessionSystemStock(s.id);
+              const [fallbackLocal, fallbackItems, fallbackUserStocks, fallbackReviews] =
+                await Promise.all([
+                  loadSessionSystemStockOfflineAsync(s.id),
+                  loadSessionItemsOfflineAsync(s.id),
+                  loadSessionUserSystemStocksOfflineAsync(s.id),
+                  includeReviews ? loadSessionReviewsOfflineAsync(s.id) : Promise.resolve({}),
+                ]);
               return [
                 s.id,
                 {
-                  countedItems: loadSessionItems(s.id),
+                  countedItems: fallbackItems,
                   systemStock: fallbackLocal.items,
                   systemFileName: fallbackLocal.fileName || s.systemFileName || '',
-                  userSystemStocks: loadSessionUserSystemStocks(s.id),
-                  reviews: includeReviews ? loadSessionReviews(s.id) : {},
+                  userSystemStocks: fallbackUserStocks,
+                  reviews: fallbackReviews,
                 },
               ] as const;
             }
@@ -920,34 +1028,6 @@ export default function App() {
     userSystemStocks,
     sessionReviews,
   ]);
-
-  // Automatically split & store uploaded Excel into the 4-category catalog & hierarchy tree
-  const autoOrganizeUploadedExcelToCatalog = useCallback(
-    async (
-      items: SystemStockItem[],
-      fileName: string,
-      uploadedAt: number,
-      updateMeta = true
-    ) => {
-      if (!items || items.length === 0) return;
-      const catalogRows = convertSystemStockToCatalogItems(items);
-      if (catalogRows.length === 0) return;
-      try {
-        await replaceImportedCatalogItems(catalogRows);
-        if (updateMeta && fileName) {
-          saveCatalogMeta({
-            fileName,
-            itemCount: items.length,
-            lockedAtMs: uploadedAt,
-          });
-        }
-        setCatalogVersion((v) => v + 1);
-      } catch {
-        // Keep UI non-blocking if local IDB or cloud quota fails
-      }
-    },
-    [runFlush]
-  );
 
   // Handlers
   const handleSignOut = async () => {
@@ -1082,7 +1162,6 @@ export default function App() {
       setSystemStock(attachedItems);
       setSystemFileName(attachedFileName);
       setSystemUploadedAtMs(now);
-      void autoOrganizeUploadedExcelToCatalog(attachedItems, attachedFileName, now);
     }
 
     if (Object.keys(userStocksMap).length > 0) {
@@ -1173,7 +1252,7 @@ export default function App() {
       type: 'upsert-session',
       docId: withTimestamp.id,
       payload: withTimestamp,
-    }).then(() => void runFlush());
+    }).then(finishMutationSync);
     notify(
       locale === 'ar'
         ? `تم تحديث الجلسة والمستخدمين المعيّنين: ${withTimestamp.clientName}`
@@ -1196,7 +1275,7 @@ export default function App() {
       type: 'upsert-session',
       docId: updated.id,
       payload: updated,
-    }).then(() => void runFlush());
+    }).then(finishMutationSync);
   };
 
   const handleReopenSession = (session: StocktakeSession) => {
@@ -1216,7 +1295,7 @@ export default function App() {
       type: 'upsert-session',
       docId: updated.id,
       payload: updated,
-    }).then(() => void runFlush());
+    }).then(finishMutationSync);
   };
 
   const handleDeleteSession = (sessionId: string) => {
@@ -1243,7 +1322,7 @@ export default function App() {
       type: 'delete-session',
       docId: sessionId,
       payload: null,
-    }).then(() => void runFlush());
+    }).then(finishMutationSync);
   };
 
   const handleUploadSystemStockForSession = async (
@@ -1259,9 +1338,6 @@ export default function App() {
       uploadedAtMs: uploadedAt,
     });
     saveSessionSystemStock(targetSessionId, fileName, items, uploadedAt);
-    if (items.length > 0) {
-      void autoOrganizeUploadedExcelToCatalog(items, fileName, uploadedAt);
-    }
 
     if (targetSessionId === effectiveActiveSessionId) {
       setSystemStock(items);
@@ -1306,13 +1382,13 @@ export default function App() {
         });
       }
 
-      await syncOrQueueMutation({
+      const ok = await syncOrQueueMutation({
         type: 'upsert-system-stock',
         sessionId: targetSessionId,
         docId: 'baseline',
         payload: { sessionId: targetSessionId, fileName, items, uploadedAtMs: uploadedAt },
       });
-      await runFlush();
+      finishMutationSync(ok);
     } finally {
       inFlightBaselineStockRef.current.delete(targetSessionId);
     }
@@ -1392,9 +1468,6 @@ export default function App() {
       delete nextMap[targetUserId];
     }
     saveSessionUserSystemStocks(targetSessionId, nextMap);
-    if (items.length > 0) {
-      void autoOrganizeUploadedExcelToCatalog(items, fileName, uploadedAt, false);
-    }
 
     if (targetSessionId === effectiveActiveSessionId) {
       setUserSystemStocks(nextMap);
@@ -1538,6 +1611,7 @@ export default function App() {
   };
 
   const handleUpsertCountedItem = (item: CountedItem, learnedCatalog?: CatalogItem) => {
+    // 1. Save immediately to React state & local IndexedDB
     if (item.sessionId === effectiveActiveSessionId) {
       setCountedItems((prev) => {
         const idx = prev.findIndex((i) => i.id === item.id);
@@ -1571,20 +1645,25 @@ export default function App() {
       });
     }
 
-    void syncOrQueueMutation({
-      type: 'upsert-item',
-      sessionId: item.sessionId,
-      docId: item.id,
-      payload: item,
-    }).then(() => void runFlush());
+    // 2. Sync to Firestore in debounced compressed batch chunks (or keep safely queued when quota paused)
+    const pendingNow = queueChunkedMutation(
+      {
+        type: 'upsert-item',
+        sessionId: item.sessionId,
+        docId: item.id,
+        payload: item,
+      },
+      (remaining) => {
+        setPendingCount(remaining);
+        setSyncStatus(!navigator.onLine ? 'offline' : remaining > 0 ? 'pending' : 'synced');
+      }
+    );
+    setPendingCount(pendingNow);
+    setSyncStatus(!isOnline ? 'offline' : pendingNow > 0 ? 'pending' : 'synced');
 
+    // 3. Learned SKU stays in local IndexedDB catalog only (no individual Firestore doc writes)
     if (learnedCatalog) {
-      void upsertCatalogItems([learnedCatalog]);
-      void syncOrQueueMutation({
-        type: 'upsert-catalog',
-        docId: learnedCatalog.barcode,
-        payload: learnedCatalog,
-      }).then(() => void runFlush());
+      void upsertCatalogItems([learnedCatalog]).then(() => setCatalogVersion((v) => v + 1));
     }
   };
 
@@ -1620,7 +1699,7 @@ export default function App() {
       sessionId: targetSessionId,
       docId: itemId,
       payload: null,
-    }).then(() => void runFlush());
+    }).then(finishMutationSync);
   };
 
   const handleDeleteCountedItemsBatch = async (
@@ -1677,24 +1756,24 @@ export default function App() {
       }
     }
 
-    if (navigator.onLine && auth.currentUser) {
+    if (navigator.onLine && auth.currentUser && !isFirestoreQuotaPaused()) {
       try {
         await batchDeleteCountedItemsCloud(cloudTargets);
         return;
       } catch {
-        // Fall through to queued individual deletes
+        // Fall through to queued offline deletes without per-item retry storm
       }
     }
 
-    for (const entry of cloudTargets) {
-      void syncOrQueueMutation({
-        type: 'delete-item',
+    enqueueOutboxMutations(
+      cloudTargets.map((entry) => ({
+        type: 'delete-item' as const,
         sessionId: entry.sessionId,
         docId: entry.itemId,
         payload: null,
-      });
-    }
-    void runFlush();
+      }))
+    );
+    finishMutationSync(false);
   };
 
   const handleSaveTeamAccount = (account: AppUser) => {
@@ -1706,7 +1785,7 @@ export default function App() {
       type: 'upsert-team-account',
       docId: account.id,
       payload: account,
-    }).then(() => void runFlush());
+    }).then(finishMutationSync);
   };
 
   const handleDeleteTeamAccount = (accountId: string) => {
@@ -1739,9 +1818,10 @@ export default function App() {
       type: 'delete-team-account',
       docId: accountId,
       payload: null,
-    }).then(() => void runFlush());
+    }).then(finishMutationSync);
   };
 
+  // Catalog updates stay strictly in local IndexedDB (zero individual Firestore doc writes)
   const handleSyncCatalogItems = async (items: CatalogItem[]) => {
     const validItems = items.filter((i) => i.barcode?.trim());
     if (validItems.length === 0) return;
@@ -1749,18 +1829,182 @@ export default function App() {
     setCatalogVersion((v) => v + 1);
   };
 
-  const handleDeleteCatalogItems = async (barcodesOrIds: string[]) => {
-    const cleaned = Array.from(new Set(barcodesOrIds.map((b) => b.trim()).filter(Boolean)));
+  const handleDeleteCatalogItems = async (barcodes: string[]) => {
+    const cleaned = Array.from(new Set(barcodes.map((b) => b.trim()).filter(Boolean)));
     if (cleaned.length === 0) return;
     await deleteCatalogItemsByBarcodes(cleaned);
     setCatalogVersion((v) => v + 1);
   };
 
-  const handleClearLocalCatalog = useCallback(async () => {
+  const handleClearLocalCatalog = async () => {
     await clearCatalogDb();
-    saveCatalogMeta(null);
     setCatalogVersion((v) => v + 1);
-  }, []);
+    updateLockedBaseline(null);
+  };
+
+  /**
+   * Splits items (from IndexedDB Catalog or uploaded Excel) into hierarchical sessions
+   * ordered by Actual Category -> Actual Location -> Trax location -> bin.
+   * Persists immediately to localStorage + IndexedDB with ZERO individual Firestore doc uploads.
+   */
+  const handleSplitItemsIntoHierarchicalSessions = useCallback(
+    (
+      items: SystemStockItem[],
+      sourceName: string,
+      options?: { silent?: boolean; skipCatalogSync?: boolean }
+    ): number => {
+      if (!currentUser || items.length === 0) return 0;
+      const groups = groupItemsByTraxHierarchy(items);
+      if (groups.length === 0) return 0;
+
+      const now = Date.now();
+      const allActiveUserIds = teamAccounts
+        .filter((acc) => acc.isActive)
+        .map((acc) => acc.id);
+      const allActiveUserNames = teamAccounts
+        .filter((acc) => acc.isActive)
+        .map((acc) => acc.name);
+
+      const createdOrUpdatedSessions: StocktakeSession[] = [];
+      const nextOtherData: Record<string, SessionComparisonDataset> = {};
+
+      groups.forEach((group, idx) => {
+        const existing = sessions.find((s) => s.id === group.sessionId);
+        const sess: StocktakeSession = existing
+          ? {
+              ...existing,
+              clientName: group.actualCategory,
+              defaultCategory: group.actualCategory,
+              systemFileName: sourceName,
+              status: 'active',
+              updatedAt: now,
+            }
+          : {
+              id: group.sessionId,
+              clientName: group.actualCategory,
+              requireExpiryDate: false,
+              unknownItemMode: 'skip-name',
+              defaultCategory: group.actualCategory,
+              status: 'active',
+              createdAt: now - idx,
+              finishedAt: null,
+              expiresAt: null,
+              ownerId: auth.currentUser?.uid || currentUser.id,
+              createdByName: currentUser.name,
+              systemFileName: sourceName,
+              assignedUserIds: allActiveUserIds,
+              assignedUserNames: allActiveUserNames,
+              updatedAt: now,
+            };
+
+        createdOrUpdatedSessions.push(sess);
+        saveSessionSystemStock(sess.id, sourceName, group.items, now);
+        nextOtherData[sess.id] = {
+          countedItems: loadSessionItems(sess.id),
+          systemStock: group.items,
+          systemFileName: sourceName,
+          userSystemStocks: loadSessionUserSystemStocks(sess.id),
+          reviews: loadSessionReviews(sess.id),
+        };
+      });
+
+      setSessions((prev) => {
+        const map = new Map<string, StocktakeSession>();
+        for (const s of prev) map.set(s.id, s);
+        for (const s of createdOrUpdatedSessions) map.set(s.id, s);
+        return Array.from(map.values()).sort((a, b) => b.createdAt - a.createdAt);
+      });
+
+      setOtherSessionsData((prev) => ({
+        ...prev,
+        ...nextOtherData,
+      }));
+
+      const targetActive =
+        createdOrUpdatedSessions.find((s) => s.id === effectiveActiveSessionId) ||
+        createdOrUpdatedSessions[0];
+      if (targetActive) {
+        const targetGroup = groups.find((g) => g.sessionId === targetActive.id);
+        setActiveSessionId(targetActive.id);
+        if (targetGroup) {
+          setSystemStock(targetGroup.items);
+          setSystemFileName(sourceName);
+          setSystemUploadedAtMs(now);
+        }
+      }
+
+      // Sync to local IndexedDB catalog automatically so scanner & Catalog tab stay 100% aligned
+      if (!options?.skipCatalogSync) {
+        const catalogRows = systemStockToCatalogItems(items);
+        if (catalogRows.length > 0) {
+          void upsertCatalogItems(catalogRows).then(() => {
+            setCatalogVersion((v) => v + 1);
+          });
+        }
+      }
+
+      // Mark and lock baseline metadata with Owner PIN protection
+      updateLockedBaseline({
+        fileName: sourceName,
+        approvedAtMs: now,
+        itemCount: items.length,
+        categoriesCount: groups.length,
+        approvedBy: currentUser.name,
+      });
+
+      if (!options?.silent) {
+        notify(
+          locale === 'ar'
+            ? `تم تنظيم ${items.length.toLocaleString('en-US')} صنف تلقائياً في ${groups.length} جلسة هرمية وقفله بكود المالك 🔒`
+            : `Automatically organized ${items.length.toLocaleString('en-US')} items into ${groups.length} hierarchical session(s) and locked with Owner PIN 🔒`,
+          'success'
+        );
+      }
+      return groups.length;
+    },
+    [
+      currentUser,
+      teamAccounts,
+      sessions,
+      effectiveActiveSessionId,
+      locale,
+      notify,
+      updateLockedBaseline,
+    ]
+  );
+
+  // Auto-organize existing IndexedDB catalog items into hierarchical sessions once on boot if none exist yet
+  useEffect(() => {
+    if (!currentUser || hasAutoSplitCatalogRef.current) return;
+    const alreadyHasTraxSessions = sessions.some((s) => s.id.startsWith('sess_trax_'));
+    if (alreadyHasTraxSessions) {
+      hasAutoSplitCatalogRef.current = true;
+      return;
+    }
+    let cancelled = false;
+    void getAllCatalogItems().then((all) => {
+      if (cancelled) return;
+      const hasImportedOrTrax = all.some(
+        (i) =>
+          i.actualCategory ||
+          i.actualLocation ||
+          i.traxLocation ||
+          i.source === 'imported'
+      );
+      if (all.length > 0 && (hasImportedOrTrax || all.length > 10)) {
+        hasAutoSplitCatalogRef.current = true;
+        const sysItems = catalogItemsToSystemStock(all);
+        handleSplitItemsIntoHierarchicalSessions(
+          sysItems,
+          locale === 'ar' ? 'الكتالوج المحلي (IndexedDB)' : 'Local IndexedDB Catalog',
+          { silent: true, skipCatalogSync: true }
+        );
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser, sessions, catalogVersion, handleSplitItemsIntoHierarchicalSessions, locale]);
 
   const handleSaveCategory = (cat: ProductCategory) => {
     setCategories((prev) => {
@@ -1771,7 +2015,7 @@ export default function App() {
       type: 'upsert-category',
       docId: cat.id,
       payload: cat,
-    }).then(() => void runFlush());
+    }).then(finishMutationSync);
   };
 
   const handleDeleteCategory = (catId: string) => {
@@ -1780,45 +2024,138 @@ export default function App() {
       type: 'delete-category',
       docId: catId,
       payload: null,
-    }).then(() => void runFlush());
+    }).then(finishMutationSync);
   };
 
   const handleUpsertComparisonReview = (review: ComparisonReview) => {
-    if (!currentUser || !currentUserPerms?.canReviewComparison) {
+    if (
+      !currentUser ||
+      (!currentUserPerms?.canReviewComparison && !currentUserPerms?.canCountItems)
+    ) {
       return;
     }
-    if (review.sessionId === effectiveActiveSessionId) {
+    // Counters can save row notes immediately to IndexedDB, while matched toggle stays review-gated
+    const existingMap =
+      review.sessionId === effectiveActiveSessionId
+        ? sessionReviews
+        : otherSessionsData[review.sessionId]?.reviews || loadSessionReviews(review.sessionId);
+    const prevReview = existingMap[review.rowKey];
+    const safeReview: ComparisonReview = currentUserPerms?.canReviewComparison
+      ? review
+      : {
+          ...review,
+          matched: Boolean(prevReview?.matched),
+          matchedByName: prevReview?.matchedByName || '',
+          matchedAt: prevReview?.matchedAt,
+        };
+
+    if (safeReview.sessionId === effectiveActiveSessionId) {
       setSessionReviews((prev) => {
-        const next = { ...prev, [review.rowKey]: review };
-        saveSessionReviews(review.sessionId, next);
+        const next = { ...prev, [safeReview.rowKey]: safeReview };
+        saveSessionReviews(safeReview.sessionId, next);
         return next;
       });
     } else {
       setOtherSessionsData((prev) => {
-        const existingDs = prev[review.sessionId] || {
-          countedItems: loadSessionItems(review.sessionId),
-          systemStock: loadSessionSystemStock(review.sessionId).items,
-          systemFileName: loadSessionSystemStock(review.sessionId).fileName,
-          userSystemStocks: loadSessionUserSystemStocks(review.sessionId),
-          reviews: loadSessionReviews(review.sessionId),
+        const existingDs = prev[safeReview.sessionId] || {
+          countedItems: loadSessionItems(safeReview.sessionId),
+          systemStock: loadSessionSystemStock(safeReview.sessionId).items,
+          systemFileName: loadSessionSystemStock(safeReview.sessionId).fileName,
+          userSystemStocks: loadSessionUserSystemStocks(safeReview.sessionId),
+          reviews: loadSessionReviews(safeReview.sessionId),
         };
-        const nextReviews = { ...(existingDs.reviews || {}), [review.rowKey]: review };
-        saveSessionReviews(review.sessionId, nextReviews);
+        const nextReviews = { ...(existingDs.reviews || {}), [safeReview.rowKey]: safeReview };
+        saveSessionReviews(safeReview.sessionId, nextReviews);
         return {
           ...prev,
-          [review.sessionId]: {
+          [safeReview.sessionId]: {
             ...existingDs,
             reviews: nextReviews,
           },
         };
       });
     }
-    void syncOrQueueMutation({
-      type: 'upsert-comparison-review',
-      sessionId: review.sessionId,
-      docId: review.rowKey,
-      payload: review,
-    }).then(() => void runFlush());
+
+    const pendingNow = queueChunkedMutation(
+      {
+        type: 'upsert-comparison-review',
+        sessionId: safeReview.sessionId,
+        docId: safeReview.rowKey,
+        payload: safeReview,
+      },
+      (remaining) => {
+        setPendingCount(remaining);
+        setSyncStatus(!navigator.onLine ? 'offline' : remaining > 0 ? 'pending' : 'synced');
+      }
+    );
+    setPendingCount(pendingNow);
+    setSyncStatus(!isOnline ? 'offline' : pendingNow > 0 ? 'pending' : 'synced');
+  };
+
+  const handleUpdateComparisonRowImage = (row: ComparisonRow, imageUrl: string) => {
+    const sId = row.sessionId || effectiveActiveSessionId;
+    if (!sId) return;
+    const cleanBarcode = unwrapBarcodeText(row.barcode);
+    const normShelf = (s: string) => s.trim().replace(/\s+/g, ' ').toLowerCase();
+    const targetShelf = normShelf(row.shelf || '');
+    const cleanUrl = imageUrl.trim();
+    const isActive = sId === effectiveActiveSessionId;
+
+    // 1. Update SystemStock locally in IndexedDB immediately
+    const curSys = isActive
+      ? systemStock
+      : otherSessionsData[sId]?.systemStock ?? loadSessionSystemStock(sId).items;
+    const curFile = isActive
+      ? systemFileName
+      : otherSessionsData[sId]?.systemFileName ?? loadSessionSystemStock(sId).fileName;
+
+    let sysChanged = false;
+    const nextSys = curSys.map((it) => {
+      if (unwrapBarcodeText(it.barcode) !== cleanBarcode) return it;
+      if (targetShelf && normShelf(it.shelf || '') !== targetShelf) return it;
+      sysChanged = true;
+      if (cleanUrl) return { ...it, imageUrl: cleanUrl };
+      const copy = { ...it };
+      delete copy.imageUrl;
+      return copy;
+    });
+
+    if (sysChanged) {
+      const now = Date.now();
+      saveSessionSystemStock(sId, curFile || 'Inventory', nextSys, now);
+      if (isActive) {
+        setSystemStock(nextSys);
+      } else {
+        setOtherSessionsData((prev) => ({
+          ...prev,
+          [sId]: {
+            ...(prev[sId] || {
+              countedItems: loadSessionItems(sId),
+              systemStock: [],
+              systemFileName: curFile || '',
+            }),
+            systemStock: nextSys,
+          },
+        }));
+      }
+    }
+
+    // 2. Also update matching CountedItem if present (saved to IndexedDB + chunked sync)
+    const curCounted = isActive
+      ? countedItems
+      : otherSessionsData[sId]?.countedItems ?? loadSessionItems(sId);
+    const hitCounted = curCounted.find(
+      (c) =>
+        unwrapBarcodeText(c.barcode) === cleanBarcode &&
+        (!targetShelf || normShelf(c.shelf || '') === targetShelf)
+    );
+    if (hitCounted) {
+      handleUpsertCountedItem({
+        ...hitCounted,
+        imageUrl: cleanUrl,
+        updatedAt: Date.now(),
+      });
+    }
   };
 
   const handleDeleteComparisonRowsBatch = async (rows: ComparisonRow[]) => {
@@ -1988,23 +2325,23 @@ export default function App() {
     }
 
     if (reviewTargets.length > 0) {
-      if (navigator.onLine && auth.currentUser) {
+      if (navigator.onLine && auth.currentUser && !isFirestoreQuotaPaused()) {
         try {
           await batchDeleteComparisonReviewsCloud(reviewTargets);
           return;
         } catch {
-          // Fall through to queued deletions
+          // Fall through to queued offline deletions without per-item retry storm
         }
       }
-      for (const rt of reviewTargets) {
-        void syncOrQueueMutation({
-          type: 'delete-comparison-review',
+      enqueueOutboxMutations(
+        reviewTargets.map((rt) => ({
+          type: 'delete-comparison-review' as const,
           sessionId: rt.sessionId,
           docId: rt.rowKey,
           payload: null,
-        });
-      }
-      void runFlush();
+        }))
+      );
+      finishMutationSync(false);
     }
   };
 
@@ -2200,7 +2537,7 @@ export default function App() {
       type: 'mark-notification-read',
       docId: notifId,
       payload: { id: notifId },
-    }).then(() => void runFlush());
+    }).then(finishMutationSync);
   };
 
   const handleMarkAllNotificationsRead = () => {
@@ -2214,7 +2551,7 @@ export default function App() {
         payload: { id },
       });
     }
-    void runFlush();
+    finishMutationSync(false);
   };
 
   const handleOpenNotificationSession = (sessionId: string) => {
@@ -2239,12 +2576,7 @@ export default function App() {
           if (preferredSessionId) {
             setActiveSessionId(preferredSessionId);
           }
-          const perms = resolveUserPermissions(user);
-          setActiveTab(
-            user.role === 'owner' || perms.viewOwnerDashboard
-              ? 'owner'
-              : 'quick-count'
-          );
+          setActiveTab('quick-count');
         }}
       />
     );
@@ -2285,6 +2617,61 @@ export default function App() {
         onSelectTab={setActiveTab}
         onSignOut={handleSignOut}
       />
+
+      {quotaExceeded && !quotaBannerDismissed && (
+        <div className="max-w-7xl w-full mx-auto px-3 sm:px-6 pt-3">
+          <div className="rounded-2xl border border-amber-300 dark:border-amber-800 bg-amber-50/95 dark:bg-amber-950/40 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 shadow-xs">
+            <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+              <AlertCircle
+                className="w-5 h-5 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5 sm:mt-0"
+                aria-hidden="true"
+              />
+              <div className="min-w-0 space-y-0.5">
+                <p className="text-xs sm:text-sm font-extrabold text-amber-950 dark:text-amber-100">
+                  {locale === 'ar'
+                    ? 'تم الوصول إلى الحد اليومي المجاني لعمليات الحفظ في Firestore'
+                    : 'Daily free-tier Firestore write quota reached'}
+                </p>
+                <p className="text-[11px] font-medium text-amber-900/90 dark:text-amber-200/90">
+                  {locale === 'ar'
+                    ? 'تبقى بياناتك محفوظة بأمان محلياً على الجهاز وستتم المزامنة تلقائياً بعد تجدد الحصة (منتصف الليل بتوقيت المحيط الهادئ) أو بعد الترقية.'
+                    : 'Your changes remain safely saved locally on this device and will sync once the daily quota resets (midnight Pacific) or the database is upgraded.'}
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <a
+                href={FIRESTORE_UPGRADE_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="min-h-[34px] px-3 rounded-xl bg-[#F75D08] hover:bg-[#e05206] text-white text-xs font-extrabold inline-flex items-center gap-1.5"
+              >
+                <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>{locale === 'ar' ? 'ترقية قاعدة البيانات' : 'Upgrade Database'}</span>
+              </a>
+              <button
+                type="button"
+                onClick={async () => {
+                  await clearFirestoreQuotaPause();
+                  void runFlush();
+                }}
+                className="min-h-[34px] px-3 rounded-xl border border-amber-400 dark:border-amber-700 text-amber-900 dark:text-amber-200 text-xs font-bold hover:bg-amber-100 dark:hover:bg-amber-900/40 inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>{locale === 'ar' ? 'إعادة المحاولة' : 'Retry Sync'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setQuotaBannerDismissed(true)}
+                aria-label="Close"
+                className="p-1.5 rounded-lg text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/40 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {(currentUser.role === 'owner' || currentUserPerms?.viewOwnerDashboard) &&
         unreadOwnerNotifications.length > 0 && (
@@ -2387,7 +2774,6 @@ export default function App() {
             systemFileName={systemFileName}
             systemUploadedAtMs={systemUploadedAtMs}
             userSystemStocks={userSystemStocks}
-            catalogVersion={catalogVersion}
             onUploadSystemStock={handleUploadSystemStock}
             onUploadMySystemStock={(items, fileName) => {
               if (!effectiveActiveSessionId || !currentUser) return;
@@ -2400,10 +2786,13 @@ export default function App() {
             }}
             onUpsertCountedItem={handleUpsertCountedItem}
             onUpdateSystemItemImage={handleUpdateSystemItemImage}
+            sessionReviews={sessionReviews}
+            onUpsertComparisonReview={handleUpsertComparisonReview}
             onDeleteCountedItem={handleDeleteCountedItem}
             onDeleteCountedItemsBatch={handleDeleteCountedItemsBatch}
             onCompleteStocktake={handleCompleteUserStocktake}
             securityConfig={securityConfig}
+            lockedBaseline={lockedBaseline}
             onNotify={notify}
           />
         )}
@@ -2428,6 +2817,7 @@ export default function App() {
             sessionReviews={sessionReviews}
             onUpsertComparisonReview={handleUpsertComparisonReview}
             onInlineEditCountedQty={handleInlineEditComparisonQty}
+            onUpdateRowImage={handleUpdateComparisonRowImage}
             onDeleteComparisonRow={handleDeleteComparisonRow}
             onDeleteComparisonRowsBatch={handleDeleteComparisonRowsBatch}
             onUploadSystemStock={handleUploadSystemStock}
@@ -2435,7 +2825,7 @@ export default function App() {
             onUploadSystemStockForSession={handleUploadSystemStockForSession}
             onClearSystemStockForSession={handleClearSystemStockForSession}
             securityConfig={securityConfig}
-            ownerPins={extractOwnerPins(teamAccounts, currentUser)}
+            lockedBaseline={lockedBaseline}
             onNotify={notify}
           />
         )}
@@ -2465,6 +2855,12 @@ export default function App() {
             onUploadSystemStockForSession={handleUploadSystemStockForSession}
             onUploadUserSystemStockForSession={handleUploadUserSystemStockForSession}
             onClearSystemStock={handleClearSystemStock}
+            onSplitExcelIntoHierarchicalSessions={(items, fileName) =>
+              handleSplitItemsIntoHierarchicalSessions(items, fileName)
+            }
+            sessionReviews={sessionReviews}
+            onUpsertComparisonReview={handleUpsertComparisonReview}
+            onInlineEditCountedQty={handleInlineEditComparisonQty}
             onSaveTeamAccount={handleSaveTeamAccount}
             onDeleteTeamAccount={handleDeleteTeamAccount}
             onSaveInvite={async (inv) => {
@@ -2480,6 +2876,7 @@ export default function App() {
             onSaveCategory={handleSaveCategory}
             onDeleteCategory={handleDeleteCategory}
             securityConfig={securityConfig}
+            lockedBaseline={lockedBaseline}
             onSaveSecurityPassword={handleSaveSecurityPassword}
             onNotify={notify}
           />

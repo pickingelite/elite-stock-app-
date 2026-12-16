@@ -39,7 +39,10 @@ import {
   db,
   handleFirestoreError,
   isBootstrappedOwnerEmail,
+  isFirestoreQuotaError,
   OperationType,
+  pauseFirestoreNetwork,
+  resumeFirestoreNetwork,
 } from './firebase';
 import {
   enqueueOutboxMutation,
@@ -48,75 +51,161 @@ import {
   removeOutboxMutations,
 } from './syncOutbox';
 import { sanitizeItemImageUrl } from './imageHelper';
-import { loadCachedOwnerInvites } from './storage';
 
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      reject(new Error('firestore-timeout'));
-    }, timeoutMs);
-    promise.then(
-      (val) => {
-        clearTimeout(timer);
-        resolve(val);
-      },
-      (err) => {
-        clearTimeout(timer);
-        reject(err);
-      }
-    );
-  });
+const catalogDocIdsByBarcode = new Map<string, Set<string>>();
+
+// Persistent circuit breaker to stop hammering Firestore once daily free-tier write quota is exhausted
+const QUOTA_PAUSE_STORAGE_KEY = 'elite_stock_firestore_quota_until';
+const MIN_QUOTA_PAUSE_MS = 60 * 60 * 1000; // 1 hour minimum
+let isFlushingOutbox = false;
+let scheduledFlushTimer: number | null = null;
+const quotaListeners = new Set<(paused: boolean) => void>();
+
+function computeNextMidnightPacificMs(): number {
+  const now = Date.now();
+  // Approximate next midnight Pacific (UTC-8 = +8h offset), capped between 1h and 24h from now
+  const pacificOffsetMs = 8 * 60 * 60 * 1000;
+  const shifted = new Date(now - pacificOffsetMs);
+  shifted.setUTCHours(24, 5, 0, 0);
+  const nextReset = shifted.getTime() + pacificOffsetMs;
+  return Math.max(now + MIN_QUOTA_PAUSE_MS, Math.min(now + 24 * 60 * 60 * 1000, nextReset));
 }
 
-async function syncEmailProfileInBackground(params: {
-  uid: string;
-  email: string;
-  displayName: string;
-  role: UserRole;
-  permissions?: Partial<UserPermissions>;
-}): Promise<void> {
-  if (!navigator.onLine || !auth.currentUser) return;
+function readPersistedQuotaPauseMs(): number {
   try {
-    const profileRef = doc(db, 'users', params.uid);
-    const existing = await withTimeout(getDoc(profileRef), 4000);
-    if (!existing.exists()) {
-      await setDoc(profileRef, {
-        uid: params.uid,
-        displayName: params.displayName.slice(0, 100),
-        role: params.role,
-        isActive: true,
-        ...(params.permissions ? { permissions: params.permissions } : {}),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      await updateDoc(profileRef, {
-        displayName: params.displayName.slice(0, 100),
-        ...(params.permissions ? { permissions: params.permissions } : {}),
-        updatedAt: serverTimestamp(),
-      });
-    }
-
-    const privRef = doc(db, 'users', params.uid, 'private', 'info');
-    const privSnap = await withTimeout(getDoc(privRef), 4000);
-    if (!privSnap.exists()) {
-      await setDoc(privRef, {
-        uid: params.uid,
-        email: params.email.slice(0, 200),
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      await updateDoc(privRef, {
-        email: params.email.slice(0, 200),
-        updatedAt: serverTimestamp(),
-      });
-    }
+    const raw = localStorage.getItem(QUOTA_PAUSE_STORAGE_KEY);
+    if (!raw) return 0;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed > Date.now() ? parsed : 0;
   } catch {
-    // Background sync best-effort only: never block login when Firestore quota is exceeded or offline
+    return 0;
   }
 }
 
-const catalogDocIdsByBarcode = new Map<string, Set<string>>();
+let quotaPausedUntilMs = readPersistedQuotaPauseMs();
+
+export function isFirestoreQuotaPaused(): boolean {
+  if (quotaPausedUntilMs === 0) return false;
+  if (Date.now() >= quotaPausedUntilMs) {
+    quotaPausedUntilMs = 0;
+    try {
+      localStorage.removeItem(QUOTA_PAUSE_STORAGE_KEY);
+    } catch {
+      // Ignore
+    }
+    return false;
+  }
+  return true;
+}
+
+export async function clearFirestoreQuotaPause(): Promise<void> {
+  quotaPausedUntilMs = 0;
+  try {
+    localStorage.removeItem(QUOTA_PAUSE_STORAGE_KEY);
+  } catch {
+    // Ignore
+  }
+  await resumeFirestoreNetwork();
+  quotaListeners.forEach((cb) => {
+    try {
+      cb(false);
+    } catch {
+      // Ignore listener errors
+    }
+  });
+}
+
+function tripFirestoreQuotaPause(): void {
+  const wasPaused = isFirestoreQuotaPaused();
+  quotaPausedUntilMs = computeNextMidnightPacificMs();
+  try {
+    localStorage.setItem(QUOTA_PAUSE_STORAGE_KEY, String(quotaPausedUntilMs));
+  } catch {
+    // Ignore
+  }
+  if (scheduledFlushTimer !== null) {
+    window.clearTimeout(scheduledFlushTimer);
+    scheduledFlushTimer = null;
+  }
+  // Terminate Firestore's PersistentWriteStream backoff loop immediately
+  void pauseFirestoreNetwork();
+  if (!wasPaused) {
+    quotaListeners.forEach((cb) => {
+      try {
+        cb(true);
+      } catch {
+        // Ignore listener errors
+      }
+    });
+  }
+}
+
+export function reportFirestoreQuotaExceeded(error: unknown): boolean {
+  if (!isFirestoreQuotaError(error)) return false;
+  tripFirestoreQuotaPause();
+  return true;
+}
+
+// Firestore Web SDK keeps setDoc/batch.commit promises pending during RESOURCE_EXHAUSTED
+// backoff retries (up to 60s) instead of rejecting immediately. This watchdog detects
+// stalled online writes within 8s, trips the circuit breaker, and shuts down WriteStream.
+const FIRESTORE_WRITE_WATCHDOG_MS = 8000;
+
+async function runFirestoreWrite<T>(operation: () => Promise<T>): Promise<T> {
+  if (isFirestoreQuotaPaused()) {
+    throw new Error('resource-exhausted');
+  }
+  let timerId: number | null = null;
+  try {
+    return await Promise.race<T>([
+      operation(),
+      new Promise<never>((_, reject) => {
+        timerId = window.setTimeout(() => {
+          reject(new Error('firestore-write-timeout-quota'));
+        }, FIRESTORE_WRITE_WATCHDOG_MS);
+      }),
+    ]);
+  } catch (err) {
+    if (
+      isFirestoreQuotaError(err) ||
+      (err instanceof Error &&
+        err.message === 'firestore-write-timeout-quota' &&
+        navigator.onLine)
+    ) {
+      tripFirestoreQuotaPause();
+    }
+    throw err;
+  } finally {
+    if (timerId !== null) {
+      window.clearTimeout(timerId);
+    }
+  }
+}
+
+export function subscribeQuotaExceeded(
+  listener: (paused: boolean) => void
+): () => void {
+  quotaListeners.add(listener);
+  if (isFirestoreQuotaPaused()) {
+    listener(true);
+  }
+  return () => {
+    quotaListeners.delete(listener);
+  };
+}
+
+/**
+ * Purges legacy individual catalog doc mutations from the outbox so they never
+ * trigger per-item Firestore write storms. Catalog stays in IndexedDB locally.
+ */
+export function purgeLegacyCatalogOutboxMutations(): number {
+  const pending = getPendingOutbox();
+  const legacyIds = pending
+    .filter((m) => m.type === 'upsert-catalog' || m.type === 'delete-catalog')
+    .map((m) => m.id);
+  if (legacyIds.length === 0) return pending.length;
+  return removeOutboxMutations(legacyIds).length;
+}
 
 const FIRESTORE_MAX_QUERY_LIMIT = 10000;
 
@@ -204,7 +293,8 @@ export function parseUserRole(raw: unknown, fallback: UserRole = 'counter'): Use
   return fallback;
 }
 
-const SYSTEM_CHUNK_CHAR_LIMIT = 600_000;
+// Keep chunks compact (~120 KiB) so partial edits/image patches only rewrite one small doc
+const SYSTEM_CHUNK_CHAR_LIMIT = 120_000;
 
 function chunkSystemStockItems(items: SystemStockItem[]): SystemStockItem[][] {
   if (items.length === 0) return [[]];
@@ -363,44 +453,10 @@ export async function resolveAndSyncEmailUser(params: {
   let permissions: Partial<UserPermissions> | undefined;
   let isProvisionedPasswordAccount = false;
 
-  // Bootstrapped owner resolves instantaneously locally without waiting on Firestore
-  if (isBootstrapped) {
-    if (params.emailVerified) {
-      void syncEmailProfileInBackground({
-        uid: params.uid,
-        email: cleanEmail,
-        displayName,
-        role: 'owner',
-      });
-    }
-    return {
-      authorized: true,
-      role: 'owner',
-      displayName,
-      isBootstrappedOwner: true,
-      permissions: undefined,
-    };
-  }
-
-  // Non-bootstrapped users: check local cached invites first, then Firestore with short timeout
-  const cachedInvites = loadCachedOwnerInvites();
-  const cachedHit = cachedInvites.find(
-    (inv) => inv.email.trim().toLowerCase() === cleanEmail && inv.isActive
-  );
-  if (cachedHit) {
-    authorized = true;
-    role = parseUserRole(cachedHit.role, 'owner');
-    displayName = cachedHit.displayName || displayName;
-    permissions = sanitizePermissionsMap(cachedHit.permissions);
-    if (cachedHit.provisionedUid && cachedHit.provisionedUid === params.uid) {
-      isProvisionedPasswordAccount = true;
-    }
-  }
-
-  if (navigator.onLine) {
+  if (!isBootstrapped) {
     const inviteId = inviteDocIdForEmail(cleanEmail);
     try {
-      const inviteSnap = await withTimeout(getDoc(doc(db, 'ownerInvites', inviteId)), 2500);
+      const inviteSnap = await getDoc(doc(db, 'ownerInvites', inviteId));
       if (inviteSnap.exists()) {
         const data = inviteSnap.data();
         if (data.isActive === true) {
@@ -411,17 +467,15 @@ export async function resolveAndSyncEmailUser(params: {
           if (typeof data.provisionedUid === 'string' && data.provisionedUid === params.uid) {
             isProvisionedPasswordAccount = true;
           }
-        } else {
-          authorized = false;
         }
       }
     } catch {
-      // Firestore quota exceeded / network timeout: rely on cached invites above
+      // Fall through to profile check
     }
 
     if (!authorized) {
       try {
-        const userSnap = await withTimeout(getDoc(doc(db, 'users', params.uid)), 2500);
+        const userSnap = await getDoc(doc(db, 'users', params.uid));
         if (userSnap.exists() && userSnap.data().isActive === true) {
           authorized = true;
           role = parseUserRole(userSnap.data().role, 'counter');
@@ -429,26 +483,81 @@ export async function resolveAndSyncEmailUser(params: {
           permissions = sanitizePermissionsMap(userSnap.data().permissions);
         }
       } catch {
-        // Ignore quota / timeout errors
+        // Not authorized
       }
     }
   }
 
-  if (authorized && (params.emailVerified || isProvisionedPasswordAccount)) {
-    void syncEmailProfileInBackground({
-      uid: params.uid,
-      email: cleanEmail,
-      displayName,
-      role,
-      permissions,
-    });
+  if (
+    authorized &&
+    (params.emailVerified || isProvisionedPasswordAccount) &&
+    !isFirestoreQuotaPaused()
+  ) {
+    const profileRef = doc(db, 'users', params.uid);
+    const cleanDisplayName = displayName.slice(0, 100);
+    const cleanEmailTrim = cleanEmail.slice(0, 200);
+    try {
+      const existing = await getDoc(profileRef);
+      if (!existing.exists()) {
+        await runFirestoreWrite(() =>
+          setDoc(profileRef, {
+            uid: params.uid,
+            displayName: cleanDisplayName,
+            role,
+            isActive: true,
+            ...(permissions ? { permissions } : {}),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          })
+        );
+      } else {
+        const d = existing.data();
+        const permsChanged =
+          Boolean(permissions) &&
+          JSON.stringify(d.permissions || {}) !== JSON.stringify(permissions);
+        if (d.displayName !== cleanDisplayName || permsChanged) {
+          await runFirestoreWrite(() =>
+            updateDoc(profileRef, {
+              displayName: cleanDisplayName,
+              ...(permissions ? { permissions } : {}),
+              updatedAt: serverTimestamp(),
+            })
+          );
+        }
+      }
+
+      const privRef = doc(db, 'users', params.uid, 'private', 'info');
+      const privSnap = await getDoc(privRef);
+      if (!privSnap.exists()) {
+        await runFirestoreWrite(() =>
+          setDoc(privRef, {
+            uid: params.uid,
+            email: cleanEmailTrim,
+            updatedAt: serverTimestamp(),
+          })
+        );
+      } else if (privSnap.data().email !== cleanEmailTrim) {
+        await runFirestoreWrite(() =>
+          updateDoc(privRef, {
+            email: cleanEmailTrim,
+            updatedAt: serverTimestamp(),
+          })
+        );
+      }
+    } catch (err) {
+      if (reportFirestoreQuotaExceeded(err)) {
+        // Do not block sign-in when Firestore daily write quota is exhausted
+      } else {
+        handleFirestoreError(err, OperationType.WRITE, `users/${params.uid}`);
+      }
+    }
   }
 
   return {
     authorized,
     role,
     displayName,
-    isBootstrappedOwner: false,
+    isBootstrappedOwner: isBootstrapped,
     permissions,
   };
 }
@@ -537,6 +646,7 @@ export function subscribeToSessions(
       onUpdate(rows);
     },
     (error) => {
+      if (reportFirestoreQuotaExceeded(error)) return;
       onError?.(error);
       try {
         handleFirestoreError(error, OperationType.LIST, path);
@@ -601,6 +711,7 @@ export function subscribeToSessionItems(
       }
     },
     (error) => {
+      if (reportFirestoreQuotaExceeded(error)) return;
       onError?.(error);
       try {
         handleFirestoreError(error, OperationType.LIST, path);
@@ -647,6 +758,7 @@ export function subscribeToSessionSystemAll(
       });
     },
     (error) => {
+      if (reportFirestoreQuotaExceeded(error)) return;
       try {
         handleFirestoreError(error, OperationType.LIST, path);
       } catch {
@@ -700,6 +812,7 @@ export function subscribeToTeamAccounts(
       onUpdate(rows);
     },
     (error) => {
+      if (reportFirestoreQuotaExceeded(error)) return;
       try {
         handleFirestoreError(error, OperationType.LIST, path);
       } catch {
@@ -730,6 +843,7 @@ export function subscribeToCategories(
       onUpdate(rows);
     },
     (error) => {
+      if (reportFirestoreQuotaExceeded(error)) return;
       try {
         handleFirestoreError(error, OperationType.LIST, path);
       } catch {
@@ -737,43 +851,6 @@ export function subscribeToCategories(
       }
     }
   );
-}
-
-function mapCatalogItemDoc(docSnap: QueryDocumentSnapshot<DocumentData>): CatalogItem {
-  const d = docSnap.data();
-  const barcode = String(d.barcode || '').trim();
-  if (barcode) {
-    let set = catalogDocIdsByBarcode.get(barcode);
-    if (!set) {
-      set = new Set<string>();
-      catalogDocIdsByBarcode.set(barcode, set);
-    }
-    set.add(docSnap.id);
-  }
-  return {
-    barcode,
-    gtin14: typeof d.gtin14 === 'string' ? d.gtin14 : '',
-    nameAr: String(d.nameAr || ''),
-    nameEn: String(d.nameEn || ''),
-    category: String(d.category || 'other'),
-    shelf: typeof d.shelf === 'string' ? d.shelf : '',
-    ...(typeof d.actualCategory === 'string' && d.actualCategory ? { actualCategory: d.actualCategory } : {}),
-    ...(typeof d.actualLocation === 'string' && d.actualLocation ? { actualLocation: d.actualLocation } : {}),
-    ...(typeof d.traxLocation === 'string' && d.traxLocation ? { traxLocation: d.traxLocation } : {}),
-    ...(typeof d.traxCategory === 'string' && d.traxCategory ? { traxCategory: d.traxCategory } : {}),
-    ...(typeof d.bin === 'string' && d.bin ? { bin: d.bin } : {}),
-    ...(typeof d.batchBarcode === 'string' && d.batchBarcode ? { batchBarcode: d.batchBarcode } : {}),
-    ...(typeof d.pn === 'string' && d.pn ? { pn: d.pn } : {}),
-    ...(typeof d.description === 'string' && d.description ? { description: d.description } : {}),
-    ...(typeof d.sn === 'string' && d.sn ? { sn: d.sn } : {}),
-    ...(typeof d.allQty === 'number' ? { allQty: d.allQty } : {}),
-    ...(typeof d.actualQty === 'number' ? { actualQty: d.actualQty } : {}),
-    ...(typeof d.variance === 'number' ? { variance: d.variance } : {}),
-    ...(typeof d.note === 'string' && d.note ? { note: d.note } : {}),
-    imageUrl: sanitizeItemImageUrl(d.imageUrl),
-    source: d.source === 'learned' ? 'learned' : 'imported',
-    updatedAt: Number(d.clientUpdatedAt || Date.now()),
-  };
 }
 
 export function subscribeToCatalogItems(
@@ -781,55 +858,46 @@ export function subscribeToCatalogItems(
 ): () => void {
   if (!auth.currentUser) return () => {};
   const path = 'catalogItems';
-  const colRef = collection(db, path);
-  const q = query(colRef, orderBy(documentId()), limit(FIRESTORE_MAX_QUERY_LIMIT));
-  let cancelled = false;
-  let overflowItems: CatalogItem[] = [];
-  let hasFetchedOverflow = false;
-
-  const emitMerged = (primaryRows: CatalogItem[], fromCache: boolean) => {
-    if (cancelled) return;
-    if (overflowItems.length === 0) {
-      onUpdate(primaryRows, fromCache);
-      return;
-    }
-    const mergedMap = new Map<string, CatalogItem>();
-    for (const item of overflowItems) {
-      if (item.barcode) mergedMap.set(item.barcode, item);
-    }
-    for (const item of primaryRows) {
-      if (item.barcode) mergedMap.set(item.barcode, item);
-    }
-    onUpdate(Array.from(mergedMap.values()), fromCache);
-  };
-
-  const unsub = onSnapshot(
-    q,
+  return onSnapshot(
+    query(collection(db, path), limit(5000)),
     (snap) => {
       const rows: CatalogItem[] = [];
       catalogDocIdsByBarcode.clear();
       snap.forEach((docSnap) => {
-        rows.push(mapCatalogItemDoc(docSnap));
-      });
-      emitMerged(rows, snap.metadata.fromCache);
-
-      if (snap.size >= FIRESTORE_MAX_QUERY_LIMIT && !snap.metadata.fromCache && !hasFetchedOverflow) {
-        hasFetchedOverflow = true;
-        const lastDoc = snap.docs[snap.docs.length - 1] ?? null;
-        if (lastDoc) {
-          void fetchCollectionDocsPaginated(colRef, lastDoc, FIRESTORE_MAX_QUERY_LIMIT)
-            .then((extraDocs) => {
-              if (cancelled) return;
-              overflowItems = extraDocs.map((d) => mapCatalogItemDoc(d));
-              emitMerged(rows, false);
-            })
-            .catch(() => {
-              hasFetchedOverflow = false;
-            });
+        const d = docSnap.data();
+        const barcode = String(d.barcode || '').trim();
+        if (barcode) {
+          let set = catalogDocIdsByBarcode.get(barcode);
+          if (!set) {
+            set = new Set<string>();
+            catalogDocIdsByBarcode.set(barcode, set);
+          }
+          set.add(docSnap.id);
         }
-      }
+        rows.push({
+          barcode,
+          gtin14: typeof d.gtin14 === 'string' ? d.gtin14 : '',
+          nameAr: String(d.nameAr || ''),
+          nameEn: String(d.nameEn || ''),
+          category: String(d.category || 'other'),
+          shelf: typeof d.shelf === 'string' ? d.shelf : '',
+          ...(typeof d.actualCategory === 'string' && d.actualCategory ? { actualCategory: d.actualCategory } : {}),
+          ...(typeof d.actualLocation === 'string' && d.actualLocation ? { actualLocation: d.actualLocation } : {}),
+          ...(typeof d.traxLocation === 'string' && d.traxLocation ? { traxLocation: d.traxLocation } : {}),
+          ...(typeof d.traxCategory === 'string' && d.traxCategory ? { traxCategory: d.traxCategory } : {}),
+          ...(typeof d.pn === 'string' && d.pn ? { pn: d.pn } : {}),
+          ...(typeof d.sn === 'string' && d.sn ? { sn: d.sn } : {}),
+          ...(typeof d.systemQty === 'number' && Number.isFinite(d.systemQty) ? { systemQty: d.systemQty } : {}),
+          ...(typeof d.note === 'string' && d.note ? { note: d.note } : {}),
+          imageUrl: sanitizeItemImageUrl(d.imageUrl),
+          source: d.source === 'learned' ? 'learned' : 'imported',
+          updatedAt: Number(d.clientUpdatedAt || Date.now()),
+        });
+      });
+      onUpdate(rows, snap.metadata.fromCache);
     },
     (error) => {
+      if (reportFirestoreQuotaExceeded(error)) return;
       try {
         handleFirestoreError(error, OperationType.LIST, path);
       } catch {
@@ -837,11 +905,6 @@ export function subscribeToCatalogItems(
       }
     }
   );
-
-  return () => {
-    cancelled = true;
-    unsub();
-  };
 }
 
 export function subscribeToOwnerInvites(
@@ -873,6 +936,7 @@ export function subscribeToOwnerInvites(
       onUpdate(rows);
     },
     (error) => {
+      if (reportFirestoreQuotaExceeded(error)) return;
       try {
         handleFirestoreError(error, OperationType.LIST, path);
       } catch {
@@ -944,6 +1008,7 @@ export function subscribeToSessionReviews(
       }
     },
     (error) => {
+      if (reportFirestoreQuotaExceeded(error)) return;
       try {
         handleFirestoreError(error, OperationType.LIST, path);
       } catch {
@@ -998,6 +1063,7 @@ export function subscribeToStocktakeNotifications(
       onUpdate(rows);
     },
     (error) => {
+      if (reportFirestoreQuotaExceeded(error)) return;
       try {
         handleFirestoreError(error, OperationType.LIST, path);
       } catch {
@@ -1071,48 +1137,52 @@ async function writeSessionToCloud(session: StocktakeSession): Promise<void> {
   }
 
   if (!existing.exists()) {
-    await setDoc(ref, {
-      id: sessionId,
-      clientName: session.clientName.slice(0, 140),
-      requireExpiryDate: Boolean(session.requireExpiryDate),
-      unknownItemMode: session.unknownItemMode,
-      defaultCategory: (session.defaultCategory || 'other').slice(0, 80),
-      status: session.status,
-      finishedAtMs: session.finishedAt ?? null,
-      expiresAtMs: session.expiresAt ?? null,
-      ownerId: sanitizeFirestoreId(session.ownerId || uid),
-      createdByName: (session.createdByName || 'Owner').slice(0, 100),
-      systemFileName: (session.systemFileName || '').slice(0, 200),
-      assignedUserIds,
-      assignedUserNames,
-      userShelfMap: safeUserShelfMap,
-      userFileMap: safeUserFileMap,
-      userUploadExcelMap: safeUserUploadExcelMap,
-      completedByUserMap: safeCompletedByUserMap,
-      clientCreatedAt: session.createdAt,
-      clientUpdatedAt: session.updatedAt ?? Date.now(),
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    await runFirestoreWrite(() =>
+      setDoc(ref, {
+        id: sessionId,
+        clientName: session.clientName.slice(0, 140),
+        requireExpiryDate: Boolean(session.requireExpiryDate),
+        unknownItemMode: session.unknownItemMode,
+        defaultCategory: (session.defaultCategory || 'other').slice(0, 80),
+        status: session.status,
+        finishedAtMs: session.finishedAt ?? null,
+        expiresAtMs: session.expiresAt ?? null,
+        ownerId: sanitizeFirestoreId(session.ownerId || uid),
+        createdByName: (session.createdByName || 'Owner').slice(0, 100),
+        systemFileName: (session.systemFileName || '').slice(0, 200),
+        assignedUserIds,
+        assignedUserNames,
+        userShelfMap: safeUserShelfMap,
+        userFileMap: safeUserFileMap,
+        userUploadExcelMap: safeUserUploadExcelMap,
+        completedByUserMap: safeCompletedByUserMap,
+        clientCreatedAt: session.createdAt,
+        clientUpdatedAt: session.updatedAt ?? Date.now(),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
   } else {
-    await updateDoc(ref, {
-      clientName: session.clientName.slice(0, 140),
-      requireExpiryDate: Boolean(session.requireExpiryDate),
-      unknownItemMode: session.unknownItemMode,
-      defaultCategory: (session.defaultCategory || 'other').slice(0, 80),
-      status: session.status,
-      finishedAtMs: session.finishedAt ?? null,
-      expiresAtMs: session.expiresAt ?? null,
-      systemFileName: (session.systemFileName || '').slice(0, 200),
-      assignedUserIds,
-      assignedUserNames,
-      userShelfMap: safeUserShelfMap,
-      userFileMap: safeUserFileMap,
-      userUploadExcelMap: safeUserUploadExcelMap,
-      completedByUserMap: safeCompletedByUserMap,
-      clientUpdatedAt: Date.now(),
-      updatedAt: serverTimestamp(),
-    });
+    await runFirestoreWrite(() =>
+      updateDoc(ref, {
+        clientName: session.clientName.slice(0, 140),
+        requireExpiryDate: Boolean(session.requireExpiryDate),
+        unknownItemMode: session.unknownItemMode,
+        defaultCategory: (session.defaultCategory || 'other').slice(0, 80),
+        status: session.status,
+        finishedAtMs: session.finishedAt ?? null,
+        expiresAtMs: session.expiresAt ?? null,
+        systemFileName: (session.systemFileName || '').slice(0, 200),
+        assignedUserIds,
+        assignedUserNames,
+        userShelfMap: safeUserShelfMap,
+        userFileMap: safeUserFileMap,
+        userUploadExcelMap: safeUserUploadExcelMap,
+        completedByUserMap: safeCompletedByUserMap,
+        clientUpdatedAt: Date.now(),
+        updatedAt: serverTimestamp(),
+      })
+    );
   }
 }
 
@@ -1142,15 +1212,17 @@ async function writeItemToCloud(item: CountedItem): Promise<void> {
   };
 
   if (!existing.exists()) {
-    await setDoc(ref, {
-      id: itemId,
-      sessionId,
-      barcode: item.barcode.slice(0, 128),
-      ...safePayload,
-      createdAt: serverTimestamp(),
-    });
+    await runFirestoreWrite(() =>
+      setDoc(ref, {
+        id: itemId,
+        sessionId,
+        barcode: item.barcode.slice(0, 128),
+        ...safePayload,
+        createdAt: serverTimestamp(),
+      })
+    );
   } else {
-    await updateDoc(ref, safePayload);
+    await runFirestoreWrite(() => updateDoc(ref, safePayload));
   }
 }
 
@@ -1166,22 +1238,32 @@ async function writeSystemStockToCloud(
   const chunks = chunkSystemStockItems(items);
   const ts = typeof uploadedAtMs === 'number' ? uploadedAtMs : Date.now();
   const safeUid = sanitizeFirestoreId(uid);
+  const cleanFileName = fileName.slice(0, 200);
 
   const sysSnap = await getDocs(query(collection(db, 'sessions', sessionId, 'system'), limit(300)));
   const staleBaselineDocIds: string[] = [];
+  const existingBaselineById = new Map<
+    string,
+    { itemsJson: string; systemFileName: string; chunkCount: number }
+  >();
   const validDocIds = new Set<string>(
     chunks.map((_, idx) => (idx === 0 ? 'baseline' : `baseline_c${idx}`))
   );
   sysSnap.forEach((docSnap) => {
-    if (
-      (docSnap.id === 'baseline' || /^baseline_c\d+$/.test(docSnap.id)) &&
-      !validDocIds.has(docSnap.id)
-    ) {
-      staleBaselineDocIds.push(docSnap.id);
+    if (docSnap.id === 'baseline' || /^baseline_c\d+$/.test(docSnap.id)) {
+      if (!validDocIds.has(docSnap.id)) {
+        staleBaselineDocIds.push(docSnap.id);
+      } else {
+        const d = docSnap.data();
+        existingBaselineById.set(docSnap.id, {
+          itemsJson: typeof d.itemsJson === 'string' ? d.itemsJson : '',
+          systemFileName: typeof d.systemFileName === 'string' ? d.systemFileName : '',
+          chunkCount: typeof d.chunkCount === 'number' ? d.chunkCount : -1,
+        });
+      }
     }
   });
 
-  const ops: Array<() => void> = [];
   const batches: Array<ReturnType<typeof writeBatch>> = [];
   let currentBatch = writeBatch(db);
   let opCount = 0;
@@ -1198,11 +1280,22 @@ async function writeSystemStockToCloud(
 
   chunks.forEach((chunk, idx) => {
     const docId = idx === 0 ? 'baseline' : `baseline_c${idx}`;
+    const serialized = JSON.stringify(chunk);
+    const prev = existingBaselineById.get(docId);
+    // Skip writing unchanged chunks to save Firestore write units (billed per KiB)
+    if (
+      prev &&
+      prev.itemsJson === serialized &&
+      prev.systemFileName === cleanFileName &&
+      prev.chunkCount === chunks.length
+    ) {
+      return;
+    }
     pushBatchOp((b) =>
       b.set(doc(db, 'sessions', sessionId, 'system', docId), {
         sessionId,
-        systemFileName: fileName.slice(0, 200),
-        itemsJson: JSON.stringify(chunk),
+        systemFileName: cleanFileName,
+        itemsJson: serialized,
         chunkIndex: idx,
         chunkCount: chunks.length,
         uploadedAtMs: ts,
@@ -1218,9 +1311,8 @@ async function writeSystemStockToCloud(
 
   if (opCount > 0) batches.push(currentBatch);
   for (const batch of batches) {
-    await batch.commit();
+    await runFirestoreWrite(() => batch.commit());
   }
-  void ops;
 }
 
 async function writeUserSystemStockToCloud(
@@ -1236,28 +1328,36 @@ async function writeUserSystemStockToCloud(
   const targetUserId = sanitizeFirestoreId(targetUserIdRaw).slice(0, 100);
   const baseDocId = `user_${targetUserId}`;
   const safeUid = sanitizeFirestoreId(uid);
+  const cleanFileName = fileName.slice(0, 200);
 
   const sysSnap = await getDocs(query(collection(db, 'sessions', sessionId, 'system'), limit(300)));
   const existingUserDocs: string[] = [];
+  const existingUserById = new Map<
+    string,
+    { itemsJson: string; systemFileName: string; chunkCount: number }
+  >();
   sysSnap.forEach((docSnap) => {
-    if (
-      docSnap.id === baseDocId ||
-      docSnap.id.startsWith(`${baseDocId}_c`)
-    ) {
+    if (docSnap.id === baseDocId || docSnap.id.startsWith(`${baseDocId}_c`)) {
       existingUserDocs.push(docSnap.id);
+      const d = docSnap.data();
+      existingUserById.set(docSnap.id, {
+        itemsJson: typeof d.itemsJson === 'string' ? d.itemsJson : '',
+        systemFileName: typeof d.systemFileName === 'string' ? d.systemFileName : '',
+        chunkCount: typeof d.chunkCount === 'number' ? d.chunkCount : -1,
+      });
     }
   });
 
   if (items.length === 0 && !fileName.trim()) {
-    const targets = existingUserDocs.length > 0 ? existingUserDocs : [baseDocId];
+    if (existingUserDocs.length === 0) return;
     const batch = writeBatch(db);
-    for (const id of targets) {
+    for (const id of existingUserDocs) {
       batch.delete(doc(db, 'sessions', sessionId, 'system', id));
     }
     try {
-      await batch.commit();
-    } catch {
-      // Ignore if doc didn't exist
+      await runFirestoreWrite(() => batch.commit());
+    } catch (err) {
+      if (reportFirestoreQuotaExceeded(err)) throw err;
     }
     return;
   }
@@ -1284,12 +1384,22 @@ async function writeUserSystemStockToCloud(
 
   chunks.forEach((chunk, idx) => {
     const docId = idx === 0 ? baseDocId : `${baseDocId}_c${idx}`;
+    const serialized = JSON.stringify(chunk);
+    const prev = existingUserById.get(docId);
+    if (
+      prev &&
+      prev.itemsJson === serialized &&
+      prev.systemFileName === cleanFileName &&
+      prev.chunkCount === chunks.length
+    ) {
+      return;
+    }
     pushBatchOp((b) =>
       b.set(doc(db, 'sessions', sessionId, 'system', docId), {
         sessionId,
         targetUserId,
-        systemFileName: fileName.slice(0, 200),
-        itemsJson: JSON.stringify(chunk),
+        systemFileName: cleanFileName,
+        itemsJson: serialized,
         chunkIndex: idx,
         chunkCount: chunks.length,
         uploadedAtMs: ts,
@@ -1307,7 +1417,7 @@ async function writeUserSystemStockToCloud(
 
   if (opCount > 0) batches.push(currentBatch);
   for (const batch of batches) {
-    await batch.commit();
+    await runFirestoreWrite(() => batch.commit());
   }
 }
 
@@ -1315,6 +1425,7 @@ export async function batchDeleteCountedItemsCloud(
   targets: Array<{ sessionId: string; itemId: string }>
 ): Promise<void> {
   if (!auth.currentUser?.uid) throw new Error('Not signed in');
+  if (isFirestoreQuotaPaused()) throw new Error('resource-exhausted');
   const deduped = new Map<string, { sessionId: string; itemId: string }>();
   for (const t of targets) {
     const sId = sanitizeFirestoreId(t.sessionId);
@@ -1325,13 +1436,19 @@ export async function batchDeleteCountedItemsCloud(
   if (list.length === 0) return;
 
   const CHUNK_SIZE = 350;
-  for (let i = 0; i < list.length; i += CHUNK_SIZE) {
-    const chunk = list.slice(i, i + CHUNK_SIZE);
-    const batch = writeBatch(db);
-    for (const entry of chunk) {
-      batch.delete(doc(db, 'sessions', entry.sessionId, 'items', entry.itemId));
+  try {
+    for (let i = 0; i < list.length; i += CHUNK_SIZE) {
+      if (isFirestoreQuotaPaused()) throw new Error('resource-exhausted');
+      const chunk = list.slice(i, i + CHUNK_SIZE);
+      const batch = writeBatch(db);
+      for (const entry of chunk) {
+        batch.delete(doc(db, 'sessions', entry.sessionId, 'items', entry.itemId));
+      }
+      await runFirestoreWrite(() => batch.commit());
     }
-    await batch.commit();
+  } catch (err) {
+    reportFirestoreQuotaExceeded(err);
+    throw err;
   }
 }
 
@@ -1354,55 +1471,39 @@ function buildCatalogCloudPayload(item: CatalogItem, uid: string) {
   };
 }
 
-async function writeCatalogToCloud(item: CatalogItem): Promise<void> {
-  const uid = auth.currentUser?.uid;
-  if (!uid) throw new Error('Not signed in');
-  const cleanBarcode = item.barcode.trim();
-  if (!cleanBarcode) return;
-  const docId = catalogDocIdForBarcode(cleanBarcode);
-  await setDoc(doc(db, 'catalogItems', docId), buildCatalogCloudPayload(item, uid));
-}
-
 export async function batchWriteCatalogToCloud(items: CatalogItem[]): Promise<void> {
   const uid = auth.currentUser?.uid;
   if (!uid) throw new Error('Not signed in');
+  if (isFirestoreQuotaPaused()) throw new Error('resource-exhausted');
   const validItems = items.filter((i) => i.barcode?.trim());
   if (validItems.length === 0) return;
 
   const CHUNK_SIZE = 350;
-  for (let i = 0; i < validItems.length; i += CHUNK_SIZE) {
-    const chunk = validItems.slice(i, i + CHUNK_SIZE);
-    const batch = writeBatch(db);
-    for (const item of chunk) {
-      const cleanBarcode = item.barcode.trim();
-      const trackedIds = catalogDocIdsByBarcode.get(cleanBarcode);
-      const docId =
-        trackedIds && trackedIds.size === 1
-          ? Array.from(trackedIds)[0]
-          : catalogDocIdForBarcode(cleanBarcode);
-      batch.set(doc(db, 'catalogItems', docId), buildCatalogCloudPayload(item, uid));
+  try {
+    for (let i = 0; i < validItems.length; i += CHUNK_SIZE) {
+      if (isFirestoreQuotaPaused()) throw new Error('resource-exhausted');
+      const chunk = validItems.slice(i, i + CHUNK_SIZE);
+      const batch = writeBatch(db);
+      for (const item of chunk) {
+        const cleanBarcode = item.barcode.trim();
+        const trackedIds = catalogDocIdsByBarcode.get(cleanBarcode);
+        const docId =
+          trackedIds && trackedIds.size === 1
+            ? Array.from(trackedIds)[0]
+            : catalogDocIdForBarcode(cleanBarcode);
+        batch.set(doc(db, 'catalogItems', docId), buildCatalogCloudPayload(item, uid));
+      }
+      await runFirestoreWrite(() => batch.commit());
     }
-    await batch.commit();
-  }
-}
-
-async function deleteCatalogFromCloud(barcode: string): Promise<void> {
-  const cleanBarcode = barcode.trim();
-  if (!cleanBarcode) return;
-  const targetIds = new Set<string>([catalogDocIdForBarcode(cleanBarcode)]);
-  const tracked = catalogDocIdsByBarcode.get(cleanBarcode);
-  if (tracked) {
-    for (const id of tracked) {
-      if (id && /^[a-zA-Z0-9_-]{1,128}$/.test(id)) targetIds.add(id);
-    }
-  }
-  for (const docId of targetIds) {
-    await deleteDoc(doc(db, 'catalogItems', docId));
+  } catch (err) {
+    reportFirestoreQuotaExceeded(err);
+    throw err;
   }
 }
 
 export async function batchDeleteCatalogFromCloud(barcodes: string[]): Promise<void> {
   if (!auth.currentUser?.uid) throw new Error('Not signed in');
+  if (isFirestoreQuotaPaused()) throw new Error('resource-exhausted');
   const docIds = new Set<string>();
   for (const raw of barcodes) {
     const clean = raw.trim();
@@ -1419,13 +1520,19 @@ export async function batchDeleteCatalogFromCloud(barcodes: string[]): Promise<v
   if (idList.length === 0) return;
 
   const CHUNK_SIZE = 350;
-  for (let i = 0; i < idList.length; i += CHUNK_SIZE) {
-    const chunk = idList.slice(i, i + CHUNK_SIZE);
-    const batch = writeBatch(db);
-    for (const docId of chunk) {
-      batch.delete(doc(db, 'catalogItems', docId));
+  try {
+    for (let i = 0; i < idList.length; i += CHUNK_SIZE) {
+      if (isFirestoreQuotaPaused()) throw new Error('resource-exhausted');
+      const chunk = idList.slice(i, i + CHUNK_SIZE);
+      const batch = writeBatch(db);
+      for (const docId of chunk) {
+        batch.delete(doc(db, 'catalogItems', docId));
+      }
+      await runFirestoreWrite(() => batch.commit());
     }
-    await batch.commit();
+  } catch (err) {
+    reportFirestoreQuotaExceeded(err);
+    throw err;
   }
 }
 
@@ -1464,7 +1571,7 @@ export async function seedPreloadedCatalogToCloudOnce(
   preloadedItems: CatalogItem[],
   legacyDummyBarcodes: string[]
 ): Promise<boolean> {
-  if (!navigator.onLine || !auth.currentUser) return false;
+  if (!navigator.onLine || !auth.currentUser || isFirestoreQuotaPaused()) return false;
   try {
     if (localStorage.getItem(CLOUD_CATALOG_SEEDED_KEY) === '1') {
       return false;
@@ -1476,27 +1583,27 @@ export async function seedPreloadedCatalogToCloudOnce(
       if (b) existingBarcodes.add(b);
     });
 
-    for (const dummy of legacyDummyBarcodes) {
-      if (existingBarcodes.has(dummy)) {
-        try {
-          await deleteCatalogFromCloud(dummy);
-        } catch {
-          // Ignore if non-owner lacks delete permission on legacy doc
-        }
+    const dummiesToDelete = legacyDummyBarcodes.filter((d) => existingBarcodes.has(d));
+    if (dummiesToDelete.length > 0) {
+      try {
+        await batchDeleteCatalogFromCloud(dummiesToDelete);
+      } catch (err) {
+        if (reportFirestoreQuotaExceeded(err)) return false;
+        // Ignore if non-owner lacks delete permission on legacy doc
       }
     }
 
-    let wroteAny = false;
-    for (const item of preloadedItems) {
-      if (!existingBarcodes.has(item.barcode.trim())) {
-        await writeCatalogToCloud(item);
-        wroteAny = true;
-      }
+    const itemsToSeed = preloadedItems.filter(
+      (item) => !existingBarcodes.has(item.barcode.trim())
+    );
+    if (itemsToSeed.length > 0) {
+      await batchWriteCatalogToCloud(itemsToSeed);
     }
 
     localStorage.setItem(CLOUD_CATALOG_SEEDED_KEY, '1');
-    return wroteAny;
-  } catch {
+    return itemsToSeed.length > 0;
+  } catch (err) {
+    reportFirestoreQuotaExceeded(err);
     return false;
   }
 }
@@ -1519,25 +1626,27 @@ async function writeTeamAccountToCloud(account: AppUser): Promise<void> {
 
   const safePermissions = sanitizePermissionsMap(account.permissions);
 
-  await setDoc(ref, {
-    id: accountId,
-    name: account.name.slice(0, 100),
-    role: parseUserRole(account.role, 'counter'),
-    pin: account.pin.slice(0, 64),
-    isActive: Boolean(account.isActive),
-    ...(cleanSessionId ? { sessionId: cleanSessionId } : {}),
-    locationMode,
-    assignedShelves,
-    canUploadExcel: Boolean(account.canUploadExcel),
-    ...(safePermissions ? { permissions: safePermissions } : {}),
-    clientCreatedAt: existing.exists()
-      ? Number(existing.data().clientCreatedAt || account.createdAt)
-      : account.createdAt,
-    clientUpdatedAt: Date.now(),
-    updatedByUid: sanitizeFirestoreId(uid),
-    createdAt: existing.exists() ? existing.data().createdAt : serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
+  await runFirestoreWrite(() =>
+    setDoc(ref, {
+      id: accountId,
+      name: account.name.slice(0, 100),
+      role: parseUserRole(account.role, 'counter'),
+      pin: account.pin.slice(0, 64),
+      isActive: Boolean(account.isActive),
+      ...(cleanSessionId ? { sessionId: cleanSessionId } : {}),
+      locationMode,
+      assignedShelves,
+      canUploadExcel: Boolean(account.canUploadExcel),
+      ...(safePermissions ? { permissions: safePermissions } : {}),
+      clientCreatedAt: existing.exists()
+        ? Number(existing.data().clientCreatedAt || account.createdAt)
+        : account.createdAt,
+      clientUpdatedAt: Date.now(),
+      updatedByUid: sanitizeFirestoreId(uid),
+      createdAt: existing.exists() ? existing.data().createdAt : serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
 }
 
 async function writeCategoryToCloud(cat: ProductCategory): Promise<void> {
@@ -1546,15 +1655,17 @@ async function writeCategoryToCloud(cat: ProductCategory): Promise<void> {
   const catId = sanitizeFirestoreId(cat.id);
   const ref = doc(db, 'categories', catId);
   const existing = await getDoc(ref);
-  await setDoc(ref, {
-    id: catId,
-    nameAr: cat.nameAr.slice(0, 100),
-    nameEn: cat.nameEn.slice(0, 100),
-    isBuiltin: Boolean(cat.isBuiltin),
-    updatedByUid: sanitizeFirestoreId(uid),
-    createdAt: existing.exists() ? existing.data().createdAt : serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
+  await runFirestoreWrite(() =>
+    setDoc(ref, {
+      id: catId,
+      nameAr: cat.nameAr.slice(0, 100),
+      nameEn: cat.nameEn.slice(0, 100),
+      isBuiltin: Boolean(cat.isBuiltin),
+      updatedByUid: sanitizeFirestoreId(uid),
+      createdAt: existing.exists() ? existing.data().createdAt : serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
 }
 
 export async function upsertOwnerInviteCloud(params: {
@@ -1578,32 +1689,38 @@ export async function upsertOwnerInviteCloud(params: {
     : undefined;
 
   if (!existing.exists()) {
-    await setDoc(ref, {
-      inviteId,
-      email: cleanEmail.slice(0, 200),
-      displayName: (params.displayName || cleanEmail.split('@')[0]).slice(0, 100),
-      role: safeRole,
-      isActive: params.isActive,
-      ...(safePermissions ? { permissions: safePermissions } : {}),
-      ...(cleanProvisionedUid ? { provisionedUid: cleanProvisionedUid } : {}),
-      addedByUid: sanitizeFirestoreId(uid),
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    await runFirestoreWrite(() =>
+      setDoc(ref, {
+        inviteId,
+        email: cleanEmail.slice(0, 200),
+        displayName: (params.displayName || cleanEmail.split('@')[0]).slice(0, 100),
+        role: safeRole,
+        isActive: params.isActive,
+        ...(safePermissions ? { permissions: safePermissions } : {}),
+        ...(cleanProvisionedUid ? { provisionedUid: cleanProvisionedUid } : {}),
+        addedByUid: sanitizeFirestoreId(uid),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
   } else {
-    await updateDoc(ref, {
-      displayName: (params.displayName || cleanEmail.split('@')[0]).slice(0, 100),
-      role: safeRole,
-      isActive: params.isActive,
-      ...(safePermissions ? { permissions: safePermissions } : {}),
-      ...(cleanProvisionedUid ? { provisionedUid: cleanProvisionedUid } : {}),
-      updatedAt: serverTimestamp(),
-    });
+    await runFirestoreWrite(() =>
+      updateDoc(ref, {
+        displayName: (params.displayName || cleanEmail.split('@')[0]).slice(0, 100),
+        role: safeRole,
+        isActive: params.isActive,
+        ...(safePermissions ? { permissions: safePermissions } : {}),
+        ...(cleanProvisionedUid ? { provisionedUid: cleanProvisionedUid } : {}),
+        updatedAt: serverTimestamp(),
+      })
+    );
   }
 }
 
 export async function deleteOwnerInviteCloud(inviteId: string): Promise<void> {
-  await deleteDoc(doc(db, 'ownerInvites', sanitizeFirestoreId(inviteId)));
+  await runFirestoreWrite(() =>
+    deleteDoc(doc(db, 'ownerInvites', sanitizeFirestoreId(inviteId)))
+  );
 }
 
 async function writeComparisonReviewToCloud(review: ComparisonReview): Promise<void> {
@@ -1625,14 +1742,16 @@ async function writeComparisonReviewToCloud(review: ComparisonReview): Promise<v
   };
 
   if (!existing.exists()) {
-    await setDoc(ref, {
-      id: reviewId,
-      sessionId,
-      rowKey: review.rowKey.slice(0, 240),
-      ...safeFields,
-    });
+    await runFirestoreWrite(() =>
+      setDoc(ref, {
+        id: reviewId,
+        sessionId,
+        rowKey: review.rowKey.slice(0, 240),
+        ...safeFields,
+      })
+    );
   } else {
-    await updateDoc(ref, safeFields);
+    await runFirestoreWrite(() => updateDoc(ref, safeFields));
   }
 }
 
@@ -1640,6 +1759,7 @@ export async function batchDeleteComparisonReviewsCloud(
   targets: Array<{ sessionId: string; rowKey: string }>
 ): Promise<void> {
   if (!auth.currentUser?.uid) throw new Error('Not signed in');
+  if (isFirestoreQuotaPaused()) throw new Error('resource-exhausted');
   const deduped = new Map<string, { sessionId: string; reviewId: string }>();
   for (const t of targets) {
     const sId = sanitizeFirestoreId(t.sessionId);
@@ -1650,18 +1770,25 @@ export async function batchDeleteComparisonReviewsCloud(
   if (list.length === 0) return;
 
   const CHUNK_SIZE = 350;
-  for (let i = 0; i < list.length; i += CHUNK_SIZE) {
-    const chunk = list.slice(i, i + CHUNK_SIZE);
-    const batch = writeBatch(db);
-    for (const entry of chunk) {
-      batch.delete(doc(db, 'sessions', entry.sessionId, 'review', entry.reviewId));
+  try {
+    for (let i = 0; i < list.length; i += CHUNK_SIZE) {
+      if (isFirestoreQuotaPaused()) throw new Error('resource-exhausted');
+      const chunk = list.slice(i, i + CHUNK_SIZE);
+      const batch = writeBatch(db);
+      for (const entry of chunk) {
+        batch.delete(doc(db, 'sessions', entry.sessionId, 'review', entry.reviewId));
+      }
+      await runFirestoreWrite(() => batch.commit());
     }
-    await batch.commit();
+  } catch (err) {
+    reportFirestoreQuotaExceeded(err);
+    throw err;
   }
 }
 
 export async function deleteSessionCascadeCloud(sessionIdRaw: string): Promise<void> {
   if (!auth.currentUser?.uid) throw new Error('Not signed in');
+  if (isFirestoreQuotaPaused()) throw new Error('resource-exhausted');
   const sessionId = sanitizeFirestoreId(sessionIdRaw);
 
   const subcollections = ['items', 'system', 'review'] as const;
@@ -1678,11 +1805,11 @@ export async function deleteSessionCascadeCloud(sessionIdRaw: string): Promise<v
       for (const id of chunk) {
         batch.delete(doc(db, 'sessions', sessionId, sub, id));
       }
-      await batch.commit();
+      await runFirestoreWrite(() => batch.commit());
     }
   }
 
-  await deleteDoc(doc(db, 'sessions', sessionId));
+  await runFirestoreWrite(() => deleteDoc(doc(db, 'sessions', sessionId)));
 }
 
 export function subscribeToSecuritySettings(
@@ -1718,13 +1845,21 @@ export async function saveSecuritySettingsCloud(
 ): Promise<void> {
   const uid = auth.currentUser?.uid;
   if (!uid) throw new Error('Not signed in');
-  await setDoc(doc(db, 'appSettings', 'security'), {
-    id: 'security',
-    cancelPasswordHash,
-    cancelPasswordSalt,
-    updatedByUid: sanitizeFirestoreId(uid),
-    updatedAt: serverTimestamp(),
-  });
+  if (isFirestoreQuotaPaused()) throw new Error('resource-exhausted');
+  try {
+    await runFirestoreWrite(() =>
+      setDoc(doc(db, 'appSettings', 'security'), {
+        id: 'security',
+        cancelPasswordHash,
+        cancelPasswordSalt,
+        updatedByUid: sanitizeFirestoreId(uid),
+        updatedAt: serverTimestamp(),
+      })
+    );
+  } catch (err) {
+    reportFirestoreQuotaExceeded(err);
+    throw err;
+  }
 }
 
 async function writeStocktakeNotificationToCloud(
@@ -1734,37 +1869,41 @@ async function writeStocktakeNotificationToCloud(
   if (!uid) throw new Error('Not signed in');
   const notifId = sanitizeFirestoreId(notif.id);
   const ref = doc(db, 'stocktakeNotifications', notifId);
-  await setDoc(ref, {
-    id: notifId,
-    sessionId: sanitizeFirestoreId(notif.sessionId),
-    storeName: (notif.storeName || 'Store').slice(0, 140),
-    userId: sanitizeFirestoreId(notif.userId || uid),
-    userName: (notif.userName || 'Counter').slice(0, 100),
-    countedRowsCount: Math.max(0, Math.round(Number(notif.countedRowsCount) || 0)),
-    totalUnits: Math.max(0, Math.round(Number(notif.totalUnits) || 0)),
-    fileName: (notif.fileName || '').slice(0, 200),
-    completedAtMs: Number(notif.completedAtMs || Date.now()),
-    readByOwner: false,
-    submittedByUid: sanitizeFirestoreId(uid),
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
+  await runFirestoreWrite(() =>
+    setDoc(ref, {
+      id: notifId,
+      sessionId: sanitizeFirestoreId(notif.sessionId),
+      storeName: (notif.storeName || 'Store').slice(0, 140),
+      userId: sanitizeFirestoreId(notif.userId || uid),
+      userName: (notif.userName || 'Counter').slice(0, 100),
+      countedRowsCount: Math.max(0, Math.round(Number(notif.countedRowsCount) || 0)),
+      totalUnits: Math.max(0, Math.round(Number(notif.totalUnits) || 0)),
+      fileName: (notif.fileName || '').slice(0, 200),
+      completedAtMs: Number(notif.completedAtMs || Date.now()),
+      readByOwner: false,
+      submittedByUid: sanitizeFirestoreId(uid),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
 }
 
 async function markNotificationReadCloud(notifId: string): Promise<void> {
   const uid = auth.currentUser?.uid;
   if (!uid) throw new Error('Not signed in');
   const ref = doc(db, 'stocktakeNotifications', sanitizeFirestoreId(notifId));
-  await updateDoc(ref, {
-    readByOwner: true,
-    updatedAt: serverTimestamp(),
-  });
+  await runFirestoreWrite(() =>
+    updateDoc(ref, {
+      readByOwner: true,
+      updatedAt: serverTimestamp(),
+    })
+  );
 }
 
 export async function syncOrQueueMutation(
   mutation: Parameters<typeof enqueueOutboxMutation>[0]
 ): Promise<boolean> {
-  if (!navigator.onLine || !auth.currentUser) {
+  if (!navigator.onLine || !auth.currentUser || isFirestoreQuotaPaused()) {
     enqueueOutboxMutation(mutation);
     return false;
   }
@@ -1772,7 +1911,8 @@ export async function syncOrQueueMutation(
   try {
     await executeMutation(mutation);
     return true;
-  } catch {
+  } catch (err) {
+    reportFirestoreQuotaExceeded(err);
     enqueueOutboxMutation(mutation);
     return false;
   }
@@ -1793,13 +1933,15 @@ async function executeMutation(
       return;
     case 'delete-item':
       if (mutation.sessionId) {
-        await deleteDoc(
-          doc(
-            db,
-            'sessions',
-            sanitizeFirestoreId(mutation.sessionId),
-            'items',
-            sanitizeFirestoreId(mutation.docId)
+        await runFirestoreWrite(() =>
+          deleteDoc(
+            doc(
+              db,
+              'sessions',
+              sanitizeFirestoreId(mutation.sessionId!),
+              'items',
+              sanitizeFirestoreId(mutation.docId)
+            )
           )
         );
       }
@@ -1837,13 +1979,15 @@ async function executeMutation(
       return;
     case 'delete-comparison-review':
       if (mutation.sessionId) {
-        await deleteDoc(
-          doc(
-            db,
-            'sessions',
-            sanitizeFirestoreId(mutation.sessionId),
-            'review',
-            reviewDocIdForRowKey(mutation.docId)
+        await runFirestoreWrite(() =>
+          deleteDoc(
+            doc(
+              db,
+              'sessions',
+              sanitizeFirestoreId(mutation.sessionId!),
+              'review',
+              reviewDocIdForRowKey(mutation.docId)
+            )
           )
         );
       }
@@ -1855,78 +1999,217 @@ async function executeMutation(
       await markNotificationReadCloud(mutation.docId);
       return;
     case 'upsert-catalog':
-      await writeCatalogToCloud(mutation.payload as CatalogItem);
-      return;
     case 'delete-catalog':
-      await deleteCatalogFromCloud(mutation.docId);
+      // Catalog items are persisted locally in IndexedDB only (no individual Firestore doc uploads)
       return;
     case 'upsert-team-account':
       await writeTeamAccountToCloud(mutation.payload as AppUser);
       return;
     case 'delete-team-account':
-      await deleteDoc(doc(db, 'teamAccounts', sanitizeFirestoreId(mutation.docId)));
+      await runFirestoreWrite(() =>
+        deleteDoc(doc(db, 'teamAccounts', sanitizeFirestoreId(mutation.docId)))
+      );
       return;
     case 'upsert-category':
       await writeCategoryToCloud(mutation.payload as ProductCategory);
       return;
     case 'delete-category':
-      await deleteDoc(doc(db, 'categories', sanitizeFirestoreId(mutation.docId)));
+      await runFirestoreWrite(() =>
+        deleteDoc(doc(db, 'categories', sanitizeFirestoreId(mutation.docId)))
+      );
       return;
   }
 }
 
+/**
+ * Queues a mutation locally (coalescing rapid edits to the same docId) and schedules
+ * a debounced compressed batch flush to Firestore when online and within quota.
+ */
+export function queueChunkedMutation(
+  mutation: Parameters<typeof enqueueOutboxMutation>[0],
+  onFlushed?: (remaining: number) => void,
+  debounceMs = 2000
+): number {
+  if (mutation.type === 'upsert-catalog' || mutation.type === 'delete-catalog') {
+    return getPendingOutbox().length;
+  }
+  const next = enqueueOutboxMutation(mutation);
+  if (!navigator.onLine || !auth.currentUser || isFirestoreQuotaPaused()) {
+    return next.length;
+  }
+  if (scheduledFlushTimer !== null) {
+    window.clearTimeout(scheduledFlushTimer);
+  }
+  scheduledFlushTimer = window.setTimeout(() => {
+    scheduledFlushTimer = null;
+    void flushPendingOutbox().then((rem) => onFlushed?.(rem));
+  }, debounceMs);
+  return next.length;
+}
+
+async function batchUpsertCountedItemsCloud(items: CountedItem[]): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (!uid) throw new Error('Not signed in');
+  if (isFirestoreQuotaPaused()) throw new Error('resource-exhausted');
+  if (items.length === 0) return;
+
+  const CHUNK_SIZE = 200;
+  try {
+    for (let i = 0; i < items.length; i += CHUNK_SIZE) {
+      if (isFirestoreQuotaPaused()) throw new Error('resource-exhausted');
+      const chunk = items.slice(i, i + CHUNK_SIZE);
+      const batch = writeBatch(db);
+      for (const item of chunk) {
+        const sessionId = sanitizeFirestoreId(item.sessionId);
+        const itemId = sanitizeFirestoreId(item.id);
+        const ref = doc(db, 'sessions', sessionId, 'items', itemId);
+        batch.set(
+          ref,
+          {
+            id: itemId,
+            sessionId,
+            barcode: item.barcode.slice(0, 128),
+            storeName: (item.storeName || '').slice(0, 140),
+            name: (item.name || '').slice(0, 200),
+            category: (item.category || 'other').slice(0, 80),
+            shelf: (item.shelf || '').slice(0, 80),
+            expiryDate: (item.expiryDate || '').slice(0, 20),
+            batchNumber: (item.batchNumber || '').slice(0, 80),
+            quantity: Math.min(100000000, Math.max(0, Math.round(Number(item.quantity) || 0))),
+            countedById: (item.countedById || uid).slice(0, 128),
+            countedByName: (item.countedByName || 'Counter').slice(0, 100),
+            deviceUid: sanitizeFirestoreId(uid),
+            userBreakdown: item.userBreakdown || {},
+            imageUrl: sanitizeItemImageUrl(item.imageUrl),
+            clientUpdatedAt: item.updatedAt || Date.now(),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
+      }
+      await runFirestoreWrite(() => batch.commit());
+    }
+  } catch (err) {
+    reportFirestoreQuotaExceeded(err);
+    throw err;
+  }
+}
+
+async function batchUpsertComparisonReviewsCloud(reviews: ComparisonReview[]): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (!uid) throw new Error('Not signed in');
+  if (isFirestoreQuotaPaused()) throw new Error('resource-exhausted');
+  if (reviews.length === 0) return;
+
+  const CHUNK_SIZE = 200;
+  try {
+    for (let i = 0; i < reviews.length; i += CHUNK_SIZE) {
+      if (isFirestoreQuotaPaused()) throw new Error('resource-exhausted');
+      const chunk = reviews.slice(i, i + CHUNK_SIZE);
+      const batch = writeBatch(db);
+      for (const review of chunk) {
+        const sessionId = sanitizeFirestoreId(review.sessionId);
+        const reviewId = reviewDocIdForRowKey(review.rowKey);
+        const ref = doc(db, 'sessions', sessionId, 'review', reviewId);
+        batch.set(
+          ref,
+          {
+            id: reviewId,
+            sessionId,
+            rowKey: review.rowKey.slice(0, 240),
+            matched: Boolean(review.matched),
+            matchedByName: (review.matchedByName || '').slice(0, 100),
+            matchedAtMs: typeof review.matchedAt === 'number' ? review.matchedAt : null,
+            notes: (review.notes || '').slice(0, 500),
+            updatedByUid: sanitizeFirestoreId(uid),
+            clientUpdatedAt: review.updatedAt || Date.now(),
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
+      }
+      await runFirestoreWrite(() => batch.commit());
+    }
+  } catch (err) {
+    reportFirestoreQuotaExceeded(err);
+    throw err;
+  }
+}
+
 export async function flushPendingOutbox(): Promise<number> {
-  if (!navigator.onLine || !auth.currentUser) return getPendingOutbox().length;
+  // Always clear legacy individual catalog mutations so they never cause write quota storms
+  purgeLegacyCatalogOutboxMutations();
+
+  if (
+    !navigator.onLine ||
+    !auth.currentUser ||
+    isFirestoreQuotaPaused() ||
+    isFlushingOutbox
+  ) {
+    return getPendingOutbox().length;
+  }
   const pending = getPendingOutbox();
   if (pending.length === 0) return 0;
 
+  isFlushingOutbox = true;
   const succeededIds: string[] = [];
-  const catalogUpserts = pending.filter((m) => m.type === 'upsert-catalog');
-  const catalogDeletes = pending.filter((m) => m.type === 'delete-catalog');
-  const others = pending.filter(
-    (m) => m.type !== 'upsert-catalog' && m.type !== 'delete-catalog'
-  );
+  let hitQuota = false;
 
-  if (catalogUpserts.length > 0) {
-    try {
-      await batchWriteCatalogToCloud(catalogUpserts.map((m) => m.payload as CatalogItem));
-      for (const m of catalogUpserts) succeededIds.push(m.id);
-    } catch {
-      for (const m of catalogUpserts) {
-        try {
-          await executeMutation(m);
-          succeededIds.push(m.id);
-        } catch {
-          // Keep failed mutation for next retry
+  try {
+    const itemUpserts = pending.filter((m) => m.type === 'upsert-item');
+    const reviewUpserts = pending.filter((m) => m.type === 'upsert-comparison-review');
+    const others = pending.filter(
+      (m) =>
+        m.type !== 'upsert-catalog' &&
+        m.type !== 'delete-catalog' &&
+        m.type !== 'upsert-item' &&
+        m.type !== 'upsert-comparison-review'
+    );
+
+    // Flush session/parent mutations first so subcollection writes satisfy parent exists() rules
+    for (const mut of others) {
+      if (hitQuota) break;
+      try {
+        await executeMutation(mut);
+        succeededIds.push(mut.id);
+      } catch (err) {
+        if (reportFirestoreQuotaExceeded(err)) {
+          hitQuota = true;
+          break;
         }
       }
     }
-  }
 
-  if (catalogDeletes.length > 0) {
-    try {
-      await batchDeleteCatalogFromCloud(catalogDeletes.map((m) => m.docId));
-      for (const m of catalogDeletes) succeededIds.push(m.id);
-    } catch {
-      for (const m of catalogDeletes) {
-        try {
-          await executeMutation(m);
-          succeededIds.push(m.id);
-        } catch {
-          // Keep failed mutation for next retry
+    // Flush counted items in compressed writeBatch chunks
+    if (itemUpserts.length > 0 && !hitQuota) {
+      try {
+        await batchUpsertCountedItemsCloud(itemUpserts.map((m) => m.payload as CountedItem));
+        for (const m of itemUpserts) succeededIds.push(m.id);
+      } catch (err) {
+        if (reportFirestoreQuotaExceeded(err)) {
+          hitQuota = true;
         }
       }
     }
+
+    // Flush comparison reviews/notes in compressed writeBatch chunks
+    if (reviewUpserts.length > 0 && !hitQuota) {
+      try {
+        await batchUpsertComparisonReviewsCloud(
+          reviewUpserts.map((m) => m.payload as ComparisonReview)
+        );
+        for (const m of reviewUpserts) succeededIds.push(m.id);
+      } catch (err) {
+        if (reportFirestoreQuotaExceeded(err)) {
+          hitQuota = true;
+        }
+      }
+    }
+  } finally {
+    isFlushingOutbox = false;
   }
 
-  for (const mut of others) {
-    try {
-      await executeMutation(mut);
-      succeededIds.push(mut.id);
-    } catch {
-      // Keep failed mutation for next retry
-    }
-  }
   const remaining = removeOutboxMutations(succeededIds);
   return remaining.length;
 }

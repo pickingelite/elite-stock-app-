@@ -168,6 +168,60 @@ function extractSheetRowsPreservingText(sheet: XLSX.WorkSheet): unknown[][] {
   return rows;
 }
 
+function scoreWorksheetCandidate(sheetName: string, sheet: XLSX.WorkSheet): number {
+  const ref = sheet['!ref'];
+  if (!ref) return 0;
+  const range = XLSX.utils.decode_range(ref);
+  const rowCount = Math.max(0, range.e.r - range.s.r + 1);
+  const colCount = Math.max(0, range.e.c - range.s.c + 1);
+  if (rowCount === 0 || colCount === 0) return 0;
+
+  // Inspect the first 12 rows for known inventory / Trax header tokens
+  let headerBonus = 0;
+  const maxScanR = Math.min(range.e.r, range.s.r + 11);
+  const maxScanC = Math.min(range.e.c, range.s.c + 24);
+  for (let r = range.s.r; r <= maxScanR; r += 1) {
+    let rowHits = 0;
+    for (let c = range.s.c; c <= maxScanC; c += 1) {
+      const addr = XLSX.utils.encode_cell({ r, c });
+      const cell = sheet[addr];
+      if (!cell) continue;
+      const h = normalizeHeaderCell(cell.v !== undefined ? cell.v : cell.w || '');
+      if (!h) continue;
+      if (/actual\s*categ/.test(h)) rowHits += 4;
+      else if (/actual\s*loc/.test(h)) rowHits += 4;
+      else if (/trax\s*loc/.test(h)) rowHits += 4;
+      else if (/trax\s*cat/.test(h)) rowHits += 3;
+      else if (/batch\s*barcod|barcod|barcode|باركود/.test(h)) rowHits += 3;
+      else if (/^(bin|pn|sn|description|all qty)$/.test(h)) rowHits += 2;
+    }
+    if (rowHits > headerBonus) headerBonus = rowHits;
+  }
+
+  const sheet1TieBreaker = sheetName.trim().toLowerCase() === 'sheet1' ? 50 : 0;
+  return headerBonus * 100000 + rowCount * 10 + colCount + sheet1TieBreaker;
+}
+
+function selectBestInventorySheet(workbook: XLSX.WorkBook): XLSX.WorkSheet | null {
+  if (!workbook.SheetNames || workbook.SheetNames.length === 0) return null;
+  if (workbook.SheetNames.length === 1) {
+    return workbook.Sheets[workbook.SheetNames[0]] || null;
+  }
+
+  let bestName = workbook.SheetNames[0];
+  let bestScore = -1;
+  for (const name of workbook.SheetNames) {
+    const sheet = workbook.Sheets[name];
+    if (!sheet) continue;
+    const score = scoreWorksheetCandidate(name, sheet);
+    if (score > bestScore) {
+      bestScore = score;
+      bestName = name;
+    }
+  }
+  return workbook.Sheets[bestName] || null;
+}
+
 export async function parseSpreadsheetFile(file: File): Promise<unknown[][]> {
   const buffer = await file.arrayBuffer();
   const isCsvLike = /\.(csv|tsv|txt)$/i.test(file.name);
@@ -179,15 +233,15 @@ export async function parseSpreadsheetFile(file: File): Promise<unknown[][]> {
       .replace(/^\uFEFF/, '')
       .replace(/^sep=[^\r\n]*(?:\r?\n|$)/i, '');
     const workbook = XLSX.read(text, { type: 'string', raw: true });
-    const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
-    if (firstSheet) {
-      rows = extractSheetRowsPreservingText(firstSheet);
+    const bestSheet = selectBestInventorySheet(workbook);
+    if (bestSheet) {
+      rows = extractSheetRowsPreservingText(bestSheet);
     }
   } else {
     const workbook = XLSX.read(buffer, { type: 'array' });
-    const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
-    if (firstSheet) {
-      rows = extractSheetRowsPreservingText(firstSheet);
+    const bestSheet = selectBestInventorySheet(workbook);
+    if (bestSheet) {
+      rows = extractSheetRowsPreservingText(bestSheet);
     }
   }
 
