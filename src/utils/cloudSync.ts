@@ -2284,3 +2284,53 @@ export async function fetchSessionDataFromCloud(
 
   return { items, systemFileName, systemStock, userSystemStocks, reviews };
 }
+
+export async function fetchSessionFromCloud(sessionIdRaw: string): Promise<StocktakeSession | null> {
+  if (!sessionIdRaw) return null;
+  const sessionId = sanitizeFirestoreId(sessionIdRaw);
+  try {
+    const docRef = doc(db, 'sessions', sessionId);
+    const snap = await getDoc(docRef);
+    if (!snap.exists()) return null;
+    const d = snap.data();
+    return {
+      id: String(d.id || snap.id),
+      clientName: String(d.clientName || ''),
+      requireExpiryDate: Boolean(d.requireExpiryDate),
+      unknownItemMode: d.unknownItemMode === 'prompt-name' ? 'prompt-name' : 'skip-name',
+      defaultCategory: String(d.defaultCategory || 'other'),
+      status: d.status === 'archived' ? 'archived' : 'active',
+      createdAt: Number(d.clientCreatedAt || Date.now()),
+      finishedAt: typeof d.finishedAtMs === 'number' ? d.finishedAtMs : null,
+      expiresAt: typeof d.expiresAtMs === 'number' ? d.expiresAtMs : null,
+      ownerId: String(d.ownerId || ''),
+      createdByName: String(d.createdByName || ''),
+      systemFileName: typeof d.systemFileName === 'string' ? d.systemFileName : '',
+      assignedUserIds: Array.isArray(d.assignedUserIds) ? d.assignedUserIds.map((v: unknown) => String(v)).filter(Boolean) : [],
+      assignedUserNames: Array.isArray(d.assignedUserNames) ? d.assignedUserNames.map((v: unknown) => String(v)).filter(Boolean) : [],
+      userShelfMap:
+        d.userShelfMap && typeof d.userShelfMap === 'object'
+          ? Object.fromEntries(
+              Object.entries(d.userShelfMap as Record<string, unknown>).map(
+                ([uidKey, val]) => [
+                  uidKey,
+                  Array.isArray(val)
+                    ? val.map((s) => String(s).trim()).filter(Boolean)
+                    : [],
+                ]
+              )
+            )
+          : undefined,
+      userFileMap:
+        d.userFileMap && typeof d.userFileMap === 'object'
+          ? Object.fromEntries(
+              Object.entries(d.userFileMap as Record<string, unknown>).map(([k, v]) => [k, String(v)])
+            )
+          : undefined,
+      updatedAt: Number(d.updatedAt || Date.now()),
+    };
+  } catch {
+    return null;
+  }
+}
+

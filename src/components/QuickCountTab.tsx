@@ -2216,6 +2216,16 @@ export function QuickCountTab({
         </div>
       );
     }
+    if (isCounter && currentUser.sessionId) {
+      return (
+        <div className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-8 text-center space-y-3">
+          <div className="w-8 h-8 rounded-full border-2 border-[#F75D08] border-t-transparent animate-spin mx-auto" />
+          <p className="text-sm font-bold text-neutral-700 dark:text-neutral-300">
+            {locale === 'ar' ? 'جاري جلب جلستك المخصصة من السحابة...' : 'Fetching your assigned session from cloud...'}
+          </p>
+        </div>
+      );
+    }
     return (
       <div className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-8 text-center space-y-2">
         <h2 className="text-lg font-extrabold text-neutral-900 dark:text-white">

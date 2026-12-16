@@ -42,6 +42,7 @@ import {
   clearFirestoreQuotaPause,
   deleteOwnerInviteCloud,
   fetchSessionDataFromCloud,
+  fetchSessionFromCloud,
   flushPendingOutbox,
   isFirestoreQuotaPaused,
   purgeLegacyCatalogOutboxMutations,
@@ -379,10 +380,63 @@ export default function App() {
     }
   }, [currentUser, teamAccounts]);
 
+  // Fetch session and session data from cloud immediately if currentUser has a sessionId
+  useEffect(() => {
+    if (!currentUser?.sessionId || !authUid) return;
+    const targetSessionId = currentUser.sessionId.trim();
+    if (!targetSessionId) return;
+
+    let cancelled = false;
+    const foundSess = sessions.find((s) => s.id === targetSessionId);
+    if (!foundSess) {
+      void fetchSessionFromCloud(targetSessionId).then((cloudSess) => {
+        if (cancelled || !cloudSess) return;
+        setSessions((prev) => {
+          if (prev.some((s) => s.id === cloudSess.id)) return prev;
+          return [cloudSess, ...prev];
+        });
+      });
+    }
+
+    void fetchSessionDataFromCloud(targetSessionId, false).then((data) => {
+      if (cancelled) return;
+      if (data.systemStock.length > 0 || data.systemFileName) {
+        setSystemStock(data.systemStock);
+        setSystemFileName(data.systemFileName);
+        saveSessionSystemStock(targetSessionId, data.systemFileName, data.systemStock);
+      }
+      if (data.items.length > 0) {
+        setCountedItems(data.items);
+        saveSessionItems(targetSessionId, data.items);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser?.sessionId, authUid, sessions]);
+
   const visibleSessions = useMemo(() => {
     if (!currentUser) return [];
     if (currentUser.role === 'owner' || currentUserPerms?.viewOwnerDashboard) return sessions;
     const assigned = sessions.filter((s) => isUserAssignedToSession(currentUser, s));
+    if (currentUser.sessionId?.trim() && assigned.length === 0) {
+      const existing = sessions.find((s) => s.id === currentUser.sessionId);
+      if (existing) return [existing];
+      return [{
+        id: currentUser.sessionId.trim(),
+        clientName: currentUser.name ? `الجلسة المخصصة (${currentUser.name})` : 'الجلسة المخصصة',
+        requireExpiryDate: false,
+        unknownItemMode: 'skip-name',
+        defaultCategory: 'other',
+        status: 'active',
+        createdAt: Date.now(),
+        finishedAt: null,
+        expiresAt: null,
+        ownerId: '',
+        createdByName: '',
+      } as StocktakeSession];
+    }
     if (currentUser.role === 'counter') {
       const { locationMode, shelves: scopeTokens } = resolveUserAssignedShelves(
         currentUser,
@@ -449,6 +503,9 @@ export default function App() {
 
   const effectiveActiveSessionId = useMemo(() => {
     if (!currentUser) return '';
+    if (currentUser.sessionId?.trim()) {
+      return currentUser.sessionId.trim();
+    }
     if (currentUser.role !== 'owner' && !currentUserPerms?.viewOwnerDashboard) {
       if (visibleSessions.length === 0) return '';
       if (visibleSessions.length === 1) return visibleSessions[0].id;
